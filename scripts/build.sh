@@ -110,17 +110,23 @@ platform_linker() { local v=${1^^}_LINKER; echo "${!v}"; }
 # Tell the person what is missing instead of letting rustc or the linker say
 # it in their own words, which is "linker `riscv64-linux-gnu-gcc` not found"
 # after a minute of compiling dependencies.
-check_platform() { # platform
+platform_problems() { # platform — one line per thing missing, nothing if ready
   local target linker
   target=$(platform_target "$1")
   linker=$(platform_linker "$1")
   if command -v rustup >/dev/null 2>&1 &&
     ! rustup target list --installed 2>/dev/null | grep -qx "$target"; then
-    echo "the rustc target $target is not installed: rustup target add $target" >&2
-    exit 1
+    echo "the rustc target $target is not installed: rustup target add $target"
   fi
   if [ -n "$linker" ] && ! command -v "$linker" >/dev/null 2>&1; then
-    echo "the linker $linker is not installed (Debian/Ubuntu: apt install gcc-${linker%-gcc}), or set ${1^^}_LINKER" >&2
+    echo "the linker $linker is not installed (Debian/Ubuntu: apt install gcc-${linker%-gcc}), or set ${1^^}_LINKER"
+  fi
+}
+check_platform() { # platform
+  local problems
+  problems=$(platform_problems "$1")
+  if [ -n "$problems" ]; then
+    echo "$problems" >&2
     exit 1
   fi
 }
@@ -183,10 +189,24 @@ deb_cross() { # platform
   ls -1 "target/$target"/debian/*.deb
 }
 
+# The RPM name for a target's architecture. cargo-generate-rpm takes the
+# first part of the triple as it stands, which is right for aarch64 and
+# x86_64 but not for the two that Rust spells its own way: rpm, dnf and zypper
+# know 32-bit hard-float ARM as `armv7hl` and RISC-V as `riscv64`, and refuse
+# a package marked `armv7` or `riscv64gc` as built for some other machine.
+rpm_arch() { # target
+  local arch=${1%%-*}
+  case $arch in
+    armv7*) case $1 in *hf) echo armv7hl ;; *) echo armv7l ;; esac ;;
+    riscv64*) echo riscv64 ;;
+    *) echo "$arch" ;;
+  esac
+}
 # An rpm from the same assets, by cargo-generate-rpm, which is pure Rust: it
-# needs neither rpmbuild nor the rpm package. The architecture comes from the
-# target; the binary is stripped with the host's strip only where it is the
-# host's architecture, so a foreign one ships unstripped rather than corrupted.
+# needs neither rpmbuild nor the rpm package. The architecture is the target's
+# under its RPM name (`rpm_arch`); the binary is stripped with the host's strip
+# only where it is the host's architecture, so a foreign one ships unstripped
+# rather than corrupted.
 rpm_cross() { # platform
   local platform=$1 target
   target=$(platform_target "$platform")
@@ -196,7 +216,7 @@ rpm_cross() { # platform
   fi
   build_cross "$platform"
   say "packaging ($platform rpm)"
-  $CARGO generate-rpm --target "$target" --auto-req disabled
+  $CARGO generate-rpm --target "$target" --arch "$(rpm_arch "$target")" --auto-req disabled
   ls -1 "target/$target"/generate-rpm/*.rpm 2>/dev/null || ls -1 target/generate-rpm/*.rpm
 }
 
@@ -295,6 +315,92 @@ cmd_rpm_arm64() { rpm_cross arm64; }
 cmd_rpm_armhf() { rpm_cross armhf; }
 cmd_rpm_riscv64() { rpm_cross riscv64; }
 cmd_rpm_static() { rpm_cross static; }
+
+# ---------------------------------------------------------------------- all
+#
+# Every binary and package for every platform: `native` is this machine's own
+# build (bin, deb, rpm, tarball), each cross platform gets the same four, and
+# FreeBSD its binary and pkg. Binaries land in $BIN_DIR; every package and
+# tarball is gathered into $DIST_DIR, so a release is one directory to upload.
+#
+# What every platform needs is checked before anything is compiled, and all of
+# it is reported at once — a missing riscv64 linker should not surface forty
+# minutes in, after the arm64 build, one complaint at a time. ALL_PLATFORMS
+# picks a subset, e.g. `make all ALL_PLATFORMS="native static freebsd"`.
+ALL_PLATFORMS=${ALL_PLATFORMS:-native arm64 armhf riscv64 static freebsd}
+all_preflight() {
+  local p line problems=()
+  for p in $ALL_PLATFORMS; do
+    case $p in
+      native) ;;
+      freebsd)
+        if ! command -v docker >/dev/null 2>&1; then
+          problems+=("freebsd: docker is not installed; the FreeBSD build runs in a container")
+        elif ! docker info >/dev/null 2>&1; then
+          problems+=("freebsd: the docker daemon is not reachable")
+        fi
+        ;;
+      arm64 | armhf | riscv64 | static)
+        while IFS= read -r line; do
+          [ -n "$line" ] && problems+=("$p: $line")
+        done < <(platform_problems "$p")
+        ;;
+      *) problems+=("$p: not a platform; ALL_PLATFORMS takes native arm64 armhf riscv64 static freebsd") ;;
+    esac
+  done
+  if [ ${#problems[@]} -gt 0 ]; then
+    echo "make all cannot build every platform:" >&2
+    printf '  %s\n' "${problems[@]}" >&2
+    echo "Install what is missing, or leave a platform out: make all ALL_PLATFORMS=\"native static freebsd\"" >&2
+    exit 1
+  fi
+}
+# Copy this version's packages from where cargo-deb and cargo-generate-rpm
+# left them into $DIST_DIR. The `static` packages carry the same file names as
+# the native ones (both are amd64 / x86_64), so they gain a `-static` before
+# the extension rather than overwrite them.
+gather_packages() { # target-dir-or-empty suffix
+  local dir=target${1:+/$1} v f base
+  v=$(version)
+  mkdir -p "$DIST_DIR"
+  for f in "$dir"/debian/"${NAME}_${v}"-*.deb "$dir"/generate-rpm/"$NAME-$v"-*.rpm; do
+    [ -e "$f" ] || continue
+    base=$(basename "$f")
+    cp -f "$f" "$DIST_DIR/${base%.*}$2.${base##*.}"
+  done
+}
+cmd_all() {
+  all_preflight
+  local p target
+  for p in $ALL_PLATFORMS; do
+    say "--- $p"
+    case $p in
+      native)
+        cmd_bin
+        cmd_deb
+        cmd_rpm
+        cmd_dist
+        gather_packages "" ""
+        ;;
+      freebsd)
+        cmd_bin_freebsd
+        cmd_pkg_freebsd
+        ;;
+      *)
+        target=$(platform_target "$p")
+        bin_cross "$p"
+        deb_cross "$p"
+        rpm_cross "$p"
+        dist_tarball "target/$target/release/$NAME" "${target/-unknown/}"
+        gather_packages "$target" "$([ "$p" = static ] && echo -static)"
+        ;;
+    esac
+  done
+  say "binaries in $BIN_DIR:"
+  ls -1 "$BIN_DIR"
+  say "packages in $DIST_DIR:"
+  ls -1 "$DIST_DIR"
+}
 
 cmd_run() {
   $CARGO run -- "$@"
@@ -411,21 +517,27 @@ cmd_deb() {
 # the deb does not cover.
 cmd_dist() {
   cmd_release
-  local v arch stage tarball
+  dist_tarball "$RELEASE_BIN" "$(uname -m)-$(uname -s | tr '[:upper:]' '[:lower:]')"
+}
+
+# The tarball for one binary. The label names the platform in the file name:
+# `x86_64-linux` for this machine's own build, the target triple without its
+# `unknown` vendor for a cross build (`aarch64-linux-musl`).
+dist_tarball() { # binary label
+  local v stage tarball
   v=$(version)
-  arch=$(uname -m)
-  stage="$DIST_DIR/$NAME-$v-$arch"
-  tarball="$NAME-$v-$arch-$(uname -s | tr '[:upper:]' '[:lower:]').tar.gz"
+  stage="$DIST_DIR/$NAME-$v-$2"
+  tarball="$NAME-$v-$2.tar.gz"
 
   rm -rf "$stage"
   mkdir -p "$stage/completions"
-  cp "$RELEASE_BIN" "$stage/"
+  cp "$1" "$stage/$NAME"
   cp "docs/$NAME.1" "$stage/"
   cp completions/* "$stage/completions/"
   cp README.md LICENSE "$stage/"
   cp docs/CHANGELOG.md docs/DESIGN.md "$stage/"
 
-  tar -czf "$DIST_DIR/$tarball" -C "$DIST_DIR" "$NAME-$v-$arch"
+  tar -czf "$DIST_DIR/$tarball" -C "$DIST_DIR" "$NAME-$v-$2"
   rm -rf "$stage"
   say "$DIST_DIR/$tarball"
 }
@@ -538,6 +650,10 @@ Usage: ./scripts/build.sh <command>       (or: make <command>)
 
   deb          Debian package into target/debian
   rpm          RPM package into target/generate-rpm (needs no rpmbuild)
+  all          every binary and package for every platform below: binaries
+               into $BIN_DIR, packages and tarballs gathered into $DIST_DIR.
+               Checks every toolchain first; ALL_PLATFORMS picks a subset
+               (default: $ALL_PLATFORMS)
 
   Cross builds — \`bin-X\` copies a binary to $BIN_DIR/$NAME-X, \`deb-X\` and
   \`rpm-X\` build the package for it. X is arm64 (static, uConsole and

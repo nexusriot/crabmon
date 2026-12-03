@@ -916,7 +916,9 @@ a release binary and runs `cargo-deb`, which installs the binary, the man page,
 bash/zsh/fish completions and the prose under `/usr/share/doc/crabmon` — the
 README, this document and the changelog, the last of which Debian expects at
 that exact path. `make dist` produces the same file set as a tarball for the
-platforms the deb does not cover; `make install` is the binary, the man page
+platforms the deb does not cover, and `make all` runs every package target for
+every platform, checking all their toolchains first and gathering the results
+into `dist/`; `make install` is the binary, the man page
 and the completions only, since the prose has nowhere agreed to go under an
 arbitrary `PREFIX`. CI runs the test-suite on
 Linux, macOS and Windows, checks formatting and clippy, and cross-checks the

@@ -10,6 +10,8 @@
 #                   bin-/deb-/rpm- for armhf, riscv64 and static (musl x86-64)
 #   make bin-freebsd / pkg-freebsd  FreeBSD binary / `pkg add` package, built
 #                   in a container from Linux (needs only Docker)
+#   make all        every binary and package for every platform: bin/ and
+#                   dist/ (ALL_PLATFORMS="native static freebsd" for a subset)
 #   make install    install under PREFIX (default /usr/local)
 #
 # Variables are passed through: make install PREFIX=$HOME/.local
@@ -26,7 +28,7 @@ ARGS ?=
         lint ci deb rpm dist install uninstall snapshot clean version \
         bin-arm64 bin-armhf bin-riscv64 bin-static deb-arm64 deb-armhf \
         deb-riscv64 deb-static rpm-arm64 rpm-armhf rpm-riscv64 rpm-static \
-        bin-freebsd pkg-freebsd
+        bin-freebsd pkg-freebsd all
 
 help:
 	@$(BUILD) help
@@ -120,6 +122,9 @@ rpm-static:
 
 dist:
 	@$(BUILD) dist
+
+all:
+	@$(BUILD) all
 
 install:
 	@$(BUILD) install

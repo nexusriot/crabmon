@@ -459,7 +459,10 @@ the table (`gcc-aarch64-linux-gnu`, `gcc-arm-linux-gnueabihf` or
 `gcc-riscv64-linux-gnu` on Debian and Ubuntu); the script says which is
 missing before it starts compiling. Override with `ARM64_TARGET`,
 `ARM64_LINKER`, `ARMHF_…`, `RISCV64_…` or `STATIC_…`, for example
-`make deb-arm64 ARM64_TARGET=aarch64-unknown-linux-gnu`. The `static` deb is
+`make deb-arm64 ARM64_TARGET=aarch64-unknown-linux-gnu`. The rpm is marked
+with the architecture name rpm itself uses — `aarch64`, `armv7hl`, `riscv64`,
+`x86_64` — rather than the first part of the Rust target, so `dnf` and
+`zypper` accept it. The `static` deb is
 named `_amd64.deb` like the dynamic one, so it is also left under
 `target/x86_64-unknown-linux-musl/debian/` where the two cannot collide.
 
@@ -485,6 +488,27 @@ pkg add crabmon-<version>-freebsd-amd64.pkg      # files go under /usr/local
 It is linked against FreeBSD 15.0 and stamped `FreeBSD:15:amd64`, so it
 installs on 15.x. `FREEBSD_RELEASE` (and `FREEBSD_ABI`) select another release
 once its `base.txz` checksum is added to `scripts/build.sh`.
+
+### Everything at once
+
+```sh
+make all
+```
+
+builds every binary and package above for every platform: `native` (this
+machine's own binary, deb, rpm and tarball), `arm64`, `armhf`, `riscv64` and
+`static` (each a binary, deb, rpm and tarball) and `freebsd` (binary and pkg).
+Binaries land in `bin/`; every package and tarball is gathered into `dist/`, so
+a release is one directory. The `static` deb and rpm would share the native
+ones' file names, so in `dist/` they carry a `-static` suffix.
+
+Before compiling anything it checks what each platform needs (the Rust targets,
+the cross linkers, a running Docker for FreeBSD) and lists everything missing
+at once. To build only some platforms:
+
+```sh
+make all ALL_PLATFORMS="native static freebsd"
+```
 
 ## Usage
 

@@ -13,6 +13,16 @@ run on.
 
 ### Added
 
+- **`make all`.** Every binary and package for every platform in one go:
+  this machine's binary, deb, rpm and tarball; the same four for `arm64`,
+  `armhf`, `riscv64` and `static`; FreeBSD's binary and pkg. Binaries go to
+  `bin/`, and every package and tarball is gathered into `dist/` (the `static`
+  deb and rpm with a `-static` suffix, since their names match the native
+  ones). It checks every platform's toolchain before compiling and lists all
+  that is missing at once; `ALL_PLATFORMS` picks a subset. `make dist`'s
+  tarball now unpacks to `crabmon-<version>-<arch>-linux/`, matching its own
+  file name, and cross builds get tarballs named by target
+  (`crabmon-<version>-aarch64-linux-musl.tar.gz`).
 - **FreeBSD.** `make bin-freebsd` and `make pkg-freebsd` build a binary and a
   `pkg add`-able package from Linux, in a container that needs only Docker
   (`scripts/freebsd/`; FreeBSD's libc comes from the release's `base.txz`,
@@ -113,6 +123,10 @@ run on.
 
 ### Fixed
 
+- **The armhf and riscv64 RPMs were marked for machines that do not exist.**
+  `cargo-generate-rpm` took the architecture from the Rust target, so they
+  came out as `armv7` and `riscv64gc`, which rpm, dnf and zypper do not
+  recognise and refuse to install. They are now `armv7hl` and `riscv64`.
 - **Found running the new features on a real VPS** (Ubuntu 26.04, one CPU):
   a replay whose first frame carried a note never showed it, since the first
   frame never reached the events timeline; the help listed `[keys]` remaps
