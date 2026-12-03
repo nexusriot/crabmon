@@ -144,6 +144,17 @@ pub fn silence(f: &mut Frame<'_>, area: Rect, app: &App) {
     );
 }
 
+pub fn note(f: &mut Frame<'_>, area: Rect, app: &App) {
+    input_popup(
+        f,
+        area,
+        app,
+        " Note ".to_string(),
+        "A line for the timeline and the recording, e.g. deployed v2.3:",
+        "[Enter] note   [Esc] cancel",
+    );
+}
+
 pub fn seek(f: &mut Frame<'_>, area: Rect, app: &App) {
     input_popup(
         f,
@@ -179,7 +190,7 @@ pub fn ioprio(f: &mut Frame<'_>, area: Rect, app: &App) {
 
 /// Fixed rows the detail pane draws before the socket list. `App` needs the
 /// count to know how far the pane can scroll.
-pub const DETAIL_FIELDS: usize = 27;
+pub const DETAIL_FIELDS: usize = 28;
 
 /// The "Open files" summary line: how many descriptors, and how many of them
 /// are real paths rather than pipes and anonymous inodes.
@@ -333,12 +344,21 @@ pub fn detail(f: &mut Frame<'_>, area: Rect, app: &mut App) {
             ),
         ),
         field("State", p.state.to_string()),
-        field("CPU", format!("{:.1}%", p.cpu)),
+        field(
+            "CPU",
+            match app.cfg.procs.cpu_scale {
+                crate::config::CpuScale::Core => format!("{:.1}%", p.cpu),
+                crate::config::CpuScale::Machine => {
+                    format!("{:.1}% of the machine ({:.1}% of one core)", app.proc_cpu(p), p.cpu)
+                }
+            },
+        ),
         field("Memory", format!("{} rss / {} virt", human_bytes(p.mem), human_bytes(p.virt))),
         field("Mem detail", memory_detail(p, app.snap.procs.iter().any(|r| r.pss.is_some()))),
         field("Network", network_detail(p, app.snap.procs.iter().any(|r| r.net_rx_bps.is_some()))),
         field("Threads", p.threads.map(|t| t.to_string()).unwrap_or_else(|| "-".into())),
         field("Disk", format!("R {}  W {}", human_bps(p.read_bps), human_bps(p.write_bps))),
+        field("Waiting", waiting_detail(p)),
         field("Running", human_duration(p.run_time)),
         // From the row the sampler produced, not from the local host: under
         // `--remote` or `--replay` a local PID lookup described whatever
@@ -472,13 +492,13 @@ fn fd_field(p: &crate::metrics::ProcRow) -> String {
 }
 
 /// Every binding, in one place, so the help and the README cannot drift.
-pub const KEYS: [(&str, &str); 49] = [
+pub const KEYS: [(&str, &str); 52] = [
     ("q / Ctrl-C", "quit"),
     ("↑ ↓ / k j", "move selection"),
     ("PgUp PgDn", "move a page"),
     ("Home / End", "first / last process"),
     ("Enter", "process detail, or open the selected group or host"),
-    ("/", "filter (user: pid: cpu> mem> re: !neg)"),
+    ("/", "filter (user: cpu> port: a|b (…) !neg)"),
     ("Esc", "clear the filter"),
     ("c m p n d", "sort by cpu / mem / pid / name / disk"),
     ("< >", "previous / next sort column (hosts, in the fleet)"),
@@ -502,6 +522,8 @@ pub const KEYS: [(&str, &str); 49] = [
     ("y", "copy the command line to the clipboard"),
     ("L", "action log"),
     ("Tab / S-Tab", "next / previous layout"),
+    ("M", "maximise one panel, then the next; back to the layout"),
+    ("%", "CPU% of one core, or of the whole machine"),
     ("v", "count virtual interfaces in the total"),
     ("g", "group or expand sensors"),
     ("C", "compact layout: auto, on, off"),
@@ -515,33 +537,61 @@ pub const KEYS: [(&str, &str); 49] = [
     ("u", "a systemd unit: state, journal, restart, reset-failed"),
     ("!", "active alerts"),
     ("E", "events timeline: alerts, kernel, units, disks, hosts, actions"),
+    ("N", "note: pin a line of text to this moment, for the record"),
     ("S", "silence alert rules for a while (also in the ! popup)"),
     ("o / O", "fold / unfold a subtree (tree view)"),
     ("Ctrl-R", "reload the config file"),
     ("?", "this help"),
     ("mouse wheel", "scroll the process list"),
     ("mouse click", "select a process"),
-    ("j k in a popup", "scroll it"),
+    ("j k in a popup", "scroll it; / searches, ⏎ goes to it"),
 ];
 
+/// The help's lines: the built-in keys, then whatever `[keys]` changed, so
+/// a remapped key is never one the help describes wrongly with nothing
+/// saying so.
+pub fn help_lines(app: &App) -> Vec<(String, String)> {
+    // First, not after the fifty built-in keys: a remap changes what the
+    // list below means, and on a real screen the end of the list is a
+    // page or two of scrolling away. Found on a VPS, where `x` opened the
+    // help and nothing on its first page said why.
+    let mut out = Vec::new();
+    let remaps = crate::keys::KeyMap::describe(&app.cfg.keys);
+    if !remaps.is_empty() {
+        out.push(("[keys]".to_string(), "remapped in the config".to_string()));
+        out.extend(remaps);
+        out.push((String::new(), String::new()));
+    }
+    out.extend(KEYS.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    out
+}
+
 pub fn help(f: &mut Frame<'_>, area: Rect, app: &mut App) {
-    let inner = scroll_frame(f, area, app, " Keys ", KEYS.len(), (64, 80));
-    let rows = KEYS.iter().skip(app.popup_scroll).take(inner.height as usize).map(|(k, v)| {
-        Row::new(vec![
-            Cell::from(Span::styled(
-                *k,
-                Style::default().fg(app.theme.accent).add_modifier(Modifier::BOLD),
-            )),
-            Cell::from(Span::styled(*v, Style::default().fg(app.theme.text))),
-        ])
-    });
+    let lines = help_lines(app);
+    let inner = scroll_frame(f, area, app, " Keys ", lines.len(), (64, 80));
+    let rows =
+        lines.into_iter().skip(app.popup_scroll).take(inner.height as usize).map(|(k, v)| {
+            Row::new(vec![
+                Cell::from(Span::styled(
+                    k,
+                    Style::default().fg(app.theme.accent).add_modifier(Modifier::BOLD),
+                )),
+                Cell::from(Span::styled(v, Style::default().fg(app.theme.text))),
+            ])
+        });
     let widths = [Constraint::Length(14), Constraint::Min(20)];
     f.render_widget(Table::new(rows, widths), inner);
 }
 
 pub fn alerts(f: &mut Frame<'_>, area: Rect, app: &mut App) {
-    let total = app.alerts.rules.len() + app.alerts.history_len() + app.alert_notes.len();
-    let inner = scroll_frame(f, area, app, " Alerts · S to silence ", total, (72, 60));
+    use crate::app::AlertRow;
+    let total = app.visible_alert_rows().len();
+    let mut base = " Alerts · S to silence · / search · f firing · ⏎ processes ".to_string();
+    base.push_str(&search_note(app));
+    if app.alerts_firing_only {
+        base.push_str("· firing only ");
+    }
+    let inner = scroll_frame(f, area, app, &base, total, (72, 60));
     if app.alerts.rules.is_empty() {
         f.render_widget(
             Paragraph::new("no alert rules configured\n\nAdd [[alert]] blocks to the config file.")
@@ -551,86 +601,102 @@ pub fn alerts(f: &mut Frame<'_>, area: Rect, app: &mut App) {
         return;
     }
     let active: Vec<&str> = app.active_alerts.iter().map(|a| a.name.as_str()).collect();
-    let rule_rows: Vec<Row> = app
-        .alerts
-        .rules
+    let visible = app.visible_alert_rows();
+    if visible.is_empty() {
+        f.render_widget(
+            Paragraph::new(
+                "nothing matches\n\n/ to search again, Esc to clear it, f for all rules",
+            )
+            .alignment(Alignment::Center),
+            inner,
+        );
+        return;
+    }
+    let rows: Vec<Row> = visible
         .iter()
-        .map(|r| {
-            let firing = active.contains(&r.name.as_str());
-            let muted = app.alerts.silence_note(&r.name, &app.snap).is_some();
-            let style = match (firing, muted) {
-                (true, false) => Style::default().fg(app.theme.crit).add_modifier(Modifier::BOLD),
-                (true, true) => Style::default().fg(app.theme.warn),
-                _ => Style::default().fg(app.theme.dim),
-            };
-            Row::new(vec![
-                Cell::from(Span::styled(r.name.clone(), style)),
-                Cell::from(format!("{:?}", r.kind).to_lowercase()),
-                Cell::from(format!("{:.0}", r.threshold)),
-                Cell::from(format!("{}s", r.for_secs)),
-                Cell::from(if r.target.is_empty() { "any".to_string() } else { r.target.clone() }),
-                Cell::from(match (firing, muted) {
-                    (true, false) => "FIRING",
-                    (true, true) => "MUTED",
-                    (false, true) => "muted",
-                    (false, false) => "ok",
-                }),
-            ])
-        })
-        .collect();
-
-    // What happened, newest first. A rule list alone cannot tell you an alert
-    // fired at 03:12 and cleared at 03:14 — which is the question you have the
-    // morning after.
-    let history_rows: Vec<Row> = app
-        .alerts
-        .history()
-        .map(|e| {
-            // Inside a silence nobody was paged for it, and the log says so.
-            let (label, style) = match (e.fired, e.silenced) {
-                (true, false) => ("FIRED", Style::default().fg(app.theme.crit)),
-                (true, true) => ("FIRED·m", Style::default().fg(app.theme.warn)),
-                (false, false) => ("cleared", Style::default().fg(app.theme.ok)),
-                (false, true) => ("clear·m", Style::default().fg(app.theme.dim)),
-            };
-            Row::new(vec![
-                Cell::from(Span::styled(e.name.clone(), Style::default().fg(app.theme.text))),
-                Cell::from(Span::styled(label, style)),
-                Cell::from(format!("{:.1}", e.value)),
-                Cell::from(""),
-                Cell::from(relative_time(&e.at_unix.to_string())),
-                Cell::from(""),
-            ])
-        })
-        .collect();
-
-    // What delivering them said, newest first: a notification that did not
-    // arrive is the one thing about an alert you most need to know, and it
-    // happens exactly while the alert holds the status line.
-    let note_rows = app.alert_notes.iter().rev().map(|(at, note)| {
-        let failed = note.contains("failed") || note.contains("killed");
-        let style = if failed {
-            Style::default().fg(app.theme.warn)
-        } else {
-            Style::default().fg(app.theme.dim)
-        };
-        Row::new(vec![
-            Cell::from(Span::styled(note.clone(), style)),
-            Cell::from("note"),
-            Cell::from(""),
-            Cell::from(""),
-            Cell::from(relative_time(&at.to_string())),
-            Cell::from(""),
-        ])
-    });
-
-    let mut rows = rule_rows;
-    rows.extend(history_rows);
-    rows.extend(note_rows);
-    let rows: Vec<Row> = rows
-        .into_iter()
+        .enumerate()
         .skip(app.popup_scroll)
         .take(inner.height.saturating_sub(1) as usize)
+        .map(|(n, row)| {
+            let row = match row {
+                AlertRow::Rule(r) => {
+                    let firing = active.contains(&r.name.as_str());
+                    let muted = app.alerts.silence_note(&r.name, &app.snap).is_some();
+                    let style = match (firing, muted) {
+                        (true, false) => {
+                            Style::default().fg(app.theme.crit).add_modifier(Modifier::BOLD)
+                        }
+                        (true, true) => Style::default().fg(app.theme.warn),
+                        _ => Style::default().fg(app.theme.dim),
+                    };
+                    Row::new(vec![
+                        Cell::from(Span::styled(r.name.clone(), style)),
+                        Cell::from(format!("{:?}", r.kind).to_lowercase()),
+                        Cell::from(threshold_text(r.threshold)),
+                        Cell::from(format!("{}s", r.for_secs)),
+                        Cell::from(if r.target.is_empty() {
+                            "any".to_string()
+                        } else {
+                            r.target.clone()
+                        }),
+                        Cell::from(match (firing, muted) {
+                            (true, false) => "FIRING",
+                            (true, true) => "MUTED",
+                            (false, true) => "muted",
+                            (false, false) => "ok",
+                        }),
+                    ])
+                }
+                // What happened, newest first. A rule list alone cannot tell
+                // you an alert fired at 03:12 and cleared at 03:14 — which is
+                // the question you have the morning after.
+                AlertRow::History(e) => {
+                    // Inside a silence nobody was paged for it, and the log
+                    // says so.
+                    let (label, style) = match (e.fired, e.silenced) {
+                        (true, false) => ("FIRED", Style::default().fg(app.theme.crit)),
+                        (true, true) => ("FIRED·m", Style::default().fg(app.theme.warn)),
+                        (false, false) => ("cleared", Style::default().fg(app.theme.ok)),
+                        (false, true) => ("clear·m", Style::default().fg(app.theme.dim)),
+                    };
+                    Row::new(vec![
+                        Cell::from(Span::styled(
+                            e.name.clone(),
+                            Style::default().fg(app.theme.text),
+                        )),
+                        Cell::from(Span::styled(label, style)),
+                        Cell::from(format!("{:.1}", e.value)),
+                        Cell::from(""),
+                        Cell::from(relative_time(&e.at_unix.to_string())),
+                        Cell::from(""),
+                    ])
+                }
+                // What delivering them said, newest first: a notification
+                // that did not arrive is the one thing about an alert you
+                // most need to know, and it happens exactly while the alert
+                // holds the status line.
+                AlertRow::Note(at, note) => {
+                    let failed = note.contains("failed") || note.contains("killed");
+                    let style = if failed {
+                        Style::default().fg(app.theme.warn)
+                    } else {
+                        Style::default().fg(app.theme.dim)
+                    };
+                    Row::new(vec![
+                        Cell::from(Span::styled(note.to_string(), style)),
+                        Cell::from("note"),
+                        Cell::from(""),
+                        Cell::from(""),
+                        Cell::from(relative_time(&at.to_string())),
+                        Cell::from(""),
+                    ])
+                }
+            };
+            match n == app.popup_cursor {
+                true => row.style(app.theme.selection()),
+                false => row,
+            }
+        })
         .collect();
 
     let widths = [
@@ -646,6 +712,24 @@ pub fn alerts(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     f.render_widget(Table::new(rows, widths).header(header), inner);
 }
 
+/// A rule's threshold as it was written: `90`, `0.25`, `2.5`. Rounded to a
+/// whole number it said a `vm:majfault>0.5` rule fired over `0`.
+pub fn threshold_text(v: f64) -> String {
+    let s = format!("{v:.3}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".into() } else { s.to_string() }
+}
+
+/// The search a navigable popup has, for its title: `· /oom▏ ` while it is
+/// being typed, `· /oom ` once it is set.
+fn search_note(app: &App) -> String {
+    match (app.popup_typing, app.popup_query.is_empty()) {
+        (true, _) => format!("· /{}▏ ", app.popup_query),
+        (false, false) => format!("· /{} ", app.popup_query),
+        (false, true) => String::new(),
+    }
+}
+
 /// Rows above the journal in the unit popup: state, detail, restarts, and
 /// the journal's heading with a blank line before it.
 pub const UNIT_FIELDS: usize = 5;
@@ -656,8 +740,11 @@ pub const UNIT_FIELDS: usize = 5;
 pub fn unit(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     use crate::metrics::units::{UnitState, UnitVerb};
     let total = UNIT_FIELDS + app.unit_log.len();
-    let inner = scroll_frame(f, area, app, &format!(" {} ", app.unit_name), total, (84, 70));
-    let health = app.snap.unit(&app.unit_name).cloned();
+    let scope = if app.unit_user { " (user)" } else { "" };
+    let title = format!(" {}{scope} ", app.unit_name);
+    let inner = scroll_frame(f, area, app, &title, total, (84, 70));
+    let health =
+        app.snap.units.iter().find(|u| u.name == app.unit_name && u.user == app.unit_user).cloned();
     let label = |s: &str| Span::styled(format!("{s:<10}"), Style::default().fg(app.theme.dim));
 
     let mut lines: Vec<Line> = Vec::new();
@@ -725,7 +812,12 @@ pub fn unit(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     let footer = Rect { y: inner.y + inner.height.saturating_sub(1), height: 1, ..inner };
     let hint = match app.unit_confirm {
         Some(verb) => Span::styled(
-            format!("systemctl {} {}?  [y] yes   [n] no", verb.name(), app.unit_name),
+            format!(
+                "systemctl {}{} {}?  [y] yes   [n] no",
+                if app.unit_user { "--user " } else { "" },
+                verb.name(),
+                app.unit_name
+            ),
             Style::default().fg(app.theme.sel_fg).bg(match verb {
                 UnitVerb::Restart => app.theme.warn,
                 UnitVerb::ResetFailed => app.theme.accent,
@@ -747,8 +839,19 @@ pub fn unit(f: &mut Frame<'_>, area: Rect, app: &mut App) {
 /// The events timeline, newest first.
 pub fn events(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     use crate::events::{Level, ago, clock};
-    let total = app.events.len();
-    let inner = scroll_frame(f, area, app, " Events · newest first · UTC ", total, (84, 70));
+    let total = app.visible_events().len();
+    let mut base =
+        " Events · newest first · UTC · / search · s source · w level · ⏎ go to ".to_string();
+    base.push_str(&search_note(app));
+    if let Some(source) = app.event_source {
+        base.push_str(&format!("· {} only ", source.label()));
+    }
+    match app.event_level {
+        Level::Warn => base.push_str("· warn+ "),
+        Level::Crit => base.push_str("· crit "),
+        _ => {}
+    }
+    let inner = scroll_frame(f, area, app, &base, total, (84, 70));
     if app.events.is_empty() {
         f.render_widget(
             Paragraph::new(
@@ -762,12 +865,21 @@ pub fn events(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     }
     let now = app.snap.taken_at_unix;
     let fleet = !app.fleet().is_empty();
-    let rows: Vec<Row> = app
-        .events
-        .newest_first()
+    let visible = app.visible_events();
+    if visible.is_empty() {
+        f.render_widget(
+            Paragraph::new("nothing matches\n\n/ to search again, Esc to clear it")
+                .alignment(Alignment::Center),
+            inner,
+        );
+        return;
+    }
+    let rows: Vec<Row> = visible
+        .iter()
+        .enumerate()
         .skip(app.popup_scroll)
         .take(inner.height.saturating_sub(1) as usize)
-        .map(|e| {
+        .map(|(n, e)| {
             let color = match e.level {
                 Level::Ok => app.theme.ok,
                 Level::Info => app.theme.text,
@@ -786,7 +898,11 @@ pub fn events(f: &mut Frame<'_>, area: Rect, app: &mut App) {
                 Style::default().fg(app.theme.accent),
             )));
             cells.push(Cell::from(Span::styled(e.text.clone(), Style::default().fg(color))));
-            Row::new(cells)
+            let row = Row::new(cells);
+            match n == app.popup_cursor {
+                true => row.style(app.theme.selection()),
+                false => row,
+            }
         })
         .collect();
     let mut widths = vec![Constraint::Length(8), Constraint::Length(4)];
@@ -864,6 +980,20 @@ pub fn relative_time(unix: &str) -> String {
         3600..=86_399 => format!("{}h ago", ago / 3600),
         _ => format!("{}d ago", ago / 86_400),
     }
+}
+
+/// Time queued for a CPU and blocked on disk, each where it was measured,
+/// and what to switch on where it was not.
+fn waiting_detail(p: &crate::metrics::ProcRow) -> String {
+    let cpu = match p.cpu_wait {
+        Some(v) => format!("{v:.1}% for a CPU"),
+        None => "CPU queue not measured ([procs] wait)".into(),
+    };
+    let io = match p.io_wait {
+        Some(v) => format!("{v:.1}% on disk"),
+        None => "disk not measured (kernel.task_delayacct)".into(),
+    };
+    format!("{cpu} · {io}")
 }
 
 /// Used by the detail popup's memory line and by tests.

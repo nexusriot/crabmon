@@ -31,6 +31,8 @@ pub enum Source {
     Storage,
     Host,
     Action,
+    /// A note somebody wrote: `N`, or `--annotate`.
+    Note,
 }
 
 impl Source {
@@ -42,6 +44,7 @@ impl Source {
             Source::Storage => "storage",
             Source::Host => "host",
             Source::Action => "action",
+            Source::Note => "note",
         }
     }
 }
@@ -55,6 +58,30 @@ pub enum Level {
     Crit,
 }
 
+impl Source {
+    /// Every source, in the order the events popup cycles through them.
+    pub const ALL: [Source; 7] = [
+        Source::Alert,
+        Source::Kernel,
+        Source::Unit,
+        Source::Storage,
+        Source::Host,
+        Source::Action,
+        Source::Note,
+    ];
+}
+
+/// What an event is about, so the events popup can go to it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Subject {
+    /// A process: the one a kernel line names, or one acted on.
+    Process(u32),
+    /// A systemd unit, and whether it is the user manager's.
+    Unit { name: String, user: bool },
+    /// An alert rule, by name.
+    Rule(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event {
     pub at_unix: u64,
@@ -63,6 +90,19 @@ pub struct Event {
     /// The fleet target it happened on; empty for a single host.
     pub host: String,
     pub text: String,
+    /// What it is about, where that is one thing.
+    pub subject: Option<Subject>,
+}
+
+impl Event {
+    /// Whether a search term appears in it: the text, the host or the
+    /// source, without regard to case. `needle` is already lowercase.
+    pub fn mentions(&self, needle: &str) -> bool {
+        needle.is_empty()
+            || self.text.to_lowercase().contains(needle)
+            || self.host.to_lowercase().contains(needle)
+            || self.source.label().contains(needle)
+    }
 }
 
 /// Events kept. A busy night of flapping rules fits; a runaway cannot grow
@@ -87,7 +127,14 @@ pub struct Timeline {
     /// Oldest first, ordered by time.
     events: VecDeque<Event>,
     hosts: HashMap<String, HostState>,
+    /// Notes already on the timeline, so one written here and then seen
+    /// again in the sample that carries it to the recording is listed once.
+    noted: VecDeque<(String, u64, String)>,
 }
+
+/// Notes remembered for that check; far more than can arrive between two
+/// samples.
+const NOTED: usize = 64;
 
 impl Timeline {
     pub fn len(&self) -> usize {
@@ -108,6 +155,21 @@ impl Timeline {
     pub fn reset(&mut self) {
         self.events.clear();
         self.hosts.clear();
+        self.noted.clear();
+    }
+
+    /// A note, on `host`'s line of the timeline. Once only: the same note
+    /// arriving again in a sample is not listed twice.
+    pub fn note(&mut self, host: &str, note: &crate::notes::Note) {
+        let key = (host.to_string(), note.at_unix, note.text.clone());
+        if self.noted.contains(&key) {
+            return;
+        }
+        self.noted.push_back(key);
+        while self.noted.len() > NOTED {
+            self.noted.pop_front();
+        }
+        self.add(note.at_unix, Source::Note, Level::Info, host, format!("note: {}", note.text));
     }
 
     /// Insert in time order. A kernel backlog read at start carries times
@@ -121,13 +183,30 @@ impl Timeline {
     }
 
     fn add(&mut self, at_unix: u64, source: Source, level: Level, host: &str, text: String) {
-        self.push(Event { at_unix, source, level, host: host.to_string(), text });
+        self.add_about(at_unix, source, level, host, text, None);
+    }
+
+    fn add_about(
+        &mut self,
+        at_unix: u64,
+        source: Source,
+        level: Level,
+        host: &str,
+        text: String,
+        subject: Option<Subject>,
+    ) {
+        self.push(Event { at_unix, source, level, host: host.to_string(), text, subject });
     }
 
     /// Something done from the interface: a signal, a restart, a silence.
     pub fn action(&mut self, at_unix: u64, ok: bool, text: String) {
+        self.action_on(at_unix, ok, text, None);
+    }
+
+    /// As `action`, about one process or unit.
+    pub fn action_on(&mut self, at_unix: u64, ok: bool, text: String, subject: Option<Subject>) {
         let level = if ok { Level::Info } else { Level::Warn };
-        self.add(at_unix, Source::Action, level, "", text);
+        self.add_about(at_unix, Source::Action, level, "", text, subject);
     }
 
     /// Compare a host's new snapshot with its last one.
@@ -156,7 +235,8 @@ impl Timeline {
                 EventKind::Segfault => Level::Warn,
                 _ => Level::Crit,
             };
-            self.add(when, Source::Kernel, level, host, kernel_text(e));
+            let about = e.pid.map(Subject::Process);
+            self.add_about(when, Source::Kernel, level, host, kernel_text(e), about);
         }
         if let Some(max) = snap.kernel.iter().map(|e| e.seq).max() {
             state.kernel_seq = Some(state.kernel_seq.map_or(max, |s| s.max(max)));
@@ -167,29 +247,25 @@ impl Timeline {
         if snap.units_unreadable.is_none() {
             let mut now: HashMap<String, (UnitState, u64)> = HashMap::new();
             for u in &snap.units {
-                now.insert(u.name.clone(), (u.state, u.restarts));
+                now.insert(u.label(), (u.state, u.restarts));
+                let about = Some(Subject::Unit { name: u.name.clone(), user: u.user });
                 let level = match u.state {
                     UnitState::Ok => Level::Ok,
                     UnitState::Restarting => Level::Warn,
                     _ => Level::Crit,
                 };
-                match state.units.get(&u.name) {
+                match state.units.get(&u.label()) {
                     None if u.state != UnitState::Ok => {
-                        let text = format!("{} {}", u.name, u.summary());
-                        self.add(at, Source::Unit, level, host, note(text));
+                        let text = format!("{} {}", u.label(), u.summary());
+                        self.add_about(at, Source::Unit, level, host, note(text), about);
                     }
                     Some((was, _)) if *was != u.state => {
-                        self.add(
-                            at,
-                            Source::Unit,
-                            level,
-                            host,
-                            format!("{} {}", u.name, u.summary()),
-                        );
+                        let text = format!("{} {}", u.label(), u.summary());
+                        self.add_about(at, Source::Unit, level, host, text, about);
                     }
                     Some((_, restarts)) if u.restarts > *restarts => {
-                        let text = format!("{} restarted ({}×)", u.name, u.restarts);
-                        self.add(at, Source::Unit, Level::Info, host, text);
+                        let text = format!("{} restarted ({}×)", u.label(), u.restarts);
+                        self.add_about(at, Source::Unit, Level::Info, host, text, about);
                     }
                     _ => {}
                 }
@@ -227,6 +303,10 @@ impl Timeline {
             state.storage.insert(key, a.state);
         }
 
+        for n in &snap.notes {
+            self.note(host, n);
+        }
+
         state.seen = true;
         self.hosts.insert(host.to_string(), state);
     }
@@ -244,7 +324,8 @@ impl Timeline {
                 (false, _) => (Level::Ok, "cleared"),
             };
             let text = format!("{} {verb} at {}{}", e.name, trim_value(e.value), e.subject);
-            self.add(e.at_unix, Source::Alert, level, host, text);
+            let about = Some(Subject::Rule(e.name.clone()));
+            self.add_about(e.at_unix, Source::Alert, level, host, text, about);
         }
         self.hosts.entry(host.to_string()).or_default().alert_seq = last;
     }
@@ -526,5 +607,24 @@ mod tests {
         assert_eq!(ago(100, 100), "0s");
         assert_eq!(ago(100, 400), "5m");
         assert_eq!(ago(0, 7_200), "2h");
+    }
+
+    #[test]
+    fn a_note_is_listed_once_however_it_arrives() {
+        let mut t = Timeline::default();
+        let note = crate::notes::Note { at_unix: 105, text: "deployed v2.3".into() };
+        t.note("", &note);
+        let mut s = snap(106);
+        s.notes.push(note.clone());
+        t.observe("", &s);
+        assert_eq!(texts(&t), ["note: deployed v2.3"]);
+        let e = t.newest_first().next().unwrap();
+        assert_eq!((e.source, e.at_unix), (Source::Note, 105), "at the moment it was written");
+
+        // From a recording, with nothing written here: listed from the frame.
+        let mut t = Timeline::default();
+        t.observe("web1", &s);
+        assert_eq!(texts(&t), ["note: deployed v2.3"]);
+        assert_eq!(t.newest_first().next().unwrap().host, "web1");
     }
 }

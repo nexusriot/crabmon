@@ -87,6 +87,8 @@ pub enum Mode {
     Silence,
     /// `E`: what happened, newest first, on every host watched.
     Events,
+    /// `N`: a note pinned to this moment.
+    Note,
 }
 
 /// What `run_app` must do after handling an event.
@@ -155,6 +157,9 @@ pub struct App {
     /// defeat the PID-reuse guard, because the recycled process would look like
     /// a perfectly valid target.
     pub pending_targets: Vec<Target>,
+    /// Notes written with `N`, waiting for the next sample to carry them
+    /// into the recording; see `notes`.
+    pub pending_notes: Vec<crate::notes::Note>,
 
     pub refresh: Duration,
     pub last_refresh: Instant,
@@ -189,12 +194,18 @@ pub struct App {
     /// mutes them on whichever host they fire.
     pub muted: Vec<crate::silence::Muted>,
     pub unit_name: String,
+    /// Whether the unit in the popup is the user manager's (`--user`).
+    pub unit_user: bool,
     pub unit_log: Vec<String>,
     pub unit_confirm: Option<crate::metrics::units::UnitVerb>,
-    /// What runs `systemctl` and reads the journal. Swapped in tests, which
-    /// must never restart a real unit.
-    pub unit_control: fn(crate::metrics::units::UnitVerb, &str) -> Result<(), String>,
-    pub unit_journal: fn(&str, usize) -> Vec<String>,
+    /// What runs `systemctl` and reads the journal, each told whether the
+    /// unit is a user unit. Swapped in tests, which must never restart a
+    /// real unit.
+    pub unit_control: fn(crate::metrics::units::UnitVerb, &str, bool) -> Result<(), String>,
+    pub unit_journal: fn(&str, usize, bool) -> Vec<String>,
+    /// Whether a unit the snapshot does not carry is a user unit. Swapped in
+    /// tests, which must run no `systemctl`.
+    pub unit_scope: fn(&str) -> bool,
     /// What running the hooks and notifications said — a post that failed, a
     /// hook killed, a flight dump written — newest last, for the `!` popup.
     /// The status line cannot be trusted with these: while the alert that
@@ -248,6 +259,9 @@ pub struct App {
     pub ports: HashMap<u32, Vec<u16>>,
     /// Which tick `ports` was filled for, and for which rows.
     ports_at: (u64, Vec<u32>),
+    /// Every process's listening ports, for a `port:` filter, and the
+    /// sample generation they were read at.
+    filter_ports: (u64, HashMap<u32, Vec<u16>>),
     /// Bumped once per sample, so the port lookup runs per tick rather than
     /// per draw — the UI redraws several times a second even when idle.
     generation: u64,
@@ -267,10 +281,33 @@ pub struct App {
     /// First visible line of whichever popup is open, and how many lines it
     /// last had room for.
     pub popup_scroll: usize,
+    /// `[keys]`: what the main view's keys have been rebound to.
+    pub keymap: crate::keys::KeyMap,
+    /// The one panel drawn over the whole layout, if `M` has picked one.
+    /// For the session only: it is a way of looking, not a setting.
+    pub maximized: Option<&'static str>,
+    /// The highlighted row of the events and alerts popups, which Enter
+    /// goes to. Counted in the rows the popup's search leaves.
+    pub popup_cursor: usize,
+    /// What `/` has typed into the events or alerts popup, lowercased as it
+    /// is matched; and whether keys are still going into it.
+    pub popup_query: String,
+    pub popup_typing: bool,
+    /// The events popup's own narrowing: one source, and the least level.
+    pub event_source: Option<crate::events::Source>,
+    pub event_level: crate::events::Level,
+    /// The alerts popup shows only the rules firing, and their history.
+    pub alerts_firing_only: bool,
     pub popup_height: usize,
     /// The frame the last tick saw, for sources that sample asynchronously.
     last_frame_id: Option<u64>,
     stale: bool,
+    /// Under `--replay`, the recorded time of the first frame the current
+    /// alert engine saw. Rules are timed on the recording's own clock from
+    /// there, as `record::scan_timeline` times them, so a hold time means the
+    /// same thing in a replay as it did live and lands where its marker is.
+    /// Cleared whenever the engine is rebuilt.
+    replay_origin: Option<u64>,
     /// Per-PID time series: the TREND column and the detail pane's charts.
     proc_hist: HashMap<u32, ProcSeries>,
     /// Sockets of the process whose detail pane is open, fetched on demand.
@@ -293,9 +330,11 @@ pub struct App {
     /// Newest-first audit entries, loaded when the viewer opens.
     pub audit_entries: Vec<String>,
 
-    /// Backing store for `rows()`; private so the view can only be replaced
-    /// through `rebuild_view`.
-    rows: Vec<ProcRow>,
+    /// Backing store for `rows()`: positions in `snap.procs`, in display
+    /// order. Private so the view can only be replaced through
+    /// `rebuild_view`, which every change to `snap` is followed by — the
+    /// positions mean nothing against any other frame.
+    rows: Vec<usize>,
 }
 
 impl App {
@@ -324,6 +363,7 @@ impl App {
             signal_index: 0,
             target: None,
             pending_targets: Vec::new(),
+            pending_notes: Vec::new(),
             last_refresh: Instant::now(),
             status: None,
             backlight_root: std::path::PathBuf::from("/sys/class/backlight"),
@@ -342,10 +382,12 @@ impl App {
             fleet_sort_desc: false,
             muted: Vec::new(),
             unit_name: String::new(),
+            unit_user: false,
             unit_log: Vec::new(),
             unit_confirm: None,
             unit_control: crate::metrics::units::control,
             unit_journal: crate::metrics::units::read_log,
+            unit_scope: crate::metrics::units::is_user_unit,
             alert_notes: std::collections::VecDeque::new(),
             replay_timeline: None,
             timeline_scan: None,
@@ -360,6 +402,7 @@ impl App {
             pinned: HashSet::new(),
             ports: HashMap::new(),
             ports_at: (0, Vec::new()),
+            filter_ports: (u64::MAX, HashMap::new()),
             generation: 0,
             fleet_selected: 0,
             fleet_scroll: 0,
@@ -370,9 +413,18 @@ impl App {
             group_page: 1,
             group_len: 0,
             popup_scroll: 0,
+            popup_cursor: 0,
+            keymap: crate::keys::KeyMap::default(),
+            maximized: None,
+            popup_query: String::new(),
+            popup_typing: false,
+            event_source: None,
+            event_level: crate::events::Level::Ok,
+            alerts_firing_only: false,
             popup_height: 1,
             last_frame_id: None,
             stale: false,
+            replay_origin: None,
             proc_hist: HashMap::new(),
             detail_sockets: Vec::new(),
             detail_files: None,
@@ -387,6 +439,18 @@ impl App {
             cfg,
         };
         app.last_frame_id = app.source.frame_id();
+        app.load_keymap();
+        // The first frame is taken here, not in `tick`, so the timeline never
+        // compares it with anything. Unit and kernel trouble shows anyway in
+        // the next frame, which repeats it; a note is in one frame only, and
+        // a replay whose first frame carried one dropped it. Found replaying
+        // a recording made on a VPS. Notes alone: a live source's first
+        // frame can be a placeholder, and observing all of it would mark the
+        // host as seen and lose the "(at start)" on what is already wrong.
+        let host = app.fleet_target().unwrap_or_default();
+        for n in app.snap.notes.clone() {
+            app.events.note(&host, &n);
+        }
         app.rebuild_view();
         app
     }
@@ -452,17 +516,40 @@ impl App {
         self.last_frame_id = id;
         self.stale = !fresh;
         if !fresh {
+            // The view is positions in `snap.procs`, and `snap` was just
+            // replaced. The same frame handed out again has the same rows in
+            // the same places, but the positions are only ever trusted
+            // against the frame they were taken from.
+            self.rebuild_view();
             return;
         }
 
+        // Into the frame that will be recorded, and so into every replay
+        // of it. The timeline already has them, and lists each once.
+        self.snap.notes.append(&mut self.pending_notes);
         self.record_history();
         self.alerts.muted = self.muted.clone();
         let host = self.fleet_target().unwrap_or_default();
         self.alerts.host = host.clone();
-        self.active_alerts = self.alerts.evaluate(&self.snap, self.started.elapsed().as_secs());
+        let now = self.rule_clock();
+        self.active_alerts = self.alerts.evaluate(&self.snap, now);
         self.events.observe(&host, &self.snap);
         self.events.alerts(&host, &self.alerts);
         self.rebuild_view();
+    }
+
+    /// The time, in seconds, that rules are evaluated at. Live, it is time
+    /// since start. In a replay it is the recording's own clock: frames are
+    /// played one per refresh whatever interval they were recorded at, so
+    /// wall time would make a 30-second hold fire after 30 seconds of
+    /// *watching* — a different frame from the one the timeline marks.
+    fn rule_clock(&mut self) -> u64 {
+        let at = self.snap.taken_at_unix;
+        if self.source.timeline().is_none() || at == 0 {
+            return self.started.elapsed().as_secs();
+        }
+        let origin = *self.replay_origin.get_or_insert(at);
+        at.saturating_sub(origin)
     }
 
     /// Whether the last tick produced nothing new, i.e. the source is still
@@ -558,56 +645,70 @@ impl App {
     pub fn rebuild_view(&mut self) {
         let hide_threads =
             !self.cfg.show_threads && crate::metrics::threads_are_distinguishable(&self.snap.procs);
-        let mut rows: Vec<ProcRow> = self
-            .snap
-            .procs
+        self.refresh_filter_ports();
+        let cx = filter::Context {
+            ports: self.filter.needs_ports().then_some(&self.filter_ports.1),
+            cpu_scale: self.cpu_scale(),
+        };
+        // Positions rather than copies: a row carries its command line,
+        // executable and working directory, and copying every one that
+        // matched on every refresh was most of what rebuilding the view cost.
+        let procs = &self.snap.procs;
+        let mut rows: Vec<usize> = procs
             .iter()
+            .enumerate()
             // A pinned process stays visible through the filter and the thread
             // hiding: pinning it is a more specific instruction than either.
-            .filter(|p| {
+            .filter(|(_, p)| {
                 self.pinned.contains(&p.pid)
-                    || ((!hide_threads || p.threads.is_some()) && self.filter.matches(p))
+                    || ((!hide_threads || p.threads.is_some()) && self.filter.matches_in(p, cx))
             })
-            .cloned()
+            .map(|(i, _)| i)
             .collect();
 
         if self.cfg.tree {
+            let matched: Vec<&ProcRow> = rows.iter().map(|&i| &procs[i]).collect();
             self.tree_rows = tree::flatten_collapsed(
-                &rows,
+                &matched,
                 self.cfg.sort_by,
                 self.cfg.sort_desc,
                 &self.collapsed,
             );
-            // `flatten` yields each index exactly once, so the rows can be moved
-            // into tree order rather than cloned a second time.
-            let mut ordered = Vec::with_capacity(self.tree_rows.len());
-            for t in &self.tree_rows {
-                ordered.push(std::mem::take(&mut rows[t.index]));
-            }
-            rows = ordered;
+            rows = self.tree_rows.iter().map(|t| rows[t.index]).collect();
         } else {
             self.tree_rows.clear();
+            let desc = self.cfg.sort_desc;
             match self.cfg.sort_by {
                 // Growth is a property of the series, not of the row, so the
-                // generic comparator cannot see it.
+                // generic comparator cannot see it. Looked up once per row
+                // rather than once per comparison.
                 SortBy::Growth => {
-                    let desc = self.cfg.sort_desc;
-                    let growth = |p: &ProcRow| self.mem_growth(p.pid).unwrap_or(i64::MIN);
-                    rows.sort_by(|a, b| {
-                        let primary = growth(a).cmp(&growth(b));
-                        let primary = if desc { primary.reverse() } else { primary };
-                        primary.then_with(|| a.pid.cmp(&b.pid))
+                    let mut keyed: Vec<(i64, u32, usize)> = rows
+                        .iter()
+                        .map(|&i| {
+                            let p = &procs[i];
+                            (self.mem_growth(p.pid).unwrap_or(i64::MIN), p.pid, i)
+                        })
+                        .collect();
+                    keyed.sort_unstable_by(|a, b| {
+                        let primary = if desc { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) };
+                        primary.then(a.1.cmp(&b.1))
                     });
+                    rows = keyed.into_iter().map(|(_, _, i)| i).collect();
                 }
-                key => sort::sort_rows(&mut rows, key, self.cfg.sort_desc),
+                // Unstable is safe: the comparator breaks every tie on PID,
+                // so no two rows compare equal.
+                key => {
+                    rows.sort_unstable_by(|&a, &b| sort::compare(&procs[a], &procs[b], key, desc))
+                }
             }
             // Pins float to the top of a flat list. In tree view they do not:
             // the ordering there is structural, and hoisting a child out of its
             // parent would draw a tree that is not one.
             if !self.pinned.is_empty() {
                 let pinned = &self.pinned;
-                let (mut top, rest): (Vec<ProcRow>, Vec<ProcRow>) =
-                    rows.into_iter().partition(|r| pinned.contains(&r.pid));
+                let (mut top, rest): (Vec<usize>, Vec<usize>) =
+                    rows.into_iter().partition(|&i| pinned.contains(&procs[i].pid));
                 top.extend(rest);
                 rows = top;
             }
@@ -619,7 +720,7 @@ impl App {
             Some(i) => i,
             None => self.selected.min(self.rows.len().saturating_sub(1)),
         };
-        self.selected_pid = self.rows.get(self.selected).map(|r| r.pid);
+        self.selected_pid = self.selected_row().map(|r| r.pid);
         self.clamp_scroll();
     }
 
@@ -757,8 +858,9 @@ impl App {
     /// the row the fleet cursor is on, because moving the cursor must not
     /// re-point every other panel at a different machine on the way past.
     pub fn fleet_target(&self) -> Option<String> {
-        let hosts = self.source.fleet();
-        hosts.get(self.source.selected_host()).map(|h| h.target.clone())
+        // Not `fleet()`: that copies every host's whole frame, and this is
+        // asked on every tick and for every row the fleet table draws.
+        self.source.host_target(self.source.selected_host())
     }
 
     /// Told by the fleet table how many rows it can show, and how many there
@@ -860,11 +962,35 @@ impl App {
 
     /// The aggregate table shown when grouping is active.
     pub fn groups(&self) -> Vec<GroupRow> {
-        group_rows(self.rows(), self.cfg.group_by, &self.snap)
+        group_rows(self.rows().iter(), self.cfg.group_by, &self.snap)
     }
 
     pub fn grouped(&self) -> bool {
         self.cfg.group_by != GroupBy::None
+    }
+
+    /// Listening ports for every process, for a filter with a `port:` term.
+    /// Read at most once per sample, and only while such a filter is set:
+    /// it walks every process's fd table, which the PORTS column avoids by
+    /// asking only about the rows on screen. Another host's processes cannot
+    /// be looked up here, so under `--remote` and `--replay` the table is
+    /// empty and the term matches nothing.
+    fn refresh_filter_ports(&mut self) {
+        if !self.filter.needs_ports() {
+            self.filter_ports = (u64::MAX, HashMap::new());
+            return;
+        }
+        if self.filter_ports.0 == self.generation {
+            return;
+        }
+        let ports = match self.samples_this_host() {
+            true => {
+                let pids: Vec<u32> = self.snap.procs.iter().map(|p| p.pid).collect();
+                sockets::listening_ports(&pids)
+            }
+            false => HashMap::new(),
+        };
+        self.filter_ports = (self.generation, ports);
     }
 
     /// Listening ports for the rows on screen, refreshed at most once per
@@ -952,8 +1078,11 @@ impl App {
         // A leaf has nothing to fold, and a marker on one would be noise.
         let has_children = self
             .tree_rows
-            .iter()
-            .find(|t| self.rows.get(t.index).is_some_and(|r| r.pid == pid))
+            // Positional: `tree_rows[k]` describes `rows()[k]`. Its `index`
+            // is the row's place before tree ordering, and looking that up in
+            // the ordered rows checked some other process for children.
+            .get(self.selected)
+            .filter(|_| self.rows().get(self.selected).is_some_and(|r| r.pid == pid))
             .is_some_and(|t| t.children > 0);
         if !has_children && !self.collapsed.contains(&pid) {
             self.set_status("nothing to fold under this process");
@@ -978,15 +1107,15 @@ impl App {
     }
 
     pub fn index_of_pid(&self, pid: u32) -> Option<usize> {
-        self.rows.iter().position(|r| r.pid == pid)
+        self.rows.iter().position(|&i| self.snap.procs[i].pid == pid)
     }
 
-    pub fn rows(&self) -> &[ProcRow] {
-        &self.rows
+    pub fn rows(&self) -> Rows<'_> {
+        Rows { procs: &self.snap.procs, order: &self.rows }
     }
 
     pub fn selected_row(&self) -> Option<&ProcRow> {
-        self.rows.get(self.selected)
+        self.rows().get(self.selected)
     }
 
     /// Brighten or dim the local screen by one step.
@@ -1042,7 +1171,7 @@ impl App {
             return;
         }
         self.selected = index.min(self.rows.len() - 1);
-        self.selected_pid = self.rows.get(self.selected).map(|r| r.pid);
+        self.selected_pid = self.selected_row().map(|r| r.pid);
         self.clamp_scroll();
     }
 
@@ -1080,16 +1209,23 @@ impl App {
         // line editing where there is a line and nothing where there is not.
         // AltGr reports as both, and is how some layouts type `@` and `\`, so
         // a key with both is still a character.
+        // A chord `[keys]` rebinds in the main view is the one exception: it
+        // has been given a meaning there.
         if let KeyCode::Char(c) = key.code {
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
             let alt = key.modifiers.contains(KeyModifiers::ALT);
-            if ctrl != alt {
+            let rebound =
+                self.mode == Mode::Normal && self.keymap.translate(key).is_none_or(|k| k != key);
+            if ctrl != alt && !rebound {
                 self.edit_line(c, ctrl);
                 return Action::None;
             }
         }
         match self.mode {
-            Mode::Normal => self.on_normal_key(key),
+            Mode::Normal => match self.keymap.translate(key) {
+                Some(key) => self.on_normal_key(key),
+                None => Action::None,
+            },
             Mode::Filter => {
                 self.on_filter_key(key);
                 Action::None
@@ -1126,6 +1262,10 @@ impl App {
                 self.on_silence_key(key);
                 Action::None
             }
+            Mode::Note => {
+                self.on_note_key(key);
+                Action::None
+            }
             Mode::Detail | Mode::Help | Mode::Alerts | Mode::AuditLog | Mode::Events => {
                 self.on_popup_key(key);
                 Action::None
@@ -1137,13 +1277,245 @@ impl App {
     /// coming back to the middle of it reads as a rendering bug.
     fn open_popup(&mut self, mode: Mode) {
         self.popup_scroll = 0;
+        self.popup_cursor = 0;
+        self.popup_query.clear();
+        self.popup_typing = false;
         self.mode = mode;
+    }
+
+    /// Whether the open popup has a cursor and a search: the two that list
+    /// things worth going to.
+    fn popup_navigable(&self) -> bool {
+        matches!(self.mode, Mode::Events | Mode::Alerts)
+    }
+
+    /// The events the popup shows, newest first: those of the chosen source,
+    /// at or above the chosen level, that mention the search.
+    pub fn visible_events(&self) -> Vec<&crate::events::Event> {
+        let needle = self.popup_query.to_lowercase();
+        self.events
+            .newest_first()
+            .filter(|e| self.event_source.is_none_or(|s| e.source == s))
+            .filter(|e| e.level >= self.event_level)
+            .filter(|e| e.mentions(&needle))
+            .collect()
+    }
+
+    /// The alerts popup's rows: the rules, what they did, and what
+    /// delivering it said, narrowed by the search and by `f`.
+    pub fn visible_alert_rows(&self) -> Vec<AlertRow<'_>> {
+        let needle = self.popup_query.to_lowercase();
+        let firing = |name: &str| self.active_alerts.iter().any(|a| a.name == name);
+        let mut rows: Vec<AlertRow> = self
+            .alerts
+            .rules
+            .iter()
+            .filter(|r| !self.alerts_firing_only || firing(&r.name))
+            .filter(|r| {
+                needle.is_empty()
+                    || r.name.to_lowercase().contains(&needle)
+                    || format!("{:?}", r.kind).to_lowercase().contains(&needle)
+                    || r.target.to_lowercase().contains(&needle)
+                    || r.query.to_lowercase().contains(&needle)
+            })
+            .map(AlertRow::Rule)
+            .collect();
+        rows.extend(
+            self.alerts
+                .history()
+                .filter(|e| !self.alerts_firing_only || firing(&e.name))
+                .filter(|e| {
+                    needle.is_empty()
+                        || e.name.to_lowercase().contains(&needle)
+                        || e.subject.to_lowercase().contains(&needle)
+                })
+                .map(AlertRow::History),
+        );
+        if !self.alerts_firing_only {
+            rows.extend(
+                self.alert_notes
+                    .iter()
+                    .rev()
+                    .filter(|(_, note)| needle.is_empty() || note.to_lowercase().contains(&needle))
+                    .map(|(at, note)| AlertRow::Note(*at, note.as_str())),
+            );
+        }
+        rows
+    }
+
+    /// Keys of the events and alerts popups beyond scrolling: a search, the
+    /// popup's own narrowing, a cursor, and Enter to go to the row.
+    /// Returns whether the key was theirs.
+    fn on_navigable_popup_key(&mut self, key: KeyEvent) -> bool {
+        if self.popup_typing {
+            match key.code {
+                KeyCode::Esc => {
+                    self.popup_query.clear();
+                    self.popup_typing = false;
+                }
+                KeyCode::Enter => self.popup_typing = false,
+                KeyCode::Backspace => {
+                    self.popup_query.pop();
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.popup_query.push(c)
+                }
+                KeyCode::Char('u') => self.popup_query.clear(),
+                _ => {}
+            }
+            self.popup_cursor = 0;
+            self.popup_scroll = 0;
+            return true;
+        }
+        let page = self.popup_page().max(1) as usize;
+        match key.code {
+            KeyCode::Char('/') => {
+                self.popup_typing = true;
+                return true;
+            }
+            // A search that is set is cleared first; Esc again closes.
+            KeyCode::Esc if !self.popup_query.is_empty() => {
+                self.popup_query.clear();
+            }
+            KeyCode::Char('s') if self.mode == Mode::Events => {
+                use crate::events::Source;
+                self.event_source = match self.event_source {
+                    None => Some(Source::ALL[0]),
+                    Some(s) => {
+                        let i = Source::ALL.iter().position(|x| *x == s).unwrap_or(0);
+                        Source::ALL.get(i + 1).copied()
+                    }
+                };
+            }
+            KeyCode::Char('w') if self.mode == Mode::Events => {
+                use crate::events::Level;
+                self.event_level = match self.event_level {
+                    Level::Ok | Level::Info => Level::Warn,
+                    Level::Warn => Level::Crit,
+                    Level::Crit => Level::Ok,
+                };
+            }
+            KeyCode::Char('f') if self.mode == Mode::Alerts => {
+                self.alerts_firing_only = !self.alerts_firing_only;
+            }
+            KeyCode::Down | KeyCode::Char('j') => return self.move_popup_cursor(1),
+            KeyCode::Up | KeyCode::Char('k') => return self.move_popup_cursor(-1),
+            KeyCode::PageDown | KeyCode::Char(' ') => return self.move_popup_cursor(page as isize),
+            KeyCode::PageUp => return self.move_popup_cursor(-(page as isize)),
+            KeyCode::Home => return self.move_popup_cursor(isize::MIN / 2),
+            KeyCode::End => return self.move_popup_cursor(isize::MAX / 2),
+            KeyCode::Enter => {
+                match self.mode {
+                    Mode::Events => self.go_to_event(),
+                    _ => self.go_to_alert_row(),
+                }
+                return true;
+            }
+            _ => return false,
+        }
+        self.popup_cursor = 0;
+        self.popup_scroll = 0;
+        true
+    }
+
+    fn move_popup_cursor(&mut self, delta: isize) -> bool {
+        let len = self.popup_lines();
+        if len == 0 {
+            return true;
+        }
+        let next = (self.popup_cursor as isize).saturating_add(delta).clamp(0, len as isize - 1);
+        self.popup_cursor = next as usize;
+        let page = self.popup_page().max(1) as usize;
+        if self.popup_cursor < self.popup_scroll {
+            self.popup_scroll = self.popup_cursor;
+        } else if self.popup_cursor >= self.popup_scroll + page {
+            self.popup_scroll = self.popup_cursor + 1 - page;
+        }
+        true
+    }
+
+    /// Enter in the events popup: to the host it happened on, and then to
+    /// what it was about — the process, the unit's own popup, or the rule.
+    fn go_to_event(&mut self) {
+        use crate::events::Subject;
+        let Some(event) = self.visible_events().get(self.popup_cursor).map(|e| (*e).clone()) else {
+            return;
+        };
+        self.mode = Mode::Normal;
+        if !event.host.is_empty() && self.fleet_target().as_deref() != Some(event.host.as_str()) {
+            let hosts = self.fleet();
+            match hosts.iter().position(|h| h.target == event.host) {
+                Some(i) => {
+                    self.fleet_selected = i;
+                    self.open_host();
+                }
+                None => {
+                    self.set_status(format!("{} is not in this fleet", event.host));
+                    return;
+                }
+            }
+        }
+        match event.subject {
+            Some(Subject::Process(pid)) => self.go_to_process(pid),
+            Some(Subject::Unit { name, user }) => self.open_unit_named(name, Some(user)),
+            Some(Subject::Rule(rule)) => {
+                self.open_popup(Mode::Alerts);
+                self.popup_query = rule.to_lowercase();
+            }
+            None => {}
+        }
+    }
+
+    /// Enter in the alerts popup: a rule that counts or watches processes
+    /// filters the table to them; any other has nowhere to go.
+    fn go_to_alert_row(&mut self) {
+        let name = match self.visible_alert_rows().get(self.popup_cursor) {
+            Some(AlertRow::Rule(r)) => r.name.clone(),
+            Some(AlertRow::History(e)) => e.name.clone(),
+            _ => return,
+        };
+        let Some(rule) = self.alerts.rules.iter().find(|r| r.name == name) else { return };
+        // A `proc` rule counts the processes its query matches, and a
+        // `trend` over processes follows them; every other kind is about the
+        // machine, or about units, whose `query` names those.
+        let query = match rule.kind {
+            crate::alerts::AlertKind::Proc | crate::alerts::AlertKind::Trend => rule.query.clone(),
+            _ => String::new(),
+        };
+        if query.trim().is_empty() {
+            self.set_status(format!("{name} is not about processes: nothing to show"));
+            return;
+        }
+        self.mode = Mode::Normal;
+        self.filter_text = query;
+        self.apply_filter();
+        self.set_status(format!("processes {name} watches"));
+    }
+
+    /// Put the cursor on a process, filtering down to it when the current
+    /// filter hides it.
+    fn go_to_process(&mut self, pid: u32) {
+        if !self.snap.procs.iter().any(|p| p.pid == pid) {
+            self.set_status(format!("process {pid} is no longer running"));
+            return;
+        }
+        if self.index_of_pid(pid).is_none() {
+            self.filter_text = format!("pid:{pid}");
+            self.apply_filter();
+        }
+        if let Some(i) = self.index_of_pid(pid) {
+            self.select(i);
+        }
+        self.cfg.layout = Layout::Processes;
     }
 
     /// Popups scroll rather than truncating. The key list alone is longer than
     /// an 80x24 terminal can show, so the rows past the bottom used to be
     /// simply unreachable.
     fn on_popup_key(&mut self, key: KeyEvent) {
+        if self.popup_navigable() && self.on_navigable_popup_key(key) {
+            return;
+        }
         let page = self.popup_page();
         match key.code {
             // The alerts popup is where a silence is wanted: the rule is in
@@ -1172,12 +1544,10 @@ impl App {
     /// Rows the open popup holds, so scrolling can stop at the end of them.
     pub fn popup_lines(&self) -> usize {
         match self.mode {
-            Mode::Help => crate::ui::popups::KEYS.len(),
-            Mode::Alerts => {
-                self.alerts.rules.len() + self.alerts.history_len() + self.alert_notes.len()
-            }
+            Mode::Help => crate::ui::popups::help_lines(self).len(),
+            Mode::Alerts => self.visible_alert_rows().len(),
             Mode::AuditLog => self.audit_entries.len(),
-            Mode::Events => self.events.len(),
+            Mode::Events => self.visible_events().len(),
             Mode::Unit => crate::ui::popups::UNIT_FIELDS + self.unit_log.len(),
             Mode::Detail => {
                 crate::ui::popups::DETAIL_FIELDS
@@ -1263,12 +1633,28 @@ impl App {
                 self.rebuild_view();
             }
             KeyCode::Tab => {
+                self.maximized = None;
                 self.cfg.layout = self.step_layout(true);
                 self.set_status(format!("layout: {}", self.cfg.layout.name()));
             }
             KeyCode::BackTab => {
+                self.maximized = None;
                 self.cfg.layout = self.step_layout(false);
                 self.set_status(format!("layout: {}", self.cfg.layout.name()));
+            }
+            KeyCode::Char('M') => self.cycle_maximized(),
+            KeyCode::Char('%') => {
+                use crate::config::CpuScale;
+                self.cfg.procs.cpu_scale = match self.cfg.procs.cpu_scale {
+                    CpuScale::Core => CpuScale::Machine,
+                    CpuScale::Machine => CpuScale::Core,
+                };
+                self.set_status(match self.cfg.procs.cpu_scale {
+                    CpuScale::Core => "process CPU% of one core",
+                    CpuScale::Machine => "process CPU% of the whole machine",
+                });
+                // `cpu>` filters compare against what the column shows.
+                self.rebuild_view();
             }
             KeyCode::Char('v') => {
                 self.cfg.show_virtual_ifaces = !self.cfg.show_virtual_ifaces;
@@ -1317,6 +1703,11 @@ impl App {
             KeyCode::Char('}') => self.scrub(10),
             KeyCode::Char('(') => self.jump_marker(false),
             KeyCode::Char(')') => self.jump_marker(true),
+            KeyCode::Char('N') => {
+                self.input.clear();
+                self.input_error = None;
+                self.mode = Mode::Note;
+            }
             KeyCode::Char(':') => {
                 if self.source.timeline().is_some() {
                     self.input.clear();
@@ -1585,6 +1976,7 @@ impl App {
     /// used to empty the timeline at every step. Found on a real recording.
     fn go_to_frame_from(&mut self, next: usize, continues: bool) {
         self.alerts = AlertEngine::configured(&self.cfg);
+        self.replay_origin = None;
         self.active_alerts.clear();
         if !continues {
             self.events.reset();
@@ -1635,7 +2027,15 @@ impl App {
             Err(e) => format!(": failed, {e}"),
         };
         let subject = if pid == 0 { name.to_string() } else { format!("{name} ({pid})") };
-        self.events.action(now, result.is_ok(), format!("{action} {subject}{outcome}"));
+        let about = match (&action, pid) {
+            (_, pid) if pid != 0 => Some(crate::events::Subject::Process(pid)),
+            (audit::Action::Unit { .. }, _) => {
+                Some(crate::events::Subject::Unit { name: name.to_string(), user: self.unit_user })
+            }
+            _ => None,
+        };
+        let text = format!("{action} {subject}{outcome}");
+        self.events.action_on(now, result.is_ok(), text, about);
         let Some(path) = self.audit_path.clone() else { return };
         let line = audit::format_entry(now, &action, pid, name, result);
         audit::append(&path, &line, self.cfg.audit.max_bytes);
@@ -1747,6 +2147,50 @@ impl App {
         }
     }
 
+    fn on_note_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.input.clear();
+                self.close_prompt();
+            }
+            KeyCode::Backspace => {
+                self.input.pop();
+            }
+            KeyCode::Char(c) => self.input.push(c),
+            KeyCode::Enter => match crate::notes::clean(&self.input) {
+                Some(text) => {
+                    self.add_note(text);
+                    self.input.clear();
+                    self.close_prompt();
+                }
+                None => self.input_error = Some("the note is empty".into()),
+            },
+            _ => {}
+        }
+    }
+
+    /// Pin a note to now: onto the timeline at once, and into the next
+    /// sample, which takes it into the recording. In a replay, onto the
+    /// timeline at the frame on screen; a replay is not recorded.
+    pub fn add_note(&mut self, text: String) {
+        let replay = self.source.timeline().is_some();
+        let at_unix = match replay {
+            true if self.snap.taken_at_unix > 0 => self.snap.taken_at_unix,
+            _ => SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        };
+        let note = crate::notes::Note { at_unix, text };
+        let host = self.fleet_target().unwrap_or_default();
+        self.events.note(&host, &note);
+        self.set_status(match (replay, self.paused) {
+            (true, _) => "noted on the timeline (a replay is not recorded)",
+            (false, true) => "noted; it reaches the recording when sampling resumes",
+            (false, false) => "noted",
+        });
+        if !replay {
+            self.pending_notes.push(note);
+        }
+    }
+
     /// Set or lift a silence. It reaches every engine on the next tick.
     pub fn apply_silence(&mut self, request: crate::silence::SilenceRequest) {
         use crate::silence::{Muted, SilenceRequest};
@@ -1803,15 +2247,34 @@ impl App {
             self.set_status("no systemd unit here: select a process or group that has one");
             return;
         };
-        let carried = self.snap.unit(&name).map(|u| u.log_tail.clone()).unwrap_or_default();
+        self.open_unit_named(name, None);
+    }
+
+    /// The unit popup for `name`; `user` when the caller already knows
+    /// which manager the unit belongs to.
+    fn open_unit_named(&mut self, name: String, user: Option<bool>) {
+        let known =
+            self.snap.units.iter().find(|u| u.name == name && user.is_none_or(|w| u.user == w));
+        let carried = known.map(|u| u.log_tail.clone()).unwrap_or_default();
+        // A unit in trouble says which manager it belongs to. A healthy one
+        // is not in the snapshot, so on this machine systemd is asked; for
+        // another machine's there is nothing to act on either way.
+        let user = match (user, known) {
+            (Some(user), _) => user,
+            (None, Some(u)) => u.user,
+            (None, None) => {
+                self.cfg.units.user && self.samples_this_host() && (self.unit_scope)(&name)
+            }
+        };
         self.unit_log = match carried.is_empty() && self.samples_this_host() {
             true => crate::metrics::units::redact_lines(
-                (self.unit_journal)(&name, 40),
+                (self.unit_journal)(&name, 40, user),
                 self.cfg.units.redact_logs,
             ),
             false => carried,
         };
         self.unit_name = name;
+        self.unit_user = user;
         self.unit_confirm = None;
         self.open_popup(Mode::Unit);
     }
@@ -1837,7 +2300,7 @@ impl App {
             KeyCode::Char('l') => {
                 if self.samples_this_host() {
                     self.unit_log = crate::metrics::units::redact_lines(
-                        (self.unit_journal)(&self.unit_name, 40),
+                        (self.unit_journal)(&self.unit_name, 40, self.unit_user),
                         self.cfg.units.redact_logs,
                     );
                     self.set_status(format!(
@@ -1862,15 +2325,16 @@ impl App {
 
     fn run_unit_verb(&mut self, verb: crate::metrics::units::UnitVerb) {
         let name = self.unit_name.clone();
-        let result = (self.unit_control)(verb, &name);
+        let result = (self.unit_control)(verb, &name, self.unit_user);
         if result.is_ok() {
             // What it did should show now, not at the next scheduled read.
             crate::metrics::units::refresh_now();
         }
         let action = audit::Action::Unit { verb: verb.name().to_string() };
+        let scope = if self.unit_user { "--user " } else { "" };
         match &result {
-            Ok(()) => self.set_status(format!("systemctl {} {name}: ok", verb.name())),
-            Err(e) => self.set_status(format!("systemctl {} {name}: {e}", verb.name())),
+            Ok(()) => self.set_status(format!("systemctl {scope}{} {name}: ok", verb.name())),
+            Err(e) => self.set_status(format!("systemctl {scope}{} {name}: {e}", verb.name())),
         }
         self.log_action(action, 0, &name, result.as_ref().map(|_| ()).map_err(|e| e.as_str()));
     }
@@ -1907,9 +2371,12 @@ impl App {
         }
         let line = match self.mode {
             Mode::Filter => &mut self.filter_text,
-            Mode::Seek | Mode::Silence | Mode::Renice | Mode::Affinity | Mode::IoPriority => {
-                &mut self.input
-            }
+            Mode::Seek
+            | Mode::Silence
+            | Mode::Note
+            | Mode::Renice
+            | Mode::Affinity
+            | Mode::IoPriority => &mut self.input,
             _ => return,
         };
         match c {
@@ -2344,7 +2811,7 @@ impl App {
         };
         let format = self.export_format();
         let mut snap = self.snap.clone();
-        snap.procs = self.rows.clone();
+        snap.procs = self.rows().to_vec();
         let snap = export::trim_procs(&snap, self.cfg.export.top_n);
         let snap = export::redact_commands(&snap, self.cfg.export.redact_commands);
         let path = export::export_path(&dir, snap.taken_at_unix, format);
@@ -2474,10 +2941,12 @@ impl App {
 
         self.theme = Theme::preset(&self.cfg.theme).unwrap_or_default();
         self.refresh = Duration::from_millis(self.cfg.refresh_ms);
+        self.load_keymap();
         // Rules are rebuilt from the file, which is the main reason to do
         // this at all — and the engine's hold times and series start again
         // with them, since a rule that has been edited is a new rule.
         self.alerts = AlertEngine::configured(&self.cfg);
+        self.replay_origin = None;
         self.host_alerts.clear();
         self.host_alert_seen.clear();
         self.active_alerts.clear();
@@ -2486,6 +2955,44 @@ impl App {
         }
         self.rebuild_view();
         self.set_status(format!("reloaded {}", path.display()));
+    }
+
+    /// Build the key map from `[keys]`, saying what could not be used.
+    fn load_keymap(&mut self) {
+        let (map, errors) = crate::keys::KeyMap::from_config(&self.cfg.keys);
+        self.keymap = map;
+        if !errors.is_empty() {
+            self.set_status(format!("[keys] ignored: {}", errors.join("; ")));
+        }
+    }
+
+    /// What a process's CPU% is multiplied by for display: 1 for a share of
+    /// one core, one over the core count for a share of the machine.
+    pub fn cpu_scale(&self) -> f32 {
+        match self.cfg.procs.cpu_scale {
+            crate::config::CpuScale::Core => 1.0,
+            crate::config::CpuScale::Machine => 1.0 / self.snap.host.logical_cores.max(1) as f32,
+        }
+    }
+
+    /// A process's CPU% as the table shows it.
+    pub fn proc_cpu(&self, p: &ProcRow) -> f32 {
+        p.cpu * self.cpu_scale()
+    }
+
+    /// `M`: the next panel there is something in, drawn over the whole
+    /// layout, and after the last, the layout again.
+    fn cycle_maximized(&mut self) {
+        let panels = crate::ui::maximizable(self);
+        let next = match self.maximized.and_then(|m| panels.iter().position(|p| *p == m)) {
+            Some(i) => panels.get(i + 1).copied(),
+            None => panels.first().copied(),
+        };
+        self.maximized = next;
+        self.set_status(match next {
+            Some(name) => format!("{name} maximised · M for the next panel"),
+            None => format!("layout: {}", self.cfg.layout.name()),
+        });
     }
 
     pub fn persist(&self) {
@@ -2511,11 +3018,11 @@ impl App {
 /// one series at a time, and the sparkline helpers take a slice.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProcSeries {
-    pub cpu: Vec<f32>,
+    pub cpu: Window<f32>,
     /// Resident memory, in bytes.
-    pub mem: Vec<u64>,
+    pub mem: Window<u64>,
     /// Read plus write, in bytes per second.
-    pub io: Vec<f32>,
+    pub io: Window<f32>,
     /// Which process this is a history *of*. A PID says only which slot the
     /// kernel handed out, and it hands the same one out again: without this,
     /// a process that exited between two samples left its trend and its
@@ -2532,9 +3039,9 @@ impl ProcSeries {
             self.io.clear();
         }
         self.started = p.start_time_unix;
-        push_bounded(&mut self.cpu, p.cpu);
-        push_bounded(&mut self.mem, p.mem);
-        push_bounded(&mut self.io, p.io_bps() as f32);
+        self.cpu.push(p.cpu);
+        self.mem.push(p.mem);
+        self.io.push(p.io_bps() as f32);
     }
 
     pub fn len(&self) -> usize {
@@ -2546,11 +3053,125 @@ impl ProcSeries {
     }
 }
 
-fn push_bounded<T>(buf: &mut Vec<T>, v: T) {
-    if buf.len() >= PROC_HIST_LEN {
-        buf.remove(0);
+/// The last `PROC_HIST_LEN` values of a series, readable as one contiguous
+/// slice.
+///
+/// Values are appended to a buffer twice that long and the window is its
+/// tail; only when the buffer is full is the older half dropped, in one
+/// move. A plain `Vec` with `remove(0)` moved the whole window on every
+/// sample — three series for every process on the machine, every refresh —
+/// while a `VecDeque` would wrap and stop being one slice, which is what the
+/// sparklines and the detail pane draw from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Window<T> {
+    buf: Vec<T>,
+}
+
+impl<T> Default for Window<T> {
+    fn default() -> Self {
+        Window { buf: Vec::new() }
     }
-    buf.push(v);
+}
+
+impl<T> Window<T> {
+    pub fn push(&mut self, v: T) {
+        if self.buf.len() >= 2 * PROC_HIST_LEN {
+            self.buf.drain(..PROC_HIST_LEN);
+        }
+        self.buf.push(v);
+    }
+
+    pub fn clear(&mut self) {
+        self.buf.clear();
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        &self.buf[self.buf.len().saturating_sub(PROC_HIST_LEN)..]
+    }
+}
+
+impl<T> std::ops::Deref for Window<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: PartialEq> PartialEq<Vec<T>> for Window<T> {
+    fn eq(&self, other: &Vec<T>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+/// The process table as it is drawn: the snapshot's rows, filtered and in
+/// display order, without copying them.
+#[derive(Clone, Copy)]
+pub struct Rows<'a> {
+    procs: &'a [ProcRow],
+    order: &'a [usize],
+}
+
+impl<'a> Rows<'a> {
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    pub fn get(&self, i: usize) -> Option<&'a ProcRow> {
+        self.order.get(i).and_then(|&p| self.procs.get(p))
+    }
+
+    pub fn first(&self) -> Option<&'a ProcRow> {
+        self.get(0)
+    }
+
+    pub fn last(&self) -> Option<&'a ProcRow> {
+        self.len().checked_sub(1).and_then(|i| self.get(i))
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &'a ProcRow> + ExactSizeIterator + 'a {
+        let procs = self.procs;
+        self.order.iter().map(move |&i| &procs[i])
+    }
+
+    /// The rows in `range`, clamped to the table.
+    pub fn range(&self, range: std::ops::Range<usize>) -> Rows<'a> {
+        let end = range.end.min(self.order.len());
+        let start = range.start.min(end);
+        Rows { procs: self.procs, order: &self.order[start..end] }
+    }
+
+    /// The rows as owned values, for the rare caller that needs them.
+    pub fn to_vec(&self) -> Vec<ProcRow> {
+        self.iter().cloned().collect()
+    }
+}
+
+impl std::ops::Index<usize> for Rows<'_> {
+    type Output = ProcRow;
+
+    fn index(&self, i: usize) -> &ProcRow {
+        &self.procs[self.order[i]]
+    }
+}
+
+impl std::fmt::Debug for Rows<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter().map(|r| r.pid)).finish()
+    }
+}
+
+/// One row of the alerts popup.
+#[derive(Debug, Clone, Copy)]
+pub enum AlertRow<'a> {
+    Rule(&'a crate::alerts::AlertRule),
+    History(&'a crate::alerts::AlertEvent),
+    /// What delivering a notification or running a hook said, and when.
+    Note(u64, &'a str),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2599,7 +3220,11 @@ impl GroupRow {
 ///
 /// Processes with no value for the chosen key are collected under `-`, so the
 /// totals still add up to the machine.
-pub fn group_rows(rows: &[ProcRow], by: GroupBy, snap: &Snapshot) -> Vec<GroupRow> {
+pub fn group_rows<'a>(
+    rows: impl IntoIterator<Item = &'a ProcRow>,
+    by: GroupBy,
+    snap: &Snapshot,
+) -> Vec<GroupRow> {
     if by == GroupBy::None {
         return Vec::new();
     }
@@ -3075,5 +3700,20 @@ mod tests {
 
         app.mode = Mode::Help;
         assert_eq!(app.popup_lines(), crate::ui::popups::KEYS.len());
+    }
+
+    /// The history window keeps the last `PROC_HIST_LEN` values, in order,
+    /// as one slice, however many have been pushed.
+    #[test]
+    fn a_window_keeps_the_most_recent_values_in_order() {
+        let mut w = Window::default();
+        for n in 0..(PROC_HIST_LEN * 5 + 7) {
+            w.push(n);
+            let want: Vec<usize> = (n.saturating_sub(PROC_HIST_LEN - 1)..=n).collect();
+            assert_eq!(w.as_slice(), want.as_slice(), "after pushing {n}");
+        }
+        assert!(w.buf.len() <= 2 * PROC_HIST_LEN, "the buffer stays bounded");
+        w.clear();
+        assert!(w.is_empty());
     }
 }

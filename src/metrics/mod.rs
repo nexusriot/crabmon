@@ -30,6 +30,7 @@ pub mod sockets;
 pub mod storage;
 pub mod sysinfo_source;
 pub mod units;
+pub mod waits;
 
 use serde::{Deserialize, Serialize};
 
@@ -202,6 +203,15 @@ pub struct ProcRow {
     /// says only that something is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub major_faults_ps: Option<f64>,
+    /// Time spent runnable but queued for a CPU, as a percentage of one
+    /// CPU's time, summed over the threads. `None` unless `[procs] wait` is
+    /// on, and on the first sample. See `metrics::waits`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_wait: Option<f32>,
+    /// Time blocked on block IO, as a percentage of one CPU's time, summed
+    /// over the threads. `None` unless the kernel's delay accounting is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub io_wait: Option<f32>,
     /// What the container is called, where the runtime's files say —
     /// `postgres`, or `pod/container` under Kubernetes. Display and
     /// filtering only; `container` stays the identity.
@@ -469,10 +479,36 @@ pub struct Snapshot {
     /// reported", not as a machine with no failed services.
     #[serde(default = "units::not_reported")]
     pub units_unreadable: Option<String>,
+    /// Processes started and gone since the last sample, and by whom. `None`
+    /// on a first sample and from sources that predate it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub churn: Option<waits::Churn>,
+    /// Notes taken in this sample — from `N`, or `--annotate` on this
+    /// machine. Each note is in one frame only.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<crate::notes::Note>,
     pub taken_at_unix: u64,
 }
 
 impl Snapshot {
+    /// Take on the notes of a frame this one replaces unseen.
+    ///
+    /// Sources that sample on another thread, or read a stream, keep only
+    /// the newest frame when several arrive between two looks. Everything
+    /// else a frame carries is restated by the next one — the kernel ring,
+    /// unit state, counters — but a note is in exactly one frame, so a
+    /// frame skipped took its note with it. Found over `--remote` on a VPS,
+    /// where a note written on the far end reached the viewer's recording
+    /// only when the timing happened to line up.
+    pub fn absorb_notes(&mut self, skipped: &mut Snapshot) {
+        if skipped.notes.is_empty() {
+            return;
+        }
+        let mut notes = std::mem::take(&mut skipped.notes);
+        notes.append(&mut self.notes);
+        self.notes = notes;
+    }
+
     /// Processes rather than tasks: on Linux the sampler reports every thread
     /// as a row of its own, and a real process is the row with a task count.
     /// Where nothing reports one, every row is a process. A fleet's PROCS
@@ -589,6 +625,13 @@ pub trait MetricSource {
     /// fleet layout out of everyone else's way.
     fn fleet(&self) -> Vec<FleetHost> {
         Vec::new()
+    }
+
+    /// The target name of host `index`, without the frames `fleet` copies.
+    /// Asked for several times per drawn frame, so a source that holds many
+    /// hosts should answer it from the name alone.
+    fn host_target(&self, index: usize) -> Option<String> {
+        self.fleet().into_iter().nth(index).map(|h| h.target)
     }
 
     /// Make `index` the host that `snapshot` returns. A no-op for a source
@@ -861,5 +904,20 @@ mod tests {
         };
         assert_eq!(snap.net_totals(false), (1000.0, 100.0));
         assert_eq!(snap.net_totals(true), (10900.0, 9190.0));
+    }
+
+    #[test]
+    fn a_replaced_frame_passes_its_notes_on_in_order() {
+        let note = |t: &str| crate::notes::Note { at_unix: 1, text: t.into() };
+        let mut skipped = Snapshot { notes: vec![note("first")], ..Default::default() };
+        let mut newer = Snapshot { notes: vec![note("second")], ..Default::default() };
+        newer.absorb_notes(&mut skipped);
+        assert_eq!(
+            newer.notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert!(skipped.notes.is_empty(), "moved, not copied");
+        newer.absorb_notes(&mut skipped);
+        assert_eq!(newer.notes.len(), 2);
     }
 }

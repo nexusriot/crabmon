@@ -152,6 +152,7 @@ pub fn run(cfg: &crate::config::Config, path: &Path) -> Report {
         pressure(),
         kernel_events(),
         systemd_units(cfg),
+        user_units(cfg),
         disk_health(cfg).with_required(cfg.smart.enabled),
         package_power(),
         cgroups(),
@@ -279,6 +280,31 @@ fn systemd_units(cfg: &crate::config::Config) -> Check {
         Err(e) => Check::new("systemd-units", Status::Unavailable, e).with_remedy(
             "without systemd there are no units to watch, and `kind = \"unit\"` rules measure nothing",
         ),
+    }
+}
+
+fn user_units(cfg: &crate::config::Config) -> Check {
+    if !cfg!(target_os = "linux") {
+        return Check::new("user-units", Status::Unavailable, "systemd needs Linux");
+    }
+    if !cfg.units.enabled || !cfg.units.user {
+        return Check::new("user-units", Status::Unavailable, "[units] enabled or user is off");
+    }
+    match crate::metrics::units::probe_user() {
+        Ok(n) => Check::new(
+            "user-units",
+            Status::Ok,
+            format!(
+                "systemctl --user answers for {n} loaded services; they are reported beside                  the system's, marked (user)"
+            ),
+        ),
+        Err(_) => Check::new(
+            "user-units",
+            Status::Unavailable,
+            "no user service manager for this user (root has none; neither has an SSH \
+             session without lingering)",
+        )
+        .with_remedy("`loginctl enable-linger` starts one that outlives the session"),
     }
 }
 

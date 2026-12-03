@@ -1,5 +1,6 @@
 //! Process-tree flattening for the tree view (`T`).
 
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 
 use crate::metrics::ProcRow;
@@ -24,7 +25,7 @@ pub struct TreeRow {
 /// Processes whose parent is not in `rows` (filtered out, or already reaped)
 /// become roots, so a filtered tree never hides matching processes. Parent
 /// cycles are broken by visiting each pid at most once.
-pub fn flatten(rows: &[ProcRow], key: SortBy, desc: bool) -> Vec<TreeRow> {
+pub fn flatten<R: Borrow<ProcRow>>(rows: &[R], key: SortBy, desc: bool) -> Vec<TreeRow> {
     flatten_collapsed(rows, key, desc, &HashSet::new())
 }
 
@@ -34,17 +35,19 @@ pub fn flatten(rows: &[ProcRow], key: SortBy, desc: bool) -> Vec<TreeRow> {
 /// the table, and the tree view's whole claim is that structure makes a
 /// process list readable. Folding one away is what makes that true on a real
 /// machine.
-pub fn flatten_collapsed(
-    rows: &[ProcRow],
+pub fn flatten_collapsed<R: Borrow<ProcRow>>(
+    rows: &[R],
     key: SortBy,
     desc: bool,
     collapsed: &HashSet<u32>,
 ) -> Vec<TreeRow> {
-    let index_of: HashMap<u32, usize> = rows.iter().enumerate().map(|(i, r)| (r.pid, i)).collect();
+    let index_of: HashMap<u32, usize> =
+        rows.iter().enumerate().map(|(i, r)| (r.borrow().pid, i)).collect();
 
     let mut children: HashMap<u32, Vec<usize>> = HashMap::new();
     let mut roots: Vec<usize> = Vec::new();
     for (i, r) in rows.iter().enumerate() {
+        let r = r.borrow();
         match r.ppid {
             // A process that is its own parent would loop forever.
             Some(pp) if pp != r.pid && index_of.contains_key(&pp) => {
@@ -54,7 +57,7 @@ pub fn flatten_collapsed(
         }
     }
 
-    let order = |a: &usize, b: &usize| compare(&rows[*a], &rows[*b], key, desc);
+    let order = |a: &usize, b: &usize| compare(rows[*a].borrow(), rows[*b].borrow(), key, desc);
     roots.sort_by(order);
     for kids in children.values_mut() {
         kids.sort_by(order);
@@ -72,7 +75,7 @@ pub fn flatten_collapsed(
     // roots in sort order.
     if out.len() < rows.len() {
         let mut stranded: Vec<usize> =
-            (0..rows.len()).filter(|i| !visited.contains(&rows[*i].pid)).collect();
+            (0..rows.len()).filter(|i| !visited.contains(&rows[*i].borrow().pid)).collect();
         stranded.sort_by(order);
         walk(rows, &children, &stranded, collapsed, &mut out, &mut visited);
     }
@@ -82,8 +85,8 @@ pub fn flatten_collapsed(
 /// Depth-first walk from `seeds`, skipping pids already in `visited`.
 ///
 /// An explicit stack: a deep tree must not blow the real one.
-fn walk(
-    rows: &[ProcRow],
+fn walk<R: Borrow<ProcRow>>(
+    rows: &[R],
     children: &HashMap<u32, Vec<usize>>,
     seeds: &[usize],
     collapsed: &HashSet<u32>,
@@ -94,7 +97,7 @@ fn walk(
         seeds.iter().enumerate().rev().map(|(n, i)| (*i, 0usize, n + 1 == seeds.len())).collect();
 
     while let Some((idx, depth, last)) = stack.pop() {
-        let pid = rows[idx].pid;
+        let pid = rows[idx].borrow().pid;
         if !visited.insert(pid) {
             continue;
         }
@@ -127,13 +130,17 @@ fn walk(
 }
 
 /// Every descendant of `pid`, counted once.
-fn subtree_size(rows: &[ProcRow], children: &HashMap<u32, Vec<usize>>, pid: u32) -> usize {
+fn subtree_size<R: Borrow<ProcRow>>(
+    rows: &[R],
+    children: &HashMap<u32, Vec<usize>>,
+    pid: u32,
+) -> usize {
     let mut seen: HashSet<u32> = HashSet::new();
     let mut stack = vec![pid];
     let mut count = 0;
     while let Some(next) = stack.pop() {
         for idx in children.get(&next).into_iter().flatten() {
-            let child = rows[*idx].pid;
+            let child = rows[*idx].borrow().pid;
             if seen.insert(child) {
                 count += 1;
                 stack.push(child);
@@ -144,8 +151,8 @@ fn subtree_size(rows: &[ProcRow], children: &HashMap<u32, Vec<usize>>, pid: u32)
 }
 
 /// Mark a hidden subtree as visited so nothing else draws it.
-fn mark_subtree(
-    rows: &[ProcRow],
+fn mark_subtree<R: Borrow<ProcRow>>(
+    rows: &[R],
     children: &HashMap<u32, Vec<usize>>,
     pid: u32,
     visited: &mut HashSet<u32>,
@@ -153,7 +160,7 @@ fn mark_subtree(
     let mut stack = vec![pid];
     while let Some(next) = stack.pop() {
         for idx in children.get(&next).into_iter().flatten() {
-            let child = rows[*idx].pid;
+            let child = rows[*idx].borrow().pid;
             if visited.insert(child) {
                 stack.push(child);
             }

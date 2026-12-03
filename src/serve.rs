@@ -361,6 +361,15 @@ pub fn render_host(
             "gauge",
             &plain(vm.major_faults_ps),
         );
+        if let Some(forks) = vm.forks_ps {
+            metric(
+                &mut out,
+                "forks_per_second",
+                "Tasks (processes and threads) created per second, including short-lived ones.",
+                "gauge",
+                &plain(forks),
+            );
+        }
         if let Some(n) = vm.oom_kills {
             metric(
                 &mut out,
@@ -583,8 +592,12 @@ pub fn render_host(
             "gauge",
             &[(String::new(), snap.units_in(UnitState::CrashLoop) as f64)],
         );
-        let unit =
-            |u: &crate::metrics::units::UnitHealth| format!("unit=\"{}\"", escape_label(&u.name));
+        // A user unit is labelled as one; a system unit keeps the label set
+        // it always had, so existing dashboards and alert rules still match.
+        let unit = |u: &crate::metrics::units::UnitHealth| match u.user {
+            true => format!("unit=\"{}\",scope=\"user\"", escape_label(&u.name)),
+            false => format!("unit=\"{}\"", escape_label(&u.name)),
+        };
         metric(
             &mut out,
             "systemd_unit_restarts_total",

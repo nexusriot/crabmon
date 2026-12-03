@@ -862,6 +862,13 @@ fn every_filter_field_is_documented_in_both_places() {
         "time>",
         "fd>",
         "fd%>",
+        "port:",
+        "swap>",
+        "net>",
+        "rx>",
+        "tx>",
+        "majflt>",
+        "cmd~",
     ] {
         assert!(readme_block.contains(term), "the README's filter table omits {term}");
         assert!(man_block.contains(term), "the man page's filter table omits {term}");

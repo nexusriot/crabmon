@@ -9,7 +9,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Every long flag the parser accepts. The docs tests check this against the
 /// README, the man page and the shell completions.
-pub const LONG_FLAGS: [&str; 34] = [
+pub const LONG_FLAGS: [&str; 35] = [
     "--refresh",
     "--sort",
     "--ascending",
@@ -37,6 +37,7 @@ pub const LONG_FLAGS: [&str; 34] = [
     "--alerts",
     "--diff",
     "--doctor",
+    "--annotate",
     "--watch",
     "--watch-rule",
     "--watch-for",
@@ -83,6 +84,8 @@ pub struct Args {
     pub diff: Option<(String, Option<String>)>,
     /// Report what this machine will and will not let crabmon see.
     pub doctor: bool,
+    /// Leave a note for every crabmon sampling this machine, and exit.
+    pub annotate: Option<String>,
     /// Headless: watch for processes matching this query.
     pub watch: Option<String>,
     /// Headless: watch for a metric condition, e.g. `cpu>=90` or `proc:nginx<1`.
@@ -116,7 +119,7 @@ USAGE:
 
 OPTIONS:
     -r, --refresh <MS>       Refresh interval, {min}-{max} ms
-    -s, --sort <KEY>         pid|name|cpu|mem|virt|disk|time|user|state|threads|nice|fds|pss|growth|majflt|swap|net
+    -s, --sort <KEY>         pid|name|cpu|mem|virt|disk|time|user|state|threads|nice|fds|pss|growth|majflt|swap|net|wait|iowait
     -a, --ascending          Sort ascending
     -d, --descending         Sort descending (the default)
     -f, --filter <QUERY>     Initial process filter, e.g. 'user:root cpu>5'
@@ -146,6 +149,8 @@ OPTIONS:
         --alerts             With --serve/--stream: run alert rules headlessly
         --diff <A> [B]       Compare two snapshots, or one recording end to end
         --doctor             Report what this host lets crabmon measure, and exit
+        --annotate <TEXT>    Note TEXT on the timeline and in the recordings of
+                             every crabmon sampling this host, and exit
         --watch <QUERY>      Wait for processes matching QUERY, then exit 1
         --watch-rule <EXPR>  ...or for a metric: 'cpu>=90', 'proc:nginx<1'
         --watch-for <SECS>   ...only if the match holds this long
@@ -307,6 +312,13 @@ where
             "--serve" => out.serve = Some(take_value(&mut i, &args, inline, &flag)?),
             "--stream" => out.stream = true,
             "--doctor" => out.doctor = true,
+            "--annotate" => {
+                let v = take_value(&mut i, &args, inline, &flag)?;
+                if crate::notes::clean(&v).is_none() {
+                    return Err("--annotate needs some text".into());
+                }
+                out.annotate = Some(v);
+            }
             "--alerts" => out.alerts = true,
             "--diff" => {
                 let a = take_value(&mut i, &args, inline, &flag)?;
@@ -324,7 +336,7 @@ where
                 // waits out its whole timeout and then reports, truthfully,
                 // that nothing ever matched. `--filter` and `--watch-rule`
                 // are both checked here for the same reason.
-                crate::filter::parse(&v).map_err(|e| format!("bad --watch: {e}"))?;
+                crate::filter::parse_headless(&v).map_err(|e| format!("bad --watch: {e}"))?;
                 out.watch = Some(v);
             }
             "--watch-rule" => {
@@ -400,11 +412,12 @@ where
         out.watch.is_some() || out.watch_rule.is_some(),
         out.diff.is_some(),
         out.doctor,
+        out.annotate.is_some(),
     ];
     if headless.iter().filter(|s| **s).count() > 1 {
-        return Err(
-            "--once, --serve, --stream, --watch, --diff and --doctor are mutually exclusive".into(),
-        );
+        return Err("--once, --serve, --stream, --watch, --diff, --doctor and --annotate are \
+                    mutually exclusive"
+            .into());
     }
     if out.watch.is_some() && out.watch_rule.is_some() {
         return Err("--watch and --watch-rule cannot be combined".into());
@@ -716,5 +729,15 @@ mod tests {
         }
         // A value that merely looks flag-ish is still a value.
         assert_eq!(run(&["--filter", "name:-x"]).filter.as_deref(), Some("name:-x"));
+    }
+
+    #[test]
+    fn annotate_takes_a_note_and_nothing_else() {
+        assert_eq!(
+            run(&["--annotate", "deployed v2.3"]).annotate.as_deref(),
+            Some("deployed v2.3")
+        );
+        assert!(parse(["--annotate", "  "]).unwrap_err().contains("needs some text"));
+        assert!(parse(["--annotate", "x", "--once"]).unwrap_err().contains("mutually exclusive"));
     }
 }

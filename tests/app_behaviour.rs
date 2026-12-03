@@ -1628,16 +1628,28 @@ fn the_fleet_cursor_follows_its_host_on_the_very_first_sort() {
 use std::sync::Mutex;
 static UNIT_CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-fn fake_control(verb: crabmon::metrics::units::UnitVerb, unit: &str) -> Result<(), String> {
-    UNIT_CALLS.lock().unwrap().push(format!("{} {unit}", verb.name()));
+fn fake_control(
+    verb: crabmon::metrics::units::UnitVerb,
+    unit: &str,
+    user: bool,
+) -> Result<(), String> {
+    let scope = if user { "--user " } else { "" };
+    UNIT_CALLS.lock().unwrap().push(format!("{scope}{} {unit}", verb.name()));
     match unit {
         "denied.service" => Err("Access denied".into()),
         _ => Ok(()),
     }
 }
 
-fn fake_journal(unit: &str, n: usize) -> Vec<String> {
-    vec![format!("{unit}: read {n} lines locally")]
+fn fake_journal(unit: &str, n: usize, user: bool) -> Vec<String> {
+    let scope = if user { " (user)" } else { "" };
+    vec![format!("{unit}{scope}: read {n} lines locally")]
+}
+
+/// Tests run no `systemctl`: a unit the snapshot does not carry is a system
+/// unit unless the test says otherwise.
+fn system_scope(_: &str) -> bool {
+    false
 }
 
 fn unit_app(units: Vec<crabmon::metrics::units::UnitHealth>) -> crabmon::App {
@@ -1650,6 +1662,7 @@ fn unit_app(units: Vec<crabmon::metrics::units::UnitHealth>) -> crabmon::App {
     let mut a = crabmon::App::new(common::config(), Box::new(FakeSource::single(snap)));
     a.unit_control = fake_control;
     a.unit_journal = fake_journal;
+    a.unit_scope = system_scope;
     a.tick();
     a
 }
@@ -1736,7 +1749,8 @@ fn a_unit_that_is_not_this_machines_is_read_only() {
         Box::new(crabmon::record::ReplaySource::from_frames(vec![snap], "rec")),
     );
     a.unit_control = fake_control;
-    a.unit_journal = |_: &str, _: usize| panic!("must not read this machine's journal");
+    a.unit_journal = |_: &str, _: usize, _: bool| panic!("must not read this machine's journal");
+    a.unit_scope = |_: &str| panic!("must not ask this machine's systemd");
     a.tick();
     a.on_key(key('u'));
     assert_eq!(a.unit_log, ["carried from the far end"]);
@@ -1821,7 +1835,7 @@ fn silenced_rules_are_not_counted_in_the_fleet_alert_column() {
 /// carried in snapshots, unless `[units] redact_logs` is off.
 #[test]
 fn a_journal_read_for_the_popup_is_redacted_unless_switched_off() {
-    let leaky = |_: &str, _: usize| vec!["api: db password=hunter2 rejected".to_string()];
+    let leaky = |_: &str, _: usize, _: bool| vec!["api: db password=hunter2 rejected".to_string()];
     let mut a = unit_app(Vec::new());
     a.unit_journal = leaky;
     a.on_key(key('u'));
@@ -2015,4 +2029,430 @@ fn altgr_still_types_a_character() {
     a.on_key(key('/'));
     a.on_key(chord('@', KeyModifiers::CONTROL | KeyModifiers::ALT));
     assert_eq!(a.filter_text, "@");
+}
+
+/// Frames are replayed one per refresh whatever interval they were recorded
+/// at, so a hold time has to be measured on the recording's clock. Timed by
+/// the wall clock, a 30-second hold over frames ten seconds apart fired after
+/// 30 seconds of watching rather than at the frame the timeline marks, or —
+/// stepping quickly — not at all.
+#[test]
+fn a_replay_times_hold_times_on_the_recordings_own_clock() {
+    let mut cfg = common::config();
+    cfg.alerts = vec![crabmon::watch::parse_rule("cpu>=0", 30).unwrap()];
+    let frames: Vec<_> = (0..6)
+        .map(|i| {
+            let mut s = snapshot();
+            s.taken_at_unix = 1_000 + i * 10;
+            s
+        })
+        .collect();
+    let mut a =
+        crabmon::App::new(cfg, Box::new(crabmon::record::ReplaySource::from_frames(frames, "rec")));
+    let mut origin = None;
+    for _ in 0..6 {
+        a.tick();
+        let at = a.snap.taken_at_unix;
+        let first = *origin.get_or_insert(at);
+        let held = at - first;
+        assert_eq!(
+            !a.active_alerts.is_empty(),
+            held >= 30,
+            "frame at +{held}s of recorded time, within a second of wall time"
+        );
+    }
+    assert!(!a.active_alerts.is_empty(), "the rule fired during the replay");
+}
+
+/// A user unit is restarted, and its journal read, through the user's own
+/// service manager — `systemctl --user` — never the system's unit of that
+/// name. A healthy one, which the snapshot does not carry, is asked about.
+#[test]
+fn a_user_unit_is_controlled_through_the_user_manager() {
+    use crabmon::metrics::units::{UnitHealth, UnitState};
+    let failed = UnitHealth {
+        name: "api.service".into(),
+        active: "failed".into(),
+        state: UnitState::Failed,
+        user: true,
+        ..Default::default()
+    };
+    let mut a = unit_app(vec![failed]);
+    a.on_key(key('u'));
+    assert!(a.unit_user, "the snapshot says whose unit it is");
+    a.on_key(key('l'));
+    assert_eq!(a.unit_log, ["api.service (user): read 40 lines locally"]);
+    a.on_key(key('r'));
+    a.on_key(key('y'));
+    assert!(
+        UNIT_CALLS.lock().unwrap().iter().any(|c| c == "--user restart api.service"),
+        "{:?}",
+        UNIT_CALLS.lock().unwrap()
+    );
+    assert!(a.status_text().is_some_and(|s| s.contains("systemctl --user restart")));
+
+    // Healthy, so not in the snapshot: systemd is asked which manager has it.
+    let mut a = unit_app(Vec::new());
+    a.unit_scope = |name: &str| name == "api.service";
+    a.on_key(key('u'));
+    assert!(a.unit_user);
+    assert_eq!(a.unit_log, ["api.service (user): read 40 lines locally"]);
+
+    // ...unless user units are switched off.
+    let mut a = unit_app(Vec::new());
+    a.cfg.units.user = false;
+    a.unit_scope = |_: &str| panic!("must not ask when [units] user is off");
+    a.on_key(key('u'));
+    assert!(!a.unit_user);
+}
+
+/// `o` folds the process under the cursor. The tree is drawn in a different
+/// order from the snapshot's, and the check for children used to look a row
+/// up by its place *before* tree ordering — so on a parent it inspected some
+/// other process, found no children, and refused to fold.
+#[test]
+fn folding_checks_the_process_under_the_cursor_for_children() {
+    let mut snap = snapshot();
+    snap.procs = vec![
+        common::proc_row(20, Some(10), "child", 5.0, 1),
+        common::proc_row(30, Some(1), "leaf", 1.0, 1),
+        common::proc_row(10, Some(1), "parent", 50.0, 1),
+    ];
+    for p in &mut snap.procs {
+        p.threads = Some(1);
+    }
+    let mut cfg = common::config();
+    cfg.tree = true;
+    cfg.sort_by = crabmon::sort::SortBy::Cpu;
+    cfg.sort_desc = true;
+    let mut a = crabmon::App::new(cfg, Box::new(FakeSource::single(snap)));
+    a.tick();
+    let order: Vec<u32> = a.rows().iter().map(|r| r.pid).collect();
+    assert_eq!(order, [10, 20, 30], "tree order, not the snapshot's");
+    assert_eq!(a.selected_row().map(|r| r.pid), Some(10));
+    a.on_key(key('o'));
+    assert!(a.collapsed.contains(&10), "{:?}", a.status_text());
+    let order: Vec<u32> = a.rows().iter().map(|r| r.pid).collect();
+    assert_eq!(order, [10, 30], "the child is folded away");
+}
+
+// ------------------------------------------------- events and alerts popups
+
+fn event(
+    source: crabmon::events::Source,
+    level: crabmon::events::Level,
+    host: &str,
+    text: &str,
+    subject: Option<crabmon::events::Subject>,
+) -> crabmon::events::Event {
+    crabmon::events::Event {
+        at_unix: 1_700_000_000,
+        source,
+        level,
+        host: host.into(),
+        text: text.into(),
+        subject,
+    }
+}
+
+fn type_keys(a: &mut crabmon::App, text: &str) {
+    for c in text.chars() {
+        a.on_key(key(c));
+    }
+}
+
+/// `/` searches the events popup, `s` narrows it to one source and `w` to
+/// the worse levels; each narrowing puts the cursor back at the top.
+#[test]
+fn the_events_popup_searches_and_narrows() {
+    use crabmon::events::{Level, Source, Subject};
+    let mut a = common::app();
+    a.tick();
+    a.events.push(event(Source::Kernel, Level::Crit, "", "OOM: python3 (42)", None));
+    a.events.push(event(Source::Unit, Level::Warn, "", "api.service restarting", None));
+    a.events.push(event(
+        Source::Action,
+        Level::Info,
+        "",
+        "SIGTERM nginx (7)",
+        Some(Subject::Process(7)),
+    ));
+    a.on_key(key('E'));
+    let shown =
+        |a: &crabmon::App| a.visible_events().iter().map(|e| e.text.clone()).collect::<Vec<_>>();
+    assert_eq!(shown(&a).len(), 3);
+
+    a.on_key(key('/'));
+    type_keys(&mut a, "OOM");
+    assert!(a.popup_typing);
+    assert_eq!(shown(&a), ["OOM: python3 (42)"], "case-insensitive");
+    a.on_key(code(KeyCode::Enter));
+    assert!(!a.popup_typing && a.mode == Mode::Events, "Enter ends the search, not the popup");
+    a.on_key(code(KeyCode::Esc));
+    assert_eq!(shown(&a).len(), 3, "Esc clears a set search first");
+    assert_eq!(a.mode, Mode::Events);
+
+    a.on_key(key('s'));
+    assert_eq!(a.event_source, Some(Source::Alert));
+    a.on_key(key('s'));
+    assert_eq!(shown(&a), ["OOM: python3 (42)"], "kernel only");
+    for _ in 2..Source::ALL.len() {
+        a.on_key(key('s'));
+    }
+    assert_eq!(a.event_source, Some(Source::Note), "the last source");
+    a.on_key(key('s'));
+    assert_eq!(a.event_source, None, "and round to every source again");
+
+    a.on_key(key('w'));
+    assert_eq!(shown(&a).len(), 2, "warn and worse");
+    a.on_key(key('w'));
+    assert_eq!(shown(&a), ["OOM: python3 (42)"], "crit only");
+    a.on_key(key('w'));
+    assert_eq!(shown(&a).len(), 3);
+
+    a.on_key(code(KeyCode::Esc));
+    assert_eq!(a.mode, Mode::Normal);
+}
+
+/// Enter goes to what an event was about: the process, or the unit's own
+/// popup, or the rule in the alerts popup.
+#[test]
+fn enter_in_the_events_popup_goes_to_the_events_subject() {
+    use crabmon::events::{Level, Source, Subject};
+    let mut a = common::app();
+    a.unit_scope = system_scope;
+    a.unit_journal = fake_journal;
+    a.tick();
+    let pid = a.rows().last().unwrap().pid;
+    a.events.push(event(Source::Action, Level::Info, "", "renice", Some(Subject::Process(pid))));
+    a.on_key(key('E'));
+    a.on_key(code(KeyCode::Enter));
+    assert_eq!(a.mode, Mode::Normal);
+    assert_eq!(a.selected_row().map(|r| r.pid), Some(pid), "the cursor is on it");
+
+    // A process the filter hides is filtered to.
+    a.on_key(key('/'));
+    type_keys(&mut a, "nothing-is-called-this");
+    a.on_key(code(KeyCode::Enter));
+    assert!(a.rows().is_empty());
+    a.on_key(key('E'));
+    a.on_key(code(KeyCode::Enter));
+    assert_eq!(a.selected_row().map(|r| r.pid), Some(pid));
+    assert_eq!(a.filter_text, format!("pid:{pid}"));
+
+    // One that has exited says so.
+    a.events.push(event(Source::Kernel, Level::Crit, "", "OOM", Some(Subject::Process(999_999))));
+    a.on_key(key('E'));
+    a.on_key(code(KeyCode::Enter));
+    assert!(a.status_text().is_some_and(|s| s.contains("no longer running")));
+
+    let unit = Subject::Unit { name: "api.service".into(), user: true };
+    a.events.push(event(Source::Unit, Level::Crit, "", "api.service (user) failed", Some(unit)));
+    a.on_key(key('E'));
+    a.on_key(code(KeyCode::Enter));
+    assert_eq!(a.mode, Mode::Unit);
+    assert_eq!(a.unit_name, "api.service");
+    assert!(a.unit_user, "the event said whose unit it is");
+    a.on_key(code(KeyCode::Esc));
+
+    a.events.push(event(
+        Source::Alert,
+        Level::Crit,
+        "",
+        "Busy fired",
+        Some(Subject::Rule("Busy".into())),
+    ));
+    a.on_key(key('E'));
+    a.on_key(code(KeyCode::Enter));
+    assert_eq!(a.mode, Mode::Alerts);
+    assert_eq!(a.popup_query, "busy", "the alerts popup opens searching for the rule");
+}
+
+/// In a fleet, Enter on another host's event switches to that host first.
+#[test]
+fn enter_on_another_hosts_event_switches_to_it() {
+    use crabmon::events::{Level, Source};
+    let mut a = fleet_app(&[("web-1", 10.0), ("db-1", 20.0)]);
+    a.tick();
+    a.events.push(event(Source::Host, Level::Crit, "db-1", "not answering", None));
+    a.on_key(key('E'));
+    a.on_key(code(KeyCode::Enter));
+    assert_eq!(a.fleet_target().as_deref(), Some("db-1"));
+}
+
+/// `f` shows only what is firing, and Enter on a rule about processes
+/// filters the table to them.
+#[test]
+fn the_alerts_popup_narrows_to_what_is_firing_and_shows_its_processes() {
+    let mut cfg = common::config();
+    cfg.alerts = vec![
+        crabmon::watch::parse_rule("cpu>=0", 0).unwrap(),
+        crabmon::watch::parse_rule("mem>=101", 0).unwrap(),
+        crabmon::watch::parse_rule("proc:firefox>=1", 0).unwrap(),
+    ];
+    cfg.alerts[0].name = "always".into();
+    cfg.alerts[1].name = "never".into();
+    cfg.alerts[2].name = "browser".into();
+    let mut a = crabmon::App::new(cfg, Box::new(FakeSource::single(snapshot())));
+    a.tick();
+    a.on_key(key('!'));
+    let rules = |a: &crabmon::App| {
+        a.visible_alert_rows()
+            .iter()
+            .filter_map(|r| match r {
+                crabmon::app::AlertRow::Rule(r) => Some(r.name.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rules(&a), ["always", "never", "browser"]);
+    a.on_key(key('f'));
+    assert!(!rules(&a).contains(&"never".to_string()), "{:?}", rules(&a));
+    a.on_key(key('f'));
+    a.on_key(key('/'));
+    type_keys(&mut a, "brow");
+    a.on_key(code(KeyCode::Enter));
+    assert_eq!(rules(&a), ["browser"]);
+    a.on_key(code(KeyCode::Enter));
+    assert_eq!(a.mode, Mode::Normal);
+    assert_eq!(a.filter_text, "firefox");
+    assert!(a.rows().iter().all(|r| r.name.contains("firefox")));
+
+    // A rule about the machine has no processes to go to.
+    a.on_key(key('!'));
+    a.on_key(code(KeyCode::Enter));
+    assert_eq!(a.mode, Mode::Alerts);
+    assert!(a.status_text().is_some_and(|s| s.contains("not about processes")));
+}
+
+#[test]
+fn m_maximises_each_panel_in_turn_and_then_gives_the_layout_back() {
+    let mut a = app();
+    let panels = crabmon::ui::maximizable(&a);
+    assert_eq!(&panels[..3], ["cpu", "mem", "procs"], "{panels:?}");
+    for want in &panels {
+        a.on_key(key('M'));
+        assert_eq!(a.maximized, Some(*want));
+    }
+    a.on_key(key('M'));
+    assert_eq!(a.maximized, None, "after the last panel, the layout again");
+
+    a.on_key(key('M'));
+    assert!(a.maximized.is_some());
+    a.on_key(code(KeyCode::Tab));
+    assert_eq!(a.maximized, None, "changing layout leaves the maximised panel");
+}
+
+#[test]
+fn percent_shows_process_cpu_as_a_share_of_the_whole_machine() {
+    let mut a = app();
+    let firefox = a.rows().iter().find(|r| r.pid == 300).unwrap().clone();
+    assert_eq!(a.proc_cpu(&firefox), 87.5);
+    a.on_key(key('%'));
+    // Four logical cores in the fixture.
+    assert!((a.proc_cpu(&firefox) - 21.875).abs() < 1e-4);
+
+    // `cpu>` compares the figure on screen, so 50% of the machine is more
+    // than firefox's 87.5% of one core.
+    a.on_key(key('/'));
+    for c in "cpu>50".chars() {
+        a.on_key(key(c));
+    }
+    assert!(a.rows().is_empty(), "{:?}", a.rows().iter().map(|r| r.pid).collect::<Vec<_>>());
+    a.on_key(code(KeyCode::Enter));
+    a.on_key(key('%'));
+    assert_eq!(a.rows().iter().map(|r| r.pid).collect::<Vec<_>>(), vec![300]);
+}
+
+#[test]
+fn keys_remap_in_the_main_view_but_not_while_typing() {
+    let mut cfg = common::config();
+    cfg.keys = [("x".to_string(), "?".to_string()), ("?".to_string(), String::new())].into();
+    let mut a = crabmon::App::new(cfg, Box::new(FakeSource::single(snapshot())));
+    a.on_key(key('?'));
+    assert_eq!(a.mode, Mode::Normal, "? was unbound");
+    a.on_key(key('x'));
+    assert_eq!(a.mode, Mode::Help, "x acts as ?");
+    a.on_key(code(KeyCode::Esc));
+
+    a.on_key(key('/'));
+    a.on_key(key('x'));
+    assert_eq!(a.filter_text, "x", "a prompt takes the letter typed");
+}
+
+#[test]
+fn a_bad_key_remap_is_reported_and_the_rest_still_apply() {
+    let mut cfg = common::config();
+    cfg.keys =
+        [("x".to_string(), "?".to_string()), ("Hyper-q".to_string(), "q".to_string())].into();
+    let mut a = crabmon::App::new(cfg, Box::new(FakeSource::single(snapshot())));
+    assert!(a.status_text().is_some_and(|s| s.contains("[keys] ignored")));
+    a.on_key(key('x'));
+    assert_eq!(a.mode, Mode::Help);
+}
+
+#[test]
+fn n_notes_the_moment_on_the_timeline_and_in_the_next_sample() {
+    use crabmon::events::Source;
+    let mut a = app();
+    a.on_key(key('N'));
+    assert_eq!(a.mode, Mode::Note);
+    a.on_key(code(KeyCode::Enter));
+    assert_eq!(a.mode, Mode::Note, "an empty note is refused");
+    assert!(a.input_error.is_some());
+    type_keys(&mut a, "deployed v2.3");
+    a.on_key(code(KeyCode::Enter));
+    assert_eq!(a.mode, Mode::Normal);
+    let notes: Vec<_> = a.events.newest_first().filter(|e| e.source == Source::Note).collect();
+    assert_eq!(notes.len(), 1, "on the timeline at once");
+    assert_eq!(notes[0].text, "note: deployed v2.3");
+
+    a.tick();
+    assert_eq!(a.snap.notes.len(), 1, "carried by the sample, and so recorded");
+    assert_eq!(a.snap.notes[0].text, "deployed v2.3");
+    let listed = a.events.newest_first().filter(|e| e.source == Source::Note).count();
+    assert_eq!(listed, 1, "and still listed once");
+    a.tick();
+    assert!(a.snap.notes.is_empty(), "in one frame only");
+}
+
+#[test]
+fn waiting_processes_can_be_filtered_and_sorted() {
+    let mut snap = snapshot();
+    for p in &mut snap.procs {
+        p.cpu_wait = Some(0.0);
+    }
+    snap.procs.iter_mut().find(|p| p.pid == 200).unwrap().cpu_wait = Some(64.0);
+    snap.procs.iter_mut().find(|p| p.pid == 300).unwrap().io_wait = Some(12.5);
+    let mut a = crabmon::App::new(common::config(), Box::new(FakeSource::single(snap)));
+    a.on_key(key('/'));
+    type_keys(&mut a, "wait>50");
+    assert_eq!(a.rows().iter().map(|r| r.pid).collect::<Vec<_>>(), vec![200]);
+    a.on_key(code(KeyCode::Esc));
+    a.on_key(key('/'));
+    type_keys(&mut a, "iowait>10");
+    assert_eq!(
+        a.rows().iter().map(|r| r.pid).collect::<Vec<_>>(),
+        vec![300],
+        "unmeasured never matches"
+    );
+    a.on_key(code(KeyCode::Esc));
+
+    a.cfg.sort_by = SortBy::Wait;
+    a.cfg.sort_desc = true;
+    a.rebuild_view();
+    assert_eq!(a.rows()[0].pid, 200);
+}
+
+#[test]
+fn a_note_in_the_first_frame_is_on_the_timeline() {
+    use crabmon::events::Source;
+    let mut snap = snapshot();
+    snap.notes.push(crabmon::notes::Note { at_unix: snap.taken_at_unix, text: "deployed".into() });
+    let mut a = crabmon::App::new(common::config(), Box::new(FakeSource::single(snap)));
+    let notes =
+        |a: &crabmon::App| a.events.newest_first().filter(|e| e.source == Source::Note).count();
+    assert_eq!(notes(&a), 1, "a replay that starts on a note shows it");
+    a.tick();
+    assert_eq!(notes(&a), 1, "and once, though the next frame carries it too");
 }

@@ -100,6 +100,17 @@ pub struct SysinfoSource {
     /// Each process's major-fault counter at the last sample, with the start
     /// time it belonged to, so a recycled PID starts a fresh rate.
     prev_majflt: HashMap<u32, (u64, u64)>,
+    /// Read each task's run-queue wait from `schedstat`; see `[procs] wait`.
+    read_wait: bool,
+    /// Whether the kernel's block-IO delay accounting is on, checked again
+    /// at every relist so `sysctl kernel.task_delayacct=1` takes effect.
+    delayacct: bool,
+    clock_ticks: f64,
+    waits: super::waits::WaitTracker,
+    churn: super::waits::ChurnTracker,
+    /// `--annotate`'s inbox, when this source samples the local machine for
+    /// real rather than for a test.
+    notes: Option<crate::notes::Inbox>,
 }
 
 /// A container's root filesystem, mounted on the host.
@@ -291,6 +302,12 @@ impl SysinfoSource {
             host,
             sample_ticks: HashMap::new(),
             prev_majflt: HashMap::new(),
+            read_wait: false,
+            delayacct: super::waits::delayacct_on(),
+            clock_ticks: super::waits::clock_ticks(),
+            waits: super::waits::WaitTracker::default(),
+            churn: super::waits::ChurnTracker::default(),
+            notes: None,
         })
     }
 
@@ -322,6 +339,19 @@ impl SysinfoSource {
         self
     }
 
+    /// Read each task's run-queue wait for the WAIT% column; see `[procs]
+    /// wait`. Linux only.
+    pub fn with_wait(mut self, read_wait: bool) -> SysinfoSource {
+        self.read_wait = read_wait && cfg!(target_os = "linux");
+        self
+    }
+
+    /// Take notes from `--annotate`'s inbox at `path`; see `notes`.
+    pub fn with_notes(mut self, path: Option<std::path::PathBuf>) -> SysinfoSource {
+        self.notes = path.map(crate::notes::Inbox::open);
+        self
+    }
+
     pub fn with_fds(mut self, count_fds: bool) -> SysinfoSource {
         self.count_fds = count_fds;
         self
@@ -344,6 +374,7 @@ impl SysinfoSource {
         self.dev_key_cache.clear();
         // Picks up nice values changed by anything other than crabmon.
         self.nice_cache.clear();
+        self.delayacct = super::waits::delayacct_on();
     }
 
     fn device_key(&mut self, device: &str, stats: &DiskStats) -> Option<String> {
@@ -358,6 +389,10 @@ impl SysinfoSource {
     fn collect_procs(&mut self, secs: f64) -> Vec<ProcRow> {
         let mut seen: HashSet<u32> = HashSet::with_capacity(self.sys.processes().len());
         let mut rows = Vec::with_capacity(self.sys.processes().len());
+        // Per task, for WAIT% and IOWAIT; and each process's threads, which
+        // those are summed over.
+        let mut task_counters: HashMap<u32, super::waits::TaskCounters> = HashMap::new();
+        let mut tasks_of: HashMap<u32, Vec<u32>> = HashMap::new();
 
         // One `ss` run for the whole table, before the loop. `None` where it
         // cannot be run, which leaves every row's figure unmeasured rather
@@ -422,12 +457,33 @@ impl SysinfoSource {
             // Threads are skipped: their counters are the process's again.
             let now_stat = super::control::stat_counters(pid_u);
             let major_faults_ps = match now_stat.filter(|_| is_process) {
-                Some((ticks, faults)) => match self.prev_majflt.insert(pid_u, (ticks, faults)) {
-                    Some((seen, prev)) if seen == ticks => Some(rate(prev, faults, secs)),
+                Some(c) => match self.prev_majflt.insert(pid_u, (c.start_ticks, c.major_faults)) {
+                    Some((seen, prev)) if seen == c.start_ticks => {
+                        Some(rate(prev, c.major_faults, secs))
+                    }
                     _ => None,
                 },
                 None => None,
             };
+            if let Some(c) = now_stat {
+                task_counters.insert(
+                    pid_u,
+                    super::waits::TaskCounters {
+                        start_ticks: c.start_ticks,
+                        blkio_ticks: c.blkio_ticks.filter(|_| self.delayacct),
+                        wait_ns: self
+                            .read_wait
+                            .then(|| super::waits::read_schedstat(pid_u))
+                            .flatten(),
+                    },
+                );
+            }
+            if let Some(tasks) = p.tasks() {
+                tasks_of.insert(
+                    pid_u,
+                    tasks.iter().map(|t| t.as_u32()).filter(|t| *t != pid_u).collect(),
+                );
+            }
 
             // What the process is running *now*. `exec` keeps the PID and the
             // start time, and sysinfo reads a process's name only when it
@@ -488,8 +544,10 @@ impl SysinfoSource {
                     .sample_ticks
                     .get(&pid_u)
                     .copied()
-                    .filter(|ticks| now_stat.map(|(t, _)| t) == Some(*ticks)),
+                    .filter(|ticks| now_stat.map(|c| c.start_ticks) == Some(*ticks)),
                 major_faults_ps,
+                cpu_wait: None,
+                io_wait: None,
                 // `+ 1` for the main thread: sysinfo's `tasks()` is the set
                 // of *sub*tasks, so a single-threaded process reports an
                 // empty set and every other one is short by itself. Without
@@ -521,6 +579,12 @@ impl SysinfoSource {
         self.execs.retain_live(&|pid| seen.contains(&pid));
         self.netns_of.retain(|pid, _| seen.contains(pid));
         self.prev_majflt.retain(|pid, _| seen.contains(pid));
+
+        let waits = self.waits.update(&rows, task_counters, &tasks_of, secs, self.clock_ticks);
+        for (row, (cpu_wait, io_wait)) in rows.iter_mut().zip(waits) {
+            row.cpu_wait = cpu_wait;
+            row.io_wait = io_wait;
+        }
         rows
     }
 
@@ -837,6 +901,8 @@ impl MetricSource for SysinfoSource {
         let (cpu_time, vm) = self.kstat.sample(secs);
         let tcp = self.tcp.sample(secs);
         let mut procs = self.collect_procs(secs);
+        let churn = self.churn.update(&procs);
+        let notes = self.notes.as_mut().map(|n| n.poll()).unwrap_or_default();
         let netns = self.collect_netns(&procs, secs);
         let mut cgroups = self.collect_cgroups(secs);
         self.name_containers(&mut procs, &mut cgroups);
@@ -886,6 +952,8 @@ impl MetricSource for SysinfoSource {
             smart_unreadable,
             units: units_now.0,
             units_unreadable: units_now.1,
+            churn,
+            notes,
             taken_at_unix: now_unix(),
         }
     }
@@ -1174,5 +1242,27 @@ mod tests {
                 grew
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn waits_churn_and_forks_are_measured_on_a_real_machine() {
+        let Ok(source) = SysinfoSource::new(vec![], false) else { return };
+        let mut source = source.with_wait(true);
+        let _ = source.snapshot(Duration::ZERO);
+        let mut child = std::process::Command::new("sleep").arg("2").spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let snap = source.snapshot(Duration::from_millis(300));
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let me = snap.procs.iter().find(|p| p.pid == std::process::id()).unwrap();
+        assert!(me.cpu_wait.is_some(), "schedstat was asked for: {me:?}");
+        assert_eq!(me.io_wait.is_some(), super::super::waits::delayacct_on());
+        let churn = snap.churn.expect("a second sample compares with the first");
+        assert!(churn.started >= 1, "the child was started between samples");
+        assert!(churn.spawners.iter().any(|s| s.pid == std::process::id()), "{churn:?}");
+        let forks = snap.vm.and_then(|v| v.forks_ps).expect("/proc/stat has `processes`");
+        assert!(forks > 0.0);
     }
 }

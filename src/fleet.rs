@@ -171,6 +171,10 @@ impl MetricSource for FleetSource {
             .collect()
     }
 
+    fn host_target(&self, index: usize) -> Option<String> {
+        self.hosts.get(index).map(|h| h.target.clone())
+    }
+
     fn select_host(&mut self, index: usize) {
         if index < self.hosts.len() {
             self.selected = index;
@@ -711,5 +715,21 @@ mod tests {
             k = k.next();
         }
         assert_eq!(k, FleetSort::Named);
+    }
+
+    /// `host_target` answers from the names alone, and must agree with the
+    /// full `fleet` listing it stands in for.
+    #[test]
+    fn host_target_names_the_same_host_fleet_lists() {
+        let mut f = FleetSource::new(vec![
+            ("web-1".into(), Fake::new("web-1", 10.0) as Box<dyn MetricSource>),
+            ("db-1".into(), Fake::broken("db-1")),
+        ]);
+        f.snapshot(Duration::from_secs(1));
+        let listed: Vec<_> = f.fleet().into_iter().map(|h| h.target).collect();
+        for (i, target) in listed.iter().enumerate() {
+            assert_eq!(f.host_target(i).as_deref(), Some(target.as_str()));
+        }
+        assert_eq!(f.host_target(listed.len()), None);
     }
 }

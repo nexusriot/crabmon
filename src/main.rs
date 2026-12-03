@@ -72,6 +72,18 @@ fn run() -> Result<()> {
     if args.doctor {
         return print_doctor(&cfg, &args);
     }
+    if let Some(text) = &args.annotate {
+        let path = crabmon::notes::default_path();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Err(e) = crabmon::notes::append(&path, now, text) {
+            eprintln!("crabmon: {}: {e}", path.display());
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     // A notification target that cannot deliver is refused here, by name,
     // rather than discovered by the alert it failed to send.
     if let Err(e) = crabmon::notify::validate(&cfg.notify) {
@@ -135,6 +147,8 @@ fn live_source(cfg: &Config) -> Result<SysinfoSource> {
     .with_fds(cfg.procs.fds)
     .with_pss(cfg.procs.pss)
     .with_net(cfg.procs.net)
+    .with_wait(cfg.procs.wait)
+    .with_notes(Some(crabmon::notes::default_path()))
     .with_units(cfg.units.settings())
     .with_smart(cfg.smart.settings()))
 }
@@ -677,7 +691,17 @@ fn print_once(cfg: &Config, args: &Args, source: &mut SysinfoSource) -> Result<(
     // degrading to "match everything" is the failure a script cannot see.
     let filter =
         crabmon::filter::parse(&cfg.filter).map_err(|e| anyhow::anyhow!("bad filter: {e}"))?;
-    snap.procs.retain(|p| filter.matches(p));
+    // `port:` asks which processes listen where, which means reading every
+    // process's fd table; only done when the query names a port.
+    let ports = match filter.needs_ports() {
+        true => {
+            let pids: Vec<u32> = snap.procs.iter().map(|p| p.pid).collect();
+            Some(crabmon::metrics::sockets::listening_ports(&pids))
+        }
+        false => None,
+    };
+    let cx = crabmon::filter::Context { ports: ports.as_ref(), ..Default::default() };
+    snap.procs.retain(|p| filter.matches_in(p, cx));
     let format = args
         .format
         .or_else(|| export::ExportFormat::parse(&cfg.export.format))
@@ -870,16 +894,29 @@ fn event_loop(
         if app.due() {
             app.tick();
             last_tick = Instant::now();
-            // On screen rather than on stderr: stderr is behind the alternate
-            // screen and nobody would ever see it.
-            for note in recordings.write(&app.snap) {
-                app.set_status(note);
+            // A threaded or remote source hands back the frame it already
+            // gave while the next one is still being taken. `tick` skips it
+            // for the charts and the rules; recording it too would write the
+            // same measurement twice, and a replay would hold that moment on
+            // screen for two refreshes as though nothing had changed. The
+            // flight ring is a recording too, so it is skipped the same way.
+            let fresh = !app.is_stale();
+            if fresh {
+                // On screen rather than on stderr: stderr is behind the
+                // alternate screen and nobody would ever see it.
+                for note in recordings.write(&app.snap) {
+                    app.set_status(note);
+                }
             }
             // Hooks and flight recordings. `App::tick` has already evaluated
             // the rules; this drains what that produced, through the same
             // code `--serve --alerts` runs, so an incident is handled
-            // identically whether or not anyone is watching.
-            for note in app.drain_alert_side_effects(flight.as_deref_mut()) {
+            // identically whether or not anyone is watching. It runs on a
+            // stale tick as well: under a fleet the other hosts' rules were
+            // evaluated regardless, and a selected host that has stopped
+            // answering must not hold back every other host's pages.
+            let flight = if fresh { flight.as_deref_mut() } else { None };
+            for note in app.drain_alert_side_effects(flight) {
                 app.set_status(note);
             }
         }

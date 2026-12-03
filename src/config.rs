@@ -233,6 +233,24 @@ pub struct ProcsConfig {
     /// Rows to keep pinned across restarts is meaningless — PIDs are recycled —
     /// but the marker column can be switched off.
     pub pin_marker: bool,
+    /// Read every task's run-queue wait from `/proc/<tid>/schedstat` for
+    /// the WAIT% column. One small read per thread per sample, so opt-in like
+    /// `fds`. Linux only.
+    pub wait: bool,
+    /// What a process's CPU% is a share of: one core, as `top` and `ps`
+    /// count it (a busy eight-thread process reads 800%), or the whole
+    /// machine (the same process reads 100% on an eight-core host). `%`
+    /// switches between them.
+    pub cpu_scale: CpuScale,
+}
+
+/// See `ProcsConfig::cpu_scale`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CpuScale {
+    #[default]
+    Core,
+    Machine,
 }
 
 impl Default for ProcsConfig {
@@ -244,6 +262,8 @@ impl Default for ProcsConfig {
             pss: false,
             net: false,
             pin_marker: true,
+            wait: false,
+            cpu_scale: CpuScale::Core,
         }
     }
 }
@@ -280,11 +300,15 @@ pub struct UnitsConfig {
     /// default: those lines go over `--remote`, into recordings and into
     /// notifications.
     pub redact_logs: bool,
+    /// Also read the user's own service manager (`systemctl --user`): the
+    /// services a desktop session, rootless Podman's Quadlet units and the
+    /// like run under. Nothing to read for root, which is not an error.
+    pub user: bool,
 }
 
 impl Default for UnitsConfig {
     fn default() -> Self {
-        Self { enabled: true, crash_loop: 3, window_secs: 600, redact_logs: true }
+        Self { enabled: true, crash_loop: 3, window_secs: 600, redact_logs: true, user: true }
     }
 }
 
@@ -299,6 +323,7 @@ impl UnitsConfig {
             window: self.window(),
             crash_loop: self.crash_loop,
             redact: self.redact_logs,
+            user: self.user,
         })
     }
 
@@ -422,6 +447,10 @@ pub struct Config {
     /// Maintenance windows in which rules page nobody.
     #[serde(rename = "silence")]
     pub silences: Vec<crate::silence::SilenceWindow>,
+    /// Keys rebound in the main view: the key pressed, and the built-in key
+    /// it acts as (`"x" = "t"`), or `""` to make it do nothing. See
+    /// `crate::keys`.
+    pub keys: BTreeMap<String, String>,
 }
 
 impl Default for Config {
@@ -459,6 +488,7 @@ impl Default for Config {
             fleet_groups: Vec::new(),
             notify: Vec::new(),
             silences: Vec::new(),
+            keys: BTreeMap::new(),
         }
     }
 }

@@ -300,7 +300,12 @@ impl RemoteSource {
         if let Some(stream) = &self.stream {
             loop {
                 match stream.frames.try_recv() {
-                    Ok(Ok(snap)) => newest = Some(snap),
+                    Ok(Ok(mut snap)) => {
+                        if let Some(mut skipped) = newest.take() {
+                            snap.absorb_notes(&mut skipped);
+                        }
+                        newest = Some(snap);
+                    }
                     Ok(Err(e)) => {
                         // A stale crabmon on the far end: drop to one frame per
                         // sample rather than showing nothing at all.

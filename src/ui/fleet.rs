@@ -82,7 +82,10 @@ pub fn draw(f: &mut Frame<'_>, area: Rect, app: &mut App) {
 
     let start = app.fleet_scroll.min(hosts.len().saturating_sub(1));
     let end = (start + page.max(1)).min(hosts.len());
-    let rows: Vec<Row> = hosts[start..end].iter().map(|h| row(app, h, name_w as usize)).collect();
+    // Looked up once, not per row: each lookup used to copy every host's frame.
+    let chosen = app.fleet_target();
+    let rows: Vec<Row> =
+        hosts[start..end].iter().map(|h| row(app, h, chosen.as_deref(), name_w as usize)).collect();
 
     let widths = [
         Constraint::Length(name_w + 1),
@@ -102,11 +105,11 @@ pub fn draw(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     f.render_stateful_widget(table, inner, &mut state);
 }
 
-fn row<'a>(app: &App, h: &FleetHost, name_w: usize) -> Row<'a> {
+fn row<'a>(app: &App, h: &FleetHost, chosen: Option<&str>, name_w: usize) -> Row<'a> {
     // The marker is how the selected host is recognisable once the cursor has
     // moved on: in the fleet table the highlight follows the keyboard, while
     // every other panel is still drawing the host that was *chosen*.
-    let chosen = app.fleet_target().is_some_and(|t| t == h.target);
+    let chosen = chosen == Some(h.target.as_str());
     let name = format!("{}{}", if chosen { "▸" } else { " " }, truncate_fit(&h.target, name_w));
 
     // A host with nothing to say gets the reason in the status column rather

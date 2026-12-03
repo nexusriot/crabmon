@@ -68,12 +68,16 @@ const SWAP: Col = col("swap", SortBy::Swap, "SWAP", 6);
 /// TCP bytes per second, both directions. Off the automatic list until
 /// `[procs] net` has measured it.
 const NET: Col = col("net", SortBy::Net, "NET/s", 7);
+/// Time queued for a CPU. Joins the table when `[procs] wait` measured it.
+const WAIT: Col = col("wait", SortBy::Wait, "WAIT%", 6);
+/// Time blocked on disk. Joins the table when delay accounting measured it.
+const IOWAIT: Col = col("iowait", SortBy::IoWait, "IOW%", 6);
 const NAME: Col = col("name", SortBy::Name, "COMMAND", 0);
 
 /// Every column `[procs] columns` can name.
-pub const ALL_COLUMNS: [Col; 20] = [
-    MARK, PID, USER, STATE, CPU, SPARK, MEM, PSS, SWAP, GROWTH, MAJFLT, NET, VIRT, THR, NI, FD,
-    DISK, TIME, PORTS, NAME,
+pub const ALL_COLUMNS: [Col; 22] = [
+    MARK, PID, USER, STATE, CPU, SPARK, WAIT, IOWAIT, MEM, PSS, SWAP, GROWTH, MAJFLT, NET, VIRT,
+    THR, NI, FD, DISK, TIME, PORTS, NAME,
 ];
 
 /// Add the columns whose data has been measured, when the layout is
@@ -84,17 +88,41 @@ pub const ALL_COLUMNS: [Col; 20] = [
 /// and every caller of it — stays as it was; a column that only exists
 /// where it has data is the same rule the planner applies to PSS and FD.
 pub fn with_measured(
-    mut cols: Vec<Col>,
+    cols: Vec<Col>,
     automatic: bool,
     swap: bool,
     net: bool,
+    width: u16,
+) -> Vec<Col> {
+    add_measured(cols, automatic, &[(swap, SWAP, PSS.id), (net, NET, "")], width)
+}
+
+/// As `with_measured`, for WAIT% and IOW%, which go beside CPU% (after its
+/// TREND, where there is one).
+pub fn with_waits(
+    cols: Vec<Col>,
+    automatic: bool,
+    wait: bool,
+    iowait: bool,
+    width: u16,
+) -> Vec<Col> {
+    let after = if cols.contains(&SPARK) { SPARK.id } else { CPU.id };
+    // IOW% first, so that WAIT% inserted after the same column lands ahead
+    // of it: CPU% WAIT% IOW%.
+    add_measured(cols, automatic, &[(iowait, IOWAIT, after), (wait, WAIT, after)], width)
+}
+
+fn add_measured(
+    mut cols: Vec<Col>,
+    automatic: bool,
+    wanted: &[(bool, Col, &str)],
     width: u16,
 ) -> Vec<Col> {
     if !automatic {
         return cols;
     }
     let fits = |cols: &[Col]| fixed_width(cols) + MIN_NAME <= width;
-    for (wanted, col, after) in [(swap, SWAP, PSS.id), (net, NET, "")] {
+    for &(wanted, col, after) in wanted {
         if !wanted || cols.contains(&col) {
             continue;
         }
@@ -132,9 +160,9 @@ pub fn column_by_name(name: &str) -> Option<Col> {
 /// Columns in display order, widest-first priority for what gets dropped.
 const OPTIONAL: [Col; 8] = [STATE, USER, DISK, TIME, NI, SPARK, VIRT, THR];
 /// Canonical left-to-right order, whichever subset is chosen.
-const ORDER: [Col; 17] = [
-    MARK, PID, USER, STATE, CPU, SPARK, MEM, PSS, GROWTH, MAJFLT, VIRT, THR, NI, FD, DISK, TIME,
-    PORTS,
+const ORDER: [Col; 19] = [
+    MARK, PID, USER, STATE, CPU, SPARK, WAIT, IOWAIT, MEM, PSS, GROWTH, MAJFLT, VIRT, THR, NI, FD,
+    DISK, TIME, PORTS,
 ];
 const MIN_NAME: u16 = 10;
 
@@ -258,16 +286,19 @@ pub fn text_table_with(procs: &[ProcRow], configured: &[String], width: u16) -> 
     let with_fds = procs.iter().any(|p| p.fds.is_some());
     let with_swap = procs.iter().any(|p| p.swap.is_some());
     let with_net = procs.iter().any(|p| p.net_bps().is_some());
+    let with_wait = procs.iter().any(|p| p.cpu_wait.is_some());
+    let with_iowait = procs.iter().any(|p| p.io_wait.is_some());
     let cols: Vec<Col> = with_measured(
         columns_for(width, configured, false, with_fds, with_pss),
         configured.is_empty(),
         with_swap,
         with_net,
         width,
-    )
-    .into_iter()
-    .filter(drawable)
-    .collect();
+    );
+    let cols: Vec<Col> = with_waits(cols, configured.is_empty(), with_wait, with_iowait, width)
+        .into_iter()
+        .filter(drawable)
+        .collect();
     let name_width = width.saturating_sub(fixed_width(&cols)).max(MIN_NAME) as usize;
 
     let mut out = String::new();
@@ -401,12 +432,24 @@ fn field_text(key: SortBy, p: &ProcRow, name: &str, name_width: usize) -> String
         // Drawn from the app's own history, which this does not have; the
         // draw loop fills it in, as it does for TREND and PORTS.
         SortBy::Growth => String::new(),
+        SortBy::Wait => percent_text(p.cpu_wait),
+        SortBy::IoWait => percent_text(p.io_wait),
         SortBy::MajFlt => match p.major_faults_ps {
             None => "-".into(),
             Some(v) if v < 0.5 => "·".into(),
             Some(v) => format!("{v:>5.0}"),
         },
         SortBy::Name => truncate_fit(name, name_width),
+    }
+}
+
+/// A waiting share: `-` unmeasured, `·` for next to none, which is most
+/// processes most of the time and would otherwise bury the ones that wait.
+fn percent_text(v: Option<f32>) -> String {
+    match v {
+        None => "     -".into(),
+        Some(v) if v < 0.05 => "     ·".into(),
+        Some(v) => format!("{v:>6.1}"),
     }
 }
 
@@ -484,6 +527,11 @@ fn title(app: &App) -> Line<'static> {
         _ => " Processes ".to_string(),
     };
     let mut spans = vec![Span::styled(label, Style::default().fg(app.theme.title))];
+    // CPU% means something else in this mode, and a 12% that is 96% of one
+    // core on an eight-core host must not be read as the familiar figure.
+    if app.cfg.procs.cpu_scale == crate::config::CpuScale::Machine {
+        spans.push(Span::styled("CPU% of machine ", Style::default().fg(app.theme.accent)));
+    }
     if !app.filter_text.is_empty() {
         spans.push(Span::styled(
             format!("/{} ", app.filter_text),
@@ -536,6 +584,13 @@ pub fn draw(f: &mut Frame<'_>, area: Rect, app: &mut App) {
         app.snap.procs.iter().any(|p| p.net_bps().is_some()),
         inner.width,
     );
+    let cols = with_waits(
+        cols,
+        app.cfg.procs.columns.is_empty(),
+        app.snap.procs.iter().any(|p| p.cpu_wait.is_some()),
+        app.snap.procs.iter().any(|p| p.io_wait.is_some()),
+        inner.width,
+    );
     app.proc_area = area;
     app.header_cols = column_ranges(inner, &cols);
 
@@ -563,7 +618,11 @@ pub fn draw(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     let tree_rows = app.tree_rows.clone();
     // Collected up front: `app` is borrowed immutably for the row iterator.
     let spark: std::collections::HashMap<u32, Vec<f32>> = if cols.iter().any(|c| c.id == SPARK.id) {
-        app.rows()[start..end].iter().map(|p| (p.pid, app.cpu_spark(p.pid).to_vec())).collect()
+        app.rows()
+            .range(start..end)
+            .iter()
+            .map(|p| (p.pid, app.cpu_spark(p.pid).to_vec()))
+            .collect()
     } else {
         std::collections::HashMap::new()
     };
@@ -571,7 +630,7 @@ pub fn draw(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     // ever resolved for rows that are actually on screen, and only when asked for.
     let show_ports = cols.iter().any(|c| c.id == PORTS.id);
     if show_ports {
-        let visible: Vec<u32> = app.rows()[start..end].iter().map(|p| p.pid).collect();
+        let visible: Vec<u32> = app.rows().range(start..end).iter().map(|p| p.pid).collect();
         app.refresh_ports(&visible);
     }
     let ports = app.ports.clone();
@@ -580,12 +639,14 @@ pub fn draw(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     // subtraction rather than any new sampling.
     let growth: std::collections::HashMap<u32, Option<i64>> =
         if cols.iter().any(|c| c.id == GROWTH.id) {
-            app.rows()[start..end].iter().map(|p| (p.pid, app.mem_growth(p.pid))).collect()
+            app.rows().range(start..end).iter().map(|p| (p.pid, app.mem_growth(p.pid))).collect()
         } else {
             std::collections::HashMap::new()
         };
 
-    let rows: Vec<Row> = app.rows()[start..end]
+    let rows: Vec<Row> = app
+        .rows()
+        .range(start..end)
         .iter()
         .enumerate()
         .map(|(i, p)| {
@@ -603,7 +664,7 @@ pub fn draw(f: &mut Frame<'_>, area: Rect, app: &mut App) {
                 p.name.clone()
             };
             let cpu_color = app.theme.usage(
-                (p.cpu / 100.0) as f64,
+                (app.proc_cpu(p) / 100.0) as f64,
                 app.cfg.thresholds.warn,
                 app.cfg.thresholds.crit,
             );
@@ -612,6 +673,7 @@ pub fn draw(f: &mut Frame<'_>, area: Rect, app: &mut App) {
             Row::new(cols.iter().map(|c| {
                 let text = match c.id {
                     "trend" => sparkline(spark.get(&p.pid).map(|v| v.as_slice()).unwrap_or(&[]), 8),
+                    "cpu" => format!("{:>5.1}", app.proc_cpu(p)),
                     "ports" => ports_text(ports.get(&p.pid), PORTS.width as usize),
                     "growth" => growth_text(growth.get(&p.pid).copied().flatten()),
                     "mark" => {
@@ -812,16 +874,17 @@ fn draw_groups(f: &mut Frame<'_>, area: Rect, inner: Rect, app: &mut App) {
 
     let start = app.group_scroll.min(groups.len());
     let end = (start + page.max(1)).min(groups.len());
+    let scale = app.cpu_scale();
     let rows = groups[start..end].iter().map(|g| {
         let color = app.theme.usage(
-            (g.cpu / 100.0) as f64,
+            (g.cpu * scale / 100.0) as f64,
             app.cfg.thresholds.warn,
             app.cfg.thresholds.crit,
         );
         let mut cells = vec![
             Cell::from(truncate_fit(g.display_name(), name_w.max(8))),
             Cell::from(format!("{:>5}", g.procs)),
-            Cell::from(Span::styled(format!("{:>5.1}", g.cpu), Style::default().fg(color))),
+            Cell::from(Span::styled(format!("{:>5.1}", g.cpu * scale), Style::default().fg(color))),
             Cell::from(format!("{:>7}", compact_bytes(g.mem))),
         ];
         if with_disk {

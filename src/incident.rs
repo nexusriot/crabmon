@@ -22,7 +22,13 @@ pub const TOP_N: usize = 8;
 /// `first` is the oldest frame in the recording and `at` the frame that
 /// tripped the rule, so the report can say what *changed* rather than only
 /// what things were like once it was already too late.
-pub fn summary(rule: &ActiveAlert, first: &Snapshot, at: &Snapshot, dump: &str) -> String {
+pub fn summary(
+    rule: &ActiveAlert,
+    first: &Snapshot,
+    at: &Snapshot,
+    dump: &str,
+    notes: &[crate::notes::Note],
+) -> String {
     let mut out = String::new();
     let host = match at.host.hostname.is_empty() {
         true => "this host".to_string(),
@@ -46,6 +52,15 @@ pub fn summary(rule: &ActiveAlert, first: &Snapshot, at: &Snapshot, dump: &str) 
     }
     out.push_str(&format!("- **Uptime**: {}\n", human_duration(at.host.uptime_secs)));
     out.push_str(&format!("- **Recording**: `{dump}`\n"));
+
+    // What the people at the keyboard knew: often the whole explanation,
+    // and the one thing no counter carries.
+    if !notes.is_empty() {
+        out.push_str("\n## Notes\n\n");
+        for n in notes {
+            out.push_str(&format!("- {} — {}\n", stamp(n.at_unix), n.text));
+        }
+    }
 
     out.push_str("\n## The machine at that moment\n\n");
     out.push_str(&format!("- CPU **{:.1}%**, load {:.2}\n", at.cpu.avg(), at.host.load[0]));
@@ -103,7 +118,7 @@ pub fn summary(rule: &ActiveAlert, first: &Snapshot, at: &Snapshot, dump: &str) 
         for u in troubled {
             out.push_str(&format!(
                 "- `{}` {} — {} automatic restarts in all\n",
-                u.name,
+                u.label(),
                 u.summary(),
                 u.restarts
             ));
@@ -275,7 +290,7 @@ mod tests {
     #[test]
     fn the_report_says_what_fired_and_what_it_measured() {
         let s = snap(90.0, 15 << 30, vec![proc(1, "postgres", 90.0, 8 << 30)]);
-        let out = summary(&alert(), &s, &s, "dump.jsonl");
+        let out = summary(&alert(), &s, &s, "dump.jsonl", &[]);
         assert!(out.contains("# mem-pressure"), "{out}");
         assert!(out.contains("96.0"), "the measurement is the point: {out}");
         assert!(out.contains("threshold of 90.0"), "{out}");
@@ -290,7 +305,7 @@ mod tests {
         before.taken_at_unix -= 600;
         let after = snap(90.0, 15 << 30, vec![proc(1, "postgres", 90.0, 9 << 30)]);
 
-        let out = summary(&alert(), &before, &after, "dump.jsonl");
+        let out = summary(&alert(), &before, &after, "dump.jsonl", &[]);
         assert!(out.contains("What changed"), "{out}");
         assert!(out.contains("Processes that moved"), "{out}");
         assert!(out.contains("postgres"), "{out}");
@@ -300,7 +315,7 @@ mod tests {
     #[test]
     fn a_single_frame_recording_has_no_change_section() {
         let s = snap(90.0, 15 << 30, vec![]);
-        let out = summary(&alert(), &s, &s, "dump.jsonl");
+        let out = summary(&alert(), &s, &s, "dump.jsonl", &[]);
         assert!(!out.contains("What changed"), "{out}");
     }
 
@@ -309,7 +324,7 @@ mod tests {
     #[test]
     fn a_process_name_cannot_break_the_table() {
         let s = snap(1.0, 1 << 30, vec![proc(1, "sh -c 'a | b'", 1.0, 1024)]);
-        let out = summary(&alert(), &s, &s, "d.jsonl");
+        let out = summary(&alert(), &s, &s, "d.jsonl", &[]);
         let row = out.lines().find(|l| l.contains("sh -c")).expect("the row");
         assert_eq!(row.matches(" | ").count(), 4, "an argv split the row: {row}");
     }
@@ -338,16 +353,17 @@ mod tests {
             threshold: 1.0,
             silenced: None,
         };
-        let out = summary(&rule, &s, &s, "d.jsonl");
+        let out = summary(&rule, &s, &s, "d.jsonl", &[]);
         assert!(out.contains("## systemd services"), "{out}");
         assert!(out.contains("`api.service` crash-loop 5×/10m — 40 automatic restarts"), "{out}");
         assert!(!out.contains("old.service"), "a healthy unit is not news: {out}");
         let mut with_log = s.clone();
         with_log.units[0].log_tail = vec!["api[1]: config error on line 3".into()];
-        let out = summary(&rule, &with_log, &with_log, "d.jsonl");
+        let out = summary(&rule, &with_log, &with_log, "d.jsonl", &[]);
         assert!(out.contains("  ```\n  api[1]: config error on line 3\n  ```"), "{out}");
         assert!(
-            !summary(&rule, &Snapshot::default(), &Snapshot::default(), "d").contains("systemd")
+            !summary(&rule, &Snapshot::default(), &Snapshot::default(), "d", &[])
+                .contains("systemd")
         );
     }
 
@@ -361,7 +377,7 @@ mod tests {
             )
             .unwrap(),
         ];
-        let out = summary(&alert(), &s, &s, "d.jsonl");
+        let out = summary(&alert(), &s, &s, "d.jsonl", &[]);
         assert!(out.contains("What the kernel said"), "{out}");
         assert!(out.contains("postgres (991)"), "{out}");
     }
@@ -393,9 +409,9 @@ mod tests {
     fn a_dump_inside_a_silence_says_nobody_was_paged() {
         let mut rule = alert();
         let s = Snapshot::default();
-        assert!(!summary(&rule, &s, &s, "d.jsonl").contains("Paged"));
+        assert!(!summary(&rule, &s, &s, "d.jsonl", &[]).contains("Paged"));
         rule.silenced = Some("maintenance window \"backup\" until 03:30 UTC".into());
-        let out = summary(&rule, &s, &s, "d.jsonl");
+        let out = summary(&rule, &s, &s, "d.jsonl", &[]);
         assert!(
             out.contains("- **Paged**: no — maintenance window \"backup\" until 03:30 UTC"),
             "{out}"
@@ -427,5 +443,16 @@ mod tests {
         // (another platform), and dropping them all would be an empty table.
         let flat = snap(1.0, 1, vec![proc(7, "only", 1.0, 1)]);
         assert!(table(&flat, 10).contains("only"));
+    }
+
+    #[test]
+    fn notes_in_the_window_head_the_summary() {
+        let s = snap(10.0, 1 << 30, vec![]);
+        let notes = [crate::notes::Note { at_unix: 1_700_000_000, text: "deployed v2.3".into() }];
+        let out = summary(&alert(), &s, &s, "d.jsonl", &notes);
+        let at = out.find("## Notes").expect(&out);
+        assert!(out[at..].contains("deployed v2.3"), "{out}");
+        assert!(at < out.find("## The machine at that moment").unwrap());
+        assert!(!summary(&alert(), &s, &s, "d.jsonl", &[]).contains("## Notes"));
     }
 }

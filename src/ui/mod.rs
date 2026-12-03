@@ -170,18 +170,32 @@ pub fn draw(f: &mut Frame<'_>, app: &mut App) {
     if app.cfg.panels.header {
         header::draw(f, chunks[0], app);
     }
-    match app.cfg.layout {
-        Layout::Dashboard if app.cfg.compact.applies(size.width, size.height) => {
-            draw_compact(f, chunks[1], app)
-        }
-        Layout::Dashboard => draw_dashboard(f, chunks[1], app),
-        Layout::Processes => procs::draw(f, chunks[1], app),
-        Layout::Cpu => cpu::draw_detail(f, chunks[1], app),
-        Layout::Io => draw_io(f, chunks[1], app),
-        Layout::Fleet => fleet::draw(f, chunks[1], app),
+    // A maximised panel replaces the layout, whichever it is. One that has
+    // gone — the GPU unplugged, a replay frame without pressure — gives the
+    // layout back rather than an empty screen.
+    let maximized = app.maximized.filter(|m| maximizable(app).contains(m));
+    match (maximized, app.cfg.layout) {
+        (Some(name), _) => draw_panel(f, chunks[1], app, name),
+        (None, layout) => draw_layout(f, chunks[1], app, layout, size),
     }
     header::draw_status(f, chunks[2], app);
+    draw_popup(f, size, app);
+}
 
+fn draw_layout(f: &mut Frame<'_>, area: Rect, app: &mut App, layout: Layout, size: Rect) {
+    match layout {
+        Layout::Dashboard if app.cfg.compact.applies(size.width, size.height) => {
+            draw_compact(f, area, app)
+        }
+        Layout::Dashboard => draw_dashboard(f, area, app),
+        Layout::Processes => procs::draw(f, area, app),
+        Layout::Cpu => cpu::draw_detail(f, area, app),
+        Layout::Io => draw_io(f, area, app),
+        Layout::Fleet => fleet::draw(f, area, app),
+    }
+}
+
+fn draw_popup(f: &mut Frame<'_>, size: Rect, app: &mut App) {
     match app.mode {
         Mode::SignalMenu => popups::signal_menu(f, size, app),
         Mode::ConfirmKill => popups::confirm_kill(f, size, app),
@@ -196,6 +210,7 @@ pub fn draw(f: &mut Frame<'_>, app: &mut App) {
         Mode::Seek => popups::seek(f, size, app),
         Mode::Unit => popups::unit(f, size, app),
         Mode::Silence => popups::silence(f, size, app),
+        Mode::Note => popups::note(f, size, app),
         Mode::Normal | Mode::Filter => {}
     }
 }
@@ -336,51 +351,105 @@ fn draw_dashboard(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     draw_side_column(f, cols[1], app);
 }
 
+/// A side panel's place in the column, or `None` when it is switched off or
+/// has nothing to show here.
+fn side_panel(app: &App, name: &str) -> Option<(&'static str, Constraint)> {
+    Some(match name {
+        "net" if app.cfg.panels.net => ("net", Constraint::Length(7)),
+        "sensors" if app.cfg.panels.sensors => ("sensors", Constraint::Length(7)),
+        "disks" if app.cfg.panels.disks => ("disks", Constraint::Min(4)),
+        "gpu" if app.cfg.panels.gpu && !app.snap.gpus.is_empty() => {
+            ("gpu", Constraint::Length(app.snap.gpus.len() as u16 + 3))
+        }
+        "cgroup" if app.cfg.panels.cgroup && app.snap.cgroup.is_some() => {
+            ("cgroup", Constraint::Length(4))
+        }
+        "psi" if app.cfg.panels.psi && app.snap.psi.is_available() => {
+            ("psi", Constraint::Length(6))
+        }
+        // Only when there is something to say, or a reason there is
+        // not: a panel that reads "nothing reported" on every healthy
+        // machine for ever is a panel nobody looks at.
+        "kernel" if app.cfg.panels.kernel && kernel::has_content(app) => {
+            ("kernel", Constraint::Length(kernel::height(app)))
+        }
+        "power" if app.cfg.panels.power && app.snap.power.is_available() => {
+            ("power", Constraint::Length(power::height(app)))
+        }
+        _ => return None,
+    })
+}
+
+/// The panels `M` can draw over the whole layout, in the order it visits
+/// them: CPU, memory and processes, then the side column in `panel_order`.
+/// Network and disks get their detailed forms.
+pub fn maximizable(app: &App) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if app.cfg.panels.cpu {
+        out.push("cpu");
+    }
+    if app.cfg.panels.mem {
+        out.push("mem");
+    }
+    if app.cfg.panels.procs {
+        out.push("procs");
+    }
+    for name in &app.cfg.panel_order {
+        if let Some((name, _)) = side_panel(app, name)
+            && !out.contains(&name)
+        {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// One panel by name, in `area`.
+fn draw_panel(f: &mut Frame<'_>, area: Rect, app: &mut App, name: &str) {
+    match name {
+        // The per-core detail: a whole screen of CPU is the one with a bar
+        // for every core and their clocks.
+        "cpu" => cpu::draw_detail(f, area, app),
+        "mem" => {
+            let mut slots = vec![Constraint::Length(3), Constraint::Length(3)];
+            if app.snap.cgroup.is_some() {
+                slots.push(Constraint::Length(4));
+            }
+            slots.push(Constraint::Min(0));
+            let slots = rows(area, slots);
+            mem::draw_memory(f, slots[0], app);
+            mem::draw_swap(f, slots[1], app);
+            if app.snap.cgroup.is_some() {
+                mem::draw_cgroup(f, slots[2], app);
+            }
+        }
+        "procs" => procs::draw(f, area, app),
+        "net" => net::draw_detail(f, area, app),
+        "sensors" => sensors::draw(f, area, app),
+        "disks" => disks::draw(f, area, app),
+        "gpu" => gpu::draw(f, area, app),
+        "cgroup" => mem::draw_cgroup(f, area, app),
+        "psi" => psi::draw(f, area, app),
+        "kernel" => kernel::draw(f, area, app),
+        "power" => power::draw(f, area, app),
+        _ => {}
+    }
+}
+
 /// The right-hand column, ordered by `panel_order` in the config.
 fn draw_side_column(f: &mut Frame<'_>, area: Rect, app: &mut App) {
-    let mut panels: Vec<(&str, Constraint)> = Vec::new();
-    for name in app.cfg.panel_order.clone() {
-        let entry = match name.as_str() {
-            "net" if app.cfg.panels.net => ("net", Constraint::Length(7)),
-            "sensors" if app.cfg.panels.sensors => ("sensors", Constraint::Length(7)),
-            "disks" if app.cfg.panels.disks => ("disks", Constraint::Min(4)),
-            "gpu" if app.cfg.panels.gpu && !app.snap.gpus.is_empty() => {
-                ("gpu", Constraint::Length(app.snap.gpus.len() as u16 + 3))
-            }
-            "cgroup" if app.cfg.panels.cgroup && app.snap.cgroup.is_some() => {
-                ("cgroup", Constraint::Length(4))
-            }
-            "psi" if app.cfg.panels.psi && app.snap.psi.is_available() => {
-                ("psi", Constraint::Length(6))
-            }
-            // Only when there is something to say, or a reason there is
-            // not: a panel that reads "nothing reported" on every healthy
-            // machine for ever is a panel nobody looks at.
-            "kernel" if app.cfg.panels.kernel && kernel::has_content(app) => {
-                ("kernel", Constraint::Length(kernel::height(app)))
-            }
-            "power" if app.cfg.panels.power && app.snap.power.is_available() => {
-                ("power", Constraint::Length(power::height(app)))
-            }
-            _ => continue,
-        };
-        panels.push(entry);
-    }
+    let panels: Vec<(&str, Constraint)> =
+        app.cfg.panel_order.iter().filter_map(|name| side_panel(app, name)).collect();
     if panels.is_empty() {
         return;
     }
     let slots = rows(area, panels.iter().map(|(_, c)| *c).collect());
     for ((name, _), slot) in panels.iter().zip(slots) {
         match *name {
+            // The column's network panel is the short one; `draw_panel`
+            // gives a maximised one the per-interface detail.
             "net" => net::draw(f, slot, app),
-            "sensors" => sensors::draw(f, slot, app),
-            "disks" => disks::draw(f, slot, app),
-            "gpu" => gpu::draw(f, slot, app),
-            "cgroup" => mem::draw_cgroup(f, slot, app),
-            "psi" => psi::draw(f, slot, app),
-            "kernel" => kernel::draw(f, slot, app),
-            "power" => power::draw(f, slot, app),
-            _ => {}
+            name => draw_panel(f, slot, app, name),
         }
     }
 }

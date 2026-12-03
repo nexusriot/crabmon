@@ -35,9 +35,14 @@ pub enum SortBy {
     /// TCP bytes per second, both directions. Always `-` unless `[procs] net`
     /// is on.
     Net,
+    /// Time queued for a CPU. Always `-` unless `[procs] wait` is on.
+    Wait,
+    /// Time blocked on block IO. Always `-` unless the kernel's delay
+    /// accounting is on.
+    IoWait,
 }
 
-pub const ALL_SORTS: [SortBy; 17] = [
+pub const ALL_SORTS: [SortBy; 19] = [
     SortBy::Pid,
     SortBy::Name,
     SortBy::Cpu,
@@ -55,6 +60,8 @@ pub const ALL_SORTS: [SortBy; 17] = [
     SortBy::MajFlt,
     SortBy::Swap,
     SortBy::Net,
+    SortBy::Wait,
+    SortBy::IoWait,
 ];
 
 impl SortBy {
@@ -77,6 +84,8 @@ impl SortBy {
             SortBy::MajFlt => "MAJFLT",
             SortBy::Swap => "SWAP",
             SortBy::Net => "NET",
+            SortBy::Wait => "WAIT%",
+            SortBy::IoWait => "IOW%",
         }
     }
 
@@ -107,6 +116,8 @@ impl SortBy {
             SortBy::MajFlt => "majflt",
             SortBy::Swap => "swap",
             SortBy::Net => "net",
+            SortBy::Wait => "wait",
+            SortBy::IoWait => "iowait",
         }
     }
 
@@ -126,7 +137,7 @@ impl SortBy {
 pub fn compare(a: &ProcRow, b: &ProcRow, key: SortBy, desc: bool) -> Ordering {
     let primary = match key {
         SortBy::Pid => a.pid.cmp(&b.pid),
-        SortBy::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        SortBy::Name => caseless(&a.name, &b.name),
         SortBy::Cpu => a.cpu.partial_cmp(&b.cpu).unwrap_or(Ordering::Equal),
         SortBy::Mem => a.mem.cmp(&b.mem),
         SortBy::Virt => a.virt.cmp(&b.virt),
@@ -157,9 +168,32 @@ pub fn compare(a: &ProcRow, b: &ProcRow, key: SortBy, desc: bool) -> Ordering {
             .unwrap_or(-1.0)
             .partial_cmp(&b.net_bps().unwrap_or(-1.0))
             .unwrap_or(Ordering::Equal),
+        SortBy::Wait => a
+            .cpu_wait
+            .unwrap_or(-1.0)
+            .partial_cmp(&b.cpu_wait.unwrap_or(-1.0))
+            .unwrap_or(Ordering::Equal),
+        SortBy::IoWait => a
+            .io_wait
+            .unwrap_or(-1.0)
+            .partial_cmp(&b.io_wait.unwrap_or(-1.0))
+            .unwrap_or(Ordering::Equal),
     };
     let primary = if desc { primary.reverse() } else { primary };
     primary.then_with(|| a.pid.cmp(&b.pid))
+}
+
+/// Compare case-insensitively. Process names are nearly always ASCII, and
+/// for those a byte-wise comparison needs no allocation; this runs a dozen
+/// times per row per refresh, and the two lowercased copies it used to make
+/// per comparison were most of what a name sort cost. Anything else is
+/// lowercased properly.
+fn caseless(a: &str, b: &str) -> Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        let a = a.bytes().map(|c| c.to_ascii_lowercase());
+        return a.cmp(b.bytes().map(|c| c.to_ascii_lowercase()));
+    }
+    a.to_lowercase().cmp(&b.to_lowercase())
 }
 
 pub fn sort_rows(rows: &mut [ProcRow], key: SortBy, desc: bool) {
@@ -241,5 +275,15 @@ mod tests {
         let a = row(1, "a", f32::NAN, 0);
         let b = row(2, "b", 1.0, 0);
         let _ = compare(&a, &b, SortBy::Cpu, true);
+    }
+
+    #[test]
+    fn names_sort_without_regard_to_case_ascii_or_not() {
+        use std::cmp::Ordering::*;
+        assert_eq!(caseless("Firefox", "firefox"), Equal);
+        assert_eq!(caseless("apache", "Bash"), Less);
+        assert_eq!(caseless("Zsh", "bash"), Greater);
+        assert_eq!(caseless("Éclair", "éclair"), Equal);
+        assert_eq!(caseless("abc", "ab"), Greater);
     }
 }

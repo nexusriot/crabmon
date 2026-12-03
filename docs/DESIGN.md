@@ -47,7 +47,9 @@ src/
   config.rs          the on-disk config, with defaults and clamping
   theme.rs           colour themes and threshold→colour mapping
   format.rs          byte/rate/duration formatting
-  filter.rs          the process filter language
+  filter.rs          the process filter language: a lexer, a recursive-descent
+                     parser and an expression tree
+  keys.rs            `[keys]`: remapping the main view's keys
   sort.rs            sort keys and comparators
   tree.rs            process-tree flattening
   history.rs         bounded time-series buffers
@@ -69,6 +71,7 @@ src/
   serve.rs           the Prometheus exporter
   incident.rs        the readable summary written beside a flight dump
   audit.rs           the local log of actions taken
+  notes.rs           notes pinned to a moment: `N`, and `--annotate`'s inbox
   clipboard.rs       OSC 52 copy
   metrics/
     mod.rs           the data model and the `MetricSource` trait
@@ -88,6 +91,8 @@ src/
     power.rs         batteries, mains and RAPL
     smaps.rs         proportional, unique and swapped memory per process
     procnet.rs       per-process TCP bytes from `ss`, as rates
+    waits.rs         per-process CPU-queue and disk waits, summed over
+                     threads, and process churn
     soc.rs           Raspberry Pi throttle word, clock ceiling, governor
     backlight.rs     screen backlight level, and stepping it
     bsd.rs           what sysinfo leaves blank on FreeBSD: release, CPU model, clock, uid 0's name
@@ -1056,7 +1061,9 @@ reads as a quiet machine.
 ## Known limitations
 
 - Process CPU percentages are relative to a single core, as `sysinfo` reports
-  them, so a busy multi-threaded process can exceed 100%.
+  them, so a busy multi-threaded process can exceed 100%. `[procs] cpu_scale =
+  "machine"` (`%`) divides by the logical cores for display and for `cpu>`;
+  alert rules and recordings keep the per-core figure.
 - `nvidia-smi` figures are one sample behind, and the first sample waits up
   to two seconds for an answer so `--once` has one.
 - FreeBSD is supported, not equal. It is built from Linux in a container
@@ -1074,10 +1081,18 @@ reads as a quiet machine.
   when the far end is too old to understand the flag, does re-run
   `crabmon --once` per sample, and there the refresh rate is bounded by the
   round trip and the far end pays a full startup each time.
-- The process list is rebuilt and re-sorted on every refresh rather than
-  incrementally maintained. At ~2000 processes and an 800 ms interval this costs
-  a low double-digit percentage of one core, which is in line with comparable
-  monitors but is the obvious next thing to optimise.
+- The process view is rebuilt on every refresh, but as a list of indices into
+  the snapshot rather than cloned rows, sorted unstably (PID breaks every tie,
+  so nothing is lost), with names compared without allocating. On 3000
+  processes that took a rebuild from about 1.5 ms to 0.2 ms and a whole tick
+  from about 5 ms to 1 ms in a release build; it is no longer where a refresh
+  goes. Per-process history is a double buffer that drains half when full,
+  rather than a `Vec::remove(0)` per sample.
+- Notes from `--annotate` reach a `--remote` viewer through `--stream`, which
+  is a long-lived sampler reading the far end's inbox. The one-shot fallback
+  (a far end too old for `--stream`, or a `--remote-command` without it)
+  starts a fresh `crabmon --once` per sample, which reads the inbox from its
+  end and so never carries a note; such a far end predates notes anyway.
 - A replay over 8 MiB is indexed by line offset and parsed one frame at a
   time; smaller ones are still read whole, where holding them costs less than
   indexing them. The index itself is one `(u64, u32)` per frame.

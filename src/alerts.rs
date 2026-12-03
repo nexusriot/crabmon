@@ -522,7 +522,7 @@ impl AlertEngine {
             // instead of the processes it named.
             .map(|r| {
                 matches!(r.kind, AlertKind::Proc | AlertKind::Trend)
-                    .then(|| filter::parse(&r.query).ok())
+                    .then(|| filter::parse_headless(&r.query).ok())
                     .flatten()
             })
             .collect();

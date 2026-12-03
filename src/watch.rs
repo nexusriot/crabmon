@@ -265,7 +265,7 @@ pub fn parse_rule(expr: &str, for_secs: u64) -> Result<AlertRule, String> {
                 series.key_name()
             ));
         }
-        crate::filter::parse(query).map_err(|e| format!("bad query: {e}"))?;
+        crate::filter::parse_headless(query).map_err(|e| format!("bad query: {e}"))?;
     }
 
     // `unit:restarts:nginx` — the figure, then which unit; the same
@@ -297,7 +297,7 @@ pub fn parse_rule(expr: &str, for_secs: u64) -> Result<AlertRule, String> {
         if target.is_empty() {
             return Err("proc needs a query, e.g. proc:nginx<1".into());
         }
-        crate::filter::parse(target).map_err(|e| format!("bad query: {e}"))?;
+        crate::filter::parse_headless(target).map_err(|e| format!("bad query: {e}"))?;
     }
 
     Ok(AlertRule {

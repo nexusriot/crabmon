@@ -68,6 +68,8 @@ crabmon-*.md
 # `audit::rotated_path`.
 /actions.log
 /actions.log.1
+# `./crabmon/` is also where the `--annotate` notes inbox lands
+# (`notes::default_path`) when there is no state directory.
 /crabmon/
 
 # `cargo vendor`, which docs/DESIGN.md names as the way to close the last

@@ -62,8 +62,73 @@ run on.
 - **Packaging.** `make rpm`; `bin-`, `deb-` and `rpm-` targets for `arm64`,
   `armhf`, `riscv64` and `static` (musl x86-64), each naming the rustup target
   or linker it is missing before compiling anything.
+- **A richer filter language.** Parentheses group and `!` negates a group
+  (`!(user:root | user:daemon)`); a comma is OR within a field
+  (`user:root,daemon`, `pid:1,2,3`, `state:RD`); `field~regex` works on name,
+  cmd, user, service and container; and there are terms for `port:`,
+  `swap>`, `net>`, `rx>`, `tx>` and `majflt>`. A parenthesis balanced inside
+  a word still belongs to it, so `re:^chrom(e|ium)$` and `(sd-pam)` read as
+  before. `port:` is refused where there is no screen — `--watch` and alert
+  rules.
+- **Searchable events and alerts.** `/` searches the `E` and `!` popups; in
+  the events timeline `s` picks a source and `w` a least severity, and
+  `Enter` goes to the event's host, process, unit or rule. In the alerts
+  popup `f` shows only what is firing and `Enter` on a process rule filters
+  the table to its query.
+- **`M` maximises a panel** over the whole layout, cycling through them.
+- **`%` and `[procs] cpu_scale`**: process CPU% of one core or of the whole
+  machine; `cpu>` follows what is shown.
+- **`[keys]` remaps the main view's keys**, unbinds them, and lists the remaps
+  in the help.
+- **User systemd units.** `systemctl --user` units are read beside the
+  system's, marked `(user)`, controlled and journalled through the user
+  manager, labelled `scope="user"` in Prometheus, and checked by `--doctor`
+  (`[units] user`, on by default).
+- **Who is waiting.** WAIT% (`[procs] wait`) is each process's time queued
+  for a CPU, from `/proc/<tid>/schedstat`; IOW% its time blocked on disk,
+  from the kernel's delay accounting, at no extra read. Both are summed over
+  threads, sort (`-s wait`, `-s iowait`) and filter (`wait>`, `iowait>`), and
+  the detail pane says how to switch on whichever is not measured.
+- **Process churn.** Tasks created per second from `/proc/stat`, short-lived
+  ones included, and the processes each sample saw start and exit, with their
+  parents. The header says `spawning 820/s (make)` from 100/s; a `vm` rule
+  can alert on `forks`; Prometheus gets `crabmon_forks_per_second`.
+- **Notes.** `N` pins a line of text to the moment, and `--annotate TEXT`
+  does it from a script for every crabmon sampling the machine. Notes are on
+  the events timeline (`s` reaches them as their own source), in recordings
+  and their replays, and head a flight dump's incident summary.
+- **A cheaper process table.** The view is a list of indices into the
+  snapshot instead of cloned rows, sorted unstably with names compared without
+  allocating; per-process history no longer shifts its whole buffer every
+  sample. On 3000 processes a view rebuild went from about 1.5 ms to 0.2 ms
+  and a tick from about 5 ms to 1 ms (release build).
+
+### Changed
+
+- **Dependencies at their newest releases.** Every requirement in
+  `Cargo.toml` already admits the newest release, so this is `cargo update`
+  for the lockfile: `sysinfo` 0.40.3 → 0.40.5, `regex` 1.13.1 → 1.13.2,
+  `toml` 1.2.1 → 1.2.3, `anyhow` 1.0.104 → 1.0.105, and their own
+  dependencies. `libc` stays pinned at `1.0.0-alpha.5`, still the newest.
 
 ### Fixed
+
+- **Found running the new features on a real VPS** (Ubuntu 26.04, one CPU):
+  a replay whose first frame carried a note never showed it, since the first
+  frame never reached the events timeline; the help listed `[keys]` remaps
+  after fifty built-in keys, where nobody would see them without scrolling
+  (they now come first); a `unit` alert about a user unit named it without
+  `(user)`, so a page read as the system unit of the same name; and the CSV
+  export, which promises every column the JSON has, lacked swap, network,
+  major faults and the two waits (now the last six columns, so readers that
+  take columns by position are unaffected).
+  Also: a note written on a `--remote` host reached the viewer only when the
+  timing lined up. A viewer slower than the stream keeps only the newest
+  frame, and a note is in exactly one; frames replaced unseen now pass their
+  notes on, in the stream reader and in the threaded sampler alike.
+- **Folding checked the wrong row for children.** `o` looked for children of
+  the row whose *snapshot* index matched the cursor rather than the row under
+  it, so it could refuse to fold a parent or fold a leaf.
 
 Found by running the build against a real VPS (Ubuntu 26.04, one CPU, 21 days
 up) rather than a test fixture.
@@ -75,6 +140,22 @@ up) rather than a test fixture.
   divided by a quarter of one: a 2.5 GB write showed as 10 GB/s on a disk that
   does 1.4, and the next frame as zero. The interval is now stamped where the
   counters are read. Found on FreeBSD under `dd`; every platform shared it.
+- **The same frame was recorded more than once.** While a threaded or remote
+  source was still taking its next sample, the interface handed back the
+  previous frame. The charts and rules already skipped it, but `--record`,
+  `--record-rotate` and the flight ring wrote it again. A replay then held
+  that moment on screen for two refreshes, as if nothing had changed. Hooks
+  and notifications still go out on such a tick, so a fleet host that stops
+  answering cannot hold back the other hosts' pages.
+- **A replay timed alert hold times by the wall clock.** Frames play one per
+  refresh, whatever interval they were recorded at. So a 30-second hold over
+  frames ten seconds apart fired after 30 seconds of *watching*, at a
+  different frame from the one the timeline marks. Rules now run on the
+  recording's own clock, as the timeline scan does.
+- **The fleet table copied every host's frame for every row it drew.**
+  Looking up the selected host went through the full fleet listing, so
+  drawing N hosts made N² copies of whole snapshots on every redraw. It
+  now reads the name alone.
 - **The `cli` tests left directories in `/tmp`.** One per run, for the shared
   home and for the `--doctor` silence test. They now live under cargo's own
   scratch directory and the second cleans up after itself.

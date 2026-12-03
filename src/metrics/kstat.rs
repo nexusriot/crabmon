@@ -176,11 +176,17 @@ pub struct VmActivity {
     /// `/dev/kmsg` is not, so it is the one OOM signal an unprivileged
     /// crabmon always has.
     pub oom_kills: Option<u64>,
+    /// Tasks created per second — processes and threads — from the
+    /// `processes` line of `/proc/stat`. Every one is counted, including the
+    /// ones that started and exited between two samples and so were never in
+    /// the process table. `None` where it cannot be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forks_ps: Option<f64>,
 }
 
 /// The names a `vm` rule's target may use. An empty target is swap traffic
 /// in both directions.
-pub const VM_SERIES: [&str; 4] = ["swap", "swapin", "swapout", "majfault"];
+pub const VM_SERIES: [&str; 5] = ["swap", "swapin", "swapout", "majfault", "forks"];
 
 impl VmActivity {
     pub fn between(
@@ -198,16 +204,22 @@ impl VmActivity {
             swap_out_bps: r(prev.pswpout, cur.pswpout) * page_size as f64,
             major_faults_ps: r(prev.pgmajfault, cur.pgmajfault),
             oom_kills: cur.oom_kill,
+            forks_ps: None,
         })
     }
 
     /// The figure a `vm` rule's target names, with its unit.
     pub fn get(&self, series: &str) -> Option<(f64, &'static str)> {
+        if series.trim().eq_ignore_ascii_case("forks") && self.forks_ps.is_none() {
+            // Known, but not measured here: not a value, and not unknown.
+            return None;
+        }
         Some(match series.trim().to_ascii_lowercase().as_str() {
             "" | "swap" => (self.swap_in_bps + self.swap_out_bps, " B/s"),
             "swapin" => (self.swap_in_bps, " B/s"),
             "swapout" => (self.swap_out_bps, " B/s"),
             "majfault" => (self.major_faults_ps, "/s"),
+            "forks" => (self.forks_ps?, "/s"),
             _ => return None,
         })
     }
@@ -215,7 +227,12 @@ impl VmActivity {
 
 /// Whether `target` names something a `vm` rule can measure.
 pub fn vm_target_is_known(target: &str) -> bool {
-    VmActivity::default().get(target).is_some()
+    VmActivity { forks_ps: Some(0.0), ..Default::default() }.get(target).is_some()
+}
+
+/// The `processes` line of `/proc/stat`: tasks created since boot.
+pub fn parse_forks(stat: &str) -> Option<u64> {
+    stat.lines().find_map(|l| l.strip_prefix("processes ")).and_then(|v| v.trim().parse().ok())
 }
 
 /// Whether `target` names a CPU mode a `cputime` rule can measure.
@@ -228,6 +245,7 @@ pub fn cpu_mode_is_known(target: &str) -> bool {
 pub struct KstatReader {
     prev_cpu: Option<CpuTimes>,
     prev_vm: Option<VmCounters>,
+    prev_forks: Option<u64>,
     page_size: u64,
 }
 
@@ -240,11 +258,12 @@ impl Default for KstatReader {
 impl KstatReader {
     /// Primed with a first reading, so the first sample is already a rate.
     pub fn new() -> Self {
-        Self { prev_cpu: read_cpu(), prev_vm: read_vm(), page_size: page_size() }
+        let (prev_cpu, prev_forks) = read_cpu();
+        Self { prev_cpu, prev_vm: read_vm(), prev_forks, page_size: page_size() }
     }
 
     pub fn sample(&mut self, secs: f64) -> (Option<CpuModes>, Option<VmActivity>) {
-        let cpu = read_cpu();
+        let (cpu, forks) = read_cpu();
         let vm = read_vm();
         let modes = match (&self.prev_cpu, &cpu) {
             (Some(p), Some(c)) => CpuModes::between(p, c),
@@ -254,6 +273,16 @@ impl KstatReader {
             (Some(p), Some(c)) => VmActivity::between(p, c, secs, self.page_size),
             _ => None,
         };
+        let activity = activity.map(|mut a| {
+            a.forks_ps = match (self.prev_forks, forks) {
+                (Some(p), Some(c)) if secs > 0.0 => Some(super::rate(p, c, secs)),
+                _ => None,
+            };
+            a
+        });
+        if forks.is_some() {
+            self.prev_forks = forks;
+        }
         // Keep the old reading when a read fails, so one bad read costs one
         // sample rather than turning the next one into a rate since boot.
         if cpu.is_some() {
@@ -266,11 +295,15 @@ impl KstatReader {
     }
 }
 
-fn read_cpu() -> Option<CpuTimes> {
+/// The CPU times and the fork counter, from one read of `/proc/stat`.
+fn read_cpu() -> (Option<CpuTimes>, Option<u64>) {
     if !cfg!(target_os = "linux") {
-        return None;
+        return (None, None);
     }
-    parse_cpu_times(&fs::read_to_string("/proc/stat").ok()?)
+    match fs::read_to_string("/proc/stat") {
+        Ok(stat) => (parse_cpu_times(&stat), parse_forks(&stat)),
+        Err(_) => (None, None),
+    }
 }
 
 fn read_vm() -> Option<VmCounters> {
@@ -303,6 +336,16 @@ mod tests {
 cpu0 1393 28 323 4093 120 0 30 50 0 0
 intr 114930548 113199788 3 0 5 263 0 4 [...]
 ";
+
+    #[test]
+    fn the_fork_counter_is_read_and_is_a_vm_series() {
+        assert_eq!(parse_forks("cpu  1 2 3\nprocesses 81234\nprocs_running 2\n"), Some(81234));
+        assert_eq!(parse_forks(STAT), None);
+        assert!(vm_target_is_known("forks"));
+        let a = VmActivity { forks_ps: Some(250.0), ..Default::default() };
+        assert_eq!(a.get("forks"), Some((250.0, "/s")));
+        assert_eq!(VmActivity::default().get("forks"), None, "not measured is not zero");
+    }
 
     #[test]
     fn the_aggregate_line_is_parsed_and_per_core_lines_ignored() {

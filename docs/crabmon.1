@@ -33,9 +33,10 @@ the underlying sampler needs at least that long between CPU samples for the
 percentages to mean anything.
 .TP
 .BR \-s ", " \-\-sort " " \fIKEY\fR
-Initial sort column: \fBpid\fR, \fBname\fR, \fBcpu\fR, \fBmem\fR, \fBvirt\fR,
+Sort by \fBpid\fR, \fBname\fR, \fBcpu\fR, \fBmem\fR, \fBvirt\fR,
 \fBdisk\fR, \fBtime\fR, \fBuser\fR, \fBstate\fR, \fBthreads\fR, \fBnice\fR,
-\fBfds\fR, \fBpss\fR, \fBgrowth\fR, \fBmajflt\fR, \fBswap\fR or \fBnet\fR.
+\fBfds\fR, \fBpss\fR, \fBgrowth\fR, \fBmajflt\fR, \fBswap\fR, \fBnet\fR,
+\fBwait\fR or \fBiowait\fR.
 .TP
 .BR \-a ", " \-\-ascending
 Sort ascending.
@@ -90,7 +91,7 @@ Aggregate the process table: \fBnone\fR, \fBservice\fR, \fBcontainer\fR or
 .B \-\-columns " " \fILIST\fR
 Process-table columns, comma separated, overriding \fB[procs] columns\fR \(em
 e.g. \fBpid,user,cpu,mem,name\fR. Known columns: \fBmark\fR, \fBpid\fR,
-\fBuser\fR, \fBstate\fR, \fBcpu\fR, \fBtrend\fR, \fBmem\fR, \fBvirt\fR,
+\fBuser\fR, \fBstate\fR, \fBcpu\fR, \fBtrend\fR, \fBwait\fR, \fBiowait\fR, \fBmem\fR, \fBvirt\fR,
 \fBpss\fR, \fBswap\fR, \fBgrowth\fR, \fBmajflt\fR, \fBnet\fR, \fBthr\fR, \fBni\fR, \fBfd\fR,
 \fBdisk\fR, \fBtime\fR, \fBports\fR, \fBname\fR. An unknown name is an error rather than a column quietly missing
 from the table. \fBname\fR is always drawn last.
@@ -211,6 +212,13 @@ its last. \fB\-\-format json\fR emits the report as JSON.
 .PP
 Processes are matched on PID \fIand\fR start time, so a recycled PID reads as
 one process exiting and another starting rather than as enormous growth.
+.TP
+.BI \-\-annotate " TEXT"
+Leave a note for every crabmon sampling this machine, and exit. It is
+appended to \fI$XDG_STATE_HOME/crabmon/notes\fR, which a running crabmon
+\(em the interface, \fB\-\-serve\fR, \fB\-\-stream\fR behind a fleet \(em reads
+at each sample, putting the note on the events timeline and into the
+recording. \fBN\fR does the same from the interface.
 .TP
 .B \-\-doctor
 Report what this machine will and will not let crabmon see \(em whether
@@ -365,8 +373,30 @@ Show the local log of actions crabmon has taken.
 Scroll it. The key list, the alert log and the action log are all longer than a
 short terminal can show; the title says which part is on screen.
 .TP
+.BR / ", " Enter " (in the " ! " and " E " popups)"
+Search the rows; \fBEsc\fR clears the search first. In the events timeline
+\fBs\fR cycles the source and \fBw\fR the least severity, and \fBEnter\fR goes
+to the event's host, process, unit or rule. In the alerts popup \fBf\fR shows
+only what is firing, and \fBEnter\fR on a process rule filters the table to
+its query.
+.PP
+A \fB[keys]\fR table remaps the main view's keys: \fB"x" = "t"\fR makes
+\fBx\fR act as \fBt\fR, and \fB"t" = ""\fR unbinds \fBt\fR. Keys are a
+character or a name (\fBEnter\fR, \fBTab\fR, \fBF9\fR, \fBPgDn\fR...),
+optionally after \fBCtrl\-\fR or \fBAlt\-\fR. Prompts and popups are not
+remapped; the help lists the remaps.
+.TP
 .B Tab, Shift\-Tab
 Cycle layouts.
+.TP
+.B M
+Maximise one panel over the whole layout: CPU, memory, processes, then the
+side panels in \fBpanel_order\fR. Again for the next one; after the last, the
+layout comes back, as it does on \fBTab\fR.
+.TP
+.B %
+Show process CPU% as a share of one core (the default) or of the whole
+machine (\fB[procs] cpu_scale\fR). \fBcpu>\fR filters compare what is shown.
 .TP
 .B v
 Include or exclude virtual interfaces (loopback, bridges, veth, VPN tunnels)
@@ -439,6 +469,11 @@ unit that did not bring one), and offers \fBr\fR to restart it and \fBx\fR to
 \fBsystemctl \-\-no\-ask\-password\fR; \fBl\fR reloads the journal. Read-only
 for a unit on another machine.
 .TP
+.B N
+Note: pin a line of text to this moment. It goes on the events timeline at
+once and into the next sample, so into the recording, a flight dump's
+incident summary, and every replay. See \fB\-\-annotate\fR.
+.TP
 .B E
 The events timeline, newest first: rules firing and clearing, kernel events,
 units failing, restarting and recovering, storage arrays and SMART disks
@@ -456,8 +491,10 @@ killed after its timeout, a flight recording written.
 Show all key bindings.
 .SH FILTER LANGUAGE
 Terms are separated by whitespace and combined with AND. A leading \fB!\fR
-negates a term. A standalone \fB|\fR is OR, and binds looser than the implicit
-AND, so \fBa b | c\fR means \fB(a AND b) OR c\fR. Only a \fB|\fR surrounded
+negates a term or a parenthesised group. A standalone \fB|\fR is OR, and binds looser than the implicit
+AND, so \fBa b | c\fR means \fB(a AND b) OR c\fR; parentheses group. A comma
+is OR within a field: \fBuser:root,daemon\fR, \fBport:80,443\fR.
+A parenthesis balanced inside a word belongs to the word. Only a \fB|\fR surrounded
 by whitespace is an operator, so a regular expression containing one is left
 alone. A \fIword\fB:\fIvalue\fR term whose word is not a field below is an
 error naming the fields; a name containing a colon, such as
@@ -475,6 +512,8 @@ service:sshd       systemd unit; service:\- means "no unit"
 container:abc123   container id or name; container:\- means "not in one"
 cmd:\-\-headless     substring of the full command line
 re:^chrom(e|ium)$  regular expression over the process name
+cmd~\-\-port=\\d+    regular expression over name~ cmd~ user~ service~ container~
+port:8080          listens on the port (interface and \-\-once only)
 cpu>5              CPU percentage comparison (> >= < <= =)
 mem>100M           resident memory comparison, with K/M/G/T suffixes
 virt>2G            virtual size, same suffixes
@@ -486,6 +525,11 @@ fd>1000            open file descriptors (needs [procs] fds)
 fd%>90             ...as a percentage of the process's own limit
 pss>500M           proportional set size (needs [procs] pss)
 uss>100M           unique set size, same suffixes
+swap>100M          swapped memory (needs [procs] pss)
+net>1M             TCP bytes per second (needs [procs] net); rx> tx>
+majflt>10          major page faults per second
+wait>20            % of a CPU queued for one (needs [procs] wait)
+iowait>20          % of a CPU blocked on disk (needs delay accounting)
 .fi
 .PP
 A process that does not report a value never satisfies a comparison on it: a
@@ -514,7 +558,7 @@ a warning.
 Refresh interval in milliseconds, clamped to 200\-10000. Default 800.
 .TP
 .B sort_by
-Sort column (pid, name, cpu, mem, virt, disk, time, user, state, threads, nice, fds, pss, growth, majflt, swap, net). Default cpu.
+Sort column (pid, name, cpu, mem, virt, disk, time, user, state, threads, nice, fds, pss, growth, majflt, swap, net, wait, iowait). Default cpu.
 .TP
 .B sort_desc
 Sort descending. Default true.
@@ -654,7 +698,7 @@ is where segments go when the flag names no directory.
 .B columns
 fixes the column order instead of fitting the terminal width. Names are
 \fBmark\fR, \fBpid\fR, \fBuser\fR, \fBstate\fR, \fBcpu\fR, \fBtrend\fR,
-\fBmem\fR, \fBpss\fR, \fBswap\fR, \fBgrowth\fR, \fBmajflt\fR, \fBnet\fR, \fBvirt\fR, \fBthr\fR, \fBni\fR,
+\fBwait\fR, \fBiowait\fR, \fBmem\fR, \fBpss\fR, \fBswap\fR, \fBgrowth\fR, \fBmajflt\fR, \fBnet\fR, \fBvirt\fR, \fBthr\fR, \fBni\fR,
 \fBfd\fR, \fBdisk\fR, \fBtime\fR, \fBports\fR and \fBname\fR; COMMAND is always drawn last and
 unknown names are ignored. Empty (the default) fits as many as will go.
 .B pss
@@ -678,8 +722,17 @@ Off by default: one \fBss\fR run per sample.
 .B ports
 looks up listening ports for the rows on screen \(em one fd table per visible row,
 so it is off by default.
+.B wait
+reads every thread's run-queue wait from \fI/proc/<tid>/schedstat\fR for the
+\fBWAIT%\fR column: time runnable but queued for a CPU, summed over the
+threads. One small read per thread per sample, so off by default. The
+\fBIOW%\fR column, time blocked on disk, needs no option but the kernel's
+delay accounting (\fBsysctl kernel.task_delayacct=1\fR).
 .B pin_marker
 draws the leading marker column (\fB\(bu\fR tagged, pinned).
+.B cpu_scale
+is \fBcore\fR (default: a share of one core, so a busy process can pass
+100%) or \fBmachine\fR (a share of every core together); \fB%\fR toggles it.
 .SS [units]
 .B enabled
 reads systemd's services with \fBsystemctl show\fR every five seconds, on a
@@ -692,6 +745,11 @@ seconds make a unit crash-looping (defaults 3 and 600). A unit with
 fleet table's STATUS column; grouping by service gives such units a row, with
 a \fBUNIT\fR column, even when nothing of theirs is running. Restarts that
 happened before crabmon started are not counted toward a loop.
+.PP
+.B user
+(default true) also reads the session's own units with \fBsystemctl \-\-user\fR;
+they are marked \fB(user)\fR and restarted, reset and read through the user
+manager.
 .PP
 .B redact_logs
 (default true) hides credential values in the journal lines units in trouble
@@ -879,8 +937,9 @@ names \(em \fBuser\fR, \fBnice\fR, \fBsystem\fR, \fBiowait\fR,
 from \fI/proc/stat\fR; an empty target is everything but idle.
 .I vm
 is the paging rate from \fI/proc/vmstat\fR: \fBswapin\fR, \fBswapout\fR
-or \fBswap\fR (both, the default) in bytes per second, or \fBmajfault\fR
-in major faults per second. Unlike \fIswap\fR, which is how much is held,
+or \fBswap\fR (both, the default) in bytes per second, \fBmajfault\fR
+in major faults per second, or \fBforks\fR in tasks created per second
+(from \fI/proc/stat\fR, short-lived ones included). Unlike \fIswap\fR, which is how much is held,
 it fires on a machine that is thrashing.
 .I cgroup
 is a container's or unit's memory against its own cgroup limit, which the

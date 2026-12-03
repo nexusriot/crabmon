@@ -20,35 +20,35 @@ capture is written here:
 <!-- snapshot:begin -->
 ```text
 ┌ crabmon ─────────────────────────────────────────────────────────────────────────────────────────┐
-│demo-host.example.net        Linux (Ubuntu 26.04)      1 cpu  load 0.25 0.32 0.24  up 17d 03:45:24│
+│demo-host   1 unit failed  Linux (Ubuntu 26.04)         1 cpu  load 2.93 2.35 1.94  up 5d 05:49:48│
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
-┌ CPU  28.8%  2.10 GHz  usr 20.0 sys 8.8 ──────────────────┐┌ Network [phys]  ↓ 4.4 KiB/s  ↑ 470 B/┐
-│100│⠑⡄                                                    ││Iface     ↓ rate    ↑ rate   total    │
-│   │ ⠈⠢⡀                                                  ││eth0      4.4 KiB/s 470 B/s  27.8 GiB │
-│   │   ⠘⢄                                                 ││                                      │
-│   │     ⠑⡄                                           ⣀⣀⡠⠤││                                      │
-│0  │      ⠈⠢⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠔⠒⠒⠒⠒⠊⠉⠉    ││tcp 5 est 0 tw                        │
-│▂                                                         │└──────────────────────────────────────┘
-└──────────────────────────────────────────────────────────┘┌ Pressure ────────────────────────────┐
-┌ Memory ──────────────────────────────────────────────────┐│     some    full    10s              │
-│ 34.9%  572.9 MiB / 1.6 GiB  (1.0 GiB avail, 1.1 GiB cache││cpu    2.8%    0.0%  ░░░░░░░░░░░░░░░░ │
-└──────────────────────────────────────────────────────────┘│mem    0.0%    0.0%  ░░░░░░░░░░░░░░░░ │
-┌ Swap ────────────────────────────────────────────────────┐│io     0.1%    0.1%  ░░░░░░░░░░░░░░░░ │
-│████ 47.8%  489.5 MiB / 1024.0 MiB  in 0 B/s out 0 B/s    │└──────────────────────────────────────┘
-└──────────────────────────────────────────────────────────┘┌ Kernel ──────────────────────────────┐
-┌─ Processes ──────────────────────────────────────────────┐│OOM  python3 (683060)       02:19 ago │
-│  PID     USER      S CPU%↓  MEM     DISK      COMMAND    ││OOM  python3 (679354)       22:57 ago │
-│  1       root      S  10.0   10.2M          - systemd    │└──────────────────────────────────────┘
-│  684428  root      S   5.0    8.8M          - crabmon    │┌ Sensors (°C) ────────────────────────┐
-│  680585  root      I   1.2      0B          - kworker/0:…││no temperature sensors                │
-│  2       root      S   0.0      0B          - kthreadd   ││                                      │
-│  3       root      S   0.0      0B          - pool_workq…││                                      │
-│  4       root      I   0.0      0B          - kworker/R-…│└──────────────────────────────────────┘
-│  5       root      I   0.0      0B          - kworker/R-…│┌ Disks  R 0 B/s  W 119.9 KiB/s ───────┐
-│  6       root      I   0.0      0B          - kworker/R-…││/  16.9 GiB / 37.3 GiB  R 0 B/s  W 119│
-│  7       root      I   0.0      0B          - kworker/R-…││█████/boot  245.5 MiB / 973.4 MiB     │
+┌ CPU  97.5%  2.10 GHz  usr 57.5 sys 38.8 io 2.5 irq 1.2 ──┐┌ Network [phys]  ↓ 140.3 KiB/s  ↑ 120.┐
+│100│⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠉⠉⠉⠉⠉⠉⠉││Iface     ↓ rate    ↑ rate   total    │
+│   │                                                      ││eth0      140.3 KiB 120.5 Ki 190.4 GiB│
+│   │                                                      ││                                      │
+│   │                                                      ││tcp 4995 est 273 tw 3830 cw · retr 3.2│
+│0  │                                                      │└──────────────────────────────────────┘
+│█                                                         │┌ Pressure ────────────────────────────┐
+└──────────────────────────────────────────────────────────┘│     some    full    10s              │
+┌ Memory ──────────────────────────────────────────────────┐│cpu   60.5%    0.0%  ██████████░░░░░░ │
+│ 48.7%  800.8 MiB / 1.6 GiB  (842.0 MiB avail, 928.3 MiB c││mem    6.2%    2.1%  █░░░░░░░░░░░░░░░ │
+└──────────────────────────────────────────────────────────┘│io     5.6%    0.6%  █░░░░░░░░░░░░░░░ │
+┌ Swap ────────────────────────────────────────────────────┐└──────────────────────────────────────┘
+│ 99.9%  511.4 MiB / 512.0 MiB  in 572.9 KiB/s out 0 B/s  1│┌ Kernel ──────────────────────────────┐
+└──────────────────────────────────────────────────────────┘│OOM  python3 (881486)       29:02 ago │
+┌─ Processes ──────────────────────────────────────────────┐│OOM  python3 (809336)       47:10 ago │
+│  PID↑    USER      S CPU%   MEM     DISK      COMMAND    ││OOM  python3 (738242)       01:12:06 a│
+│  1       root      S   5.0   10.3M      513K  systemd    │└──────────────────────────────────────┘
+│  2       root      S   0.0      0B          - kthreadd   │┌ Sensors (°C) ────────────────────────┐
+│  3       root      S   0.0      0B          - pool_workq…││no temperature sensors                │
+│  4       root      I   0.0      0B          - kworker/R-…││                                      │
+│  5       root      I   0.0      0B          - kworker/R-…││                                      │
+│  6       root      I   0.0      0B          - kworker/R-…│└──────────────────────────────────────┘
+│  7       root      I   0.0      0B          - kworker/R-…│┌ Disks  R 1.1 MiB/s  W 3.4 MiB/s ─────┐
+│  8       root      I   0.0      0B          - kworker/R-…││/  15.2 GiB / 38.9 GiB  R 1.1 MiB/s  W│
+│  13      root      I   0.0      0B          - kworker/R-…││█████/boot  316.8 MiB / 973.4 MiB     │
 └──────────────────────────────────────────────────────────┘└──────────────────────────────────────┘
- 134 shown of 284 tasks · sort CPU%↓ · 800 ms · [?] help
+ 198 shown of 476 tasks · sort PID↑ · 800 ms · [?] help
 ```
 <!-- snapshot:end -->
 
@@ -203,8 +203,9 @@ capture is written here:
   a UNIT column, even when no process of theirs is running. A `unit` alert
   kind and `crabmon_systemd_*` series make it pageable. A restart count
   crabmon finds already high when it starts is history, not a loop: only
-  restarts it sees happen count. User units (`systemctl --user`) are not
-  read.
+  restarts it sees happen count. The session's user units
+  (`systemctl --user`) are read beside the system's and marked `(user)`;
+  `[units] user = false` leaves them out.
 
   A unit in trouble also brings its own account of why: its last twelve
   journal lines, read with `journalctl --unit=` on the unit's own machine
@@ -371,6 +372,21 @@ capture is written here:
 - **Action log** — every signal, renice, affinity and IO-priority change, and
   every unit restart or `reset-failed`, is recorded to a local file, viewable
   in the TUI with `L`.
+- **Who is waiting, not only who is busy** — WAIT% is the time each
+  process spent runnable but queued for a CPU, from the scheduler's own
+  `/proc/<tid>/schedstat` (`[procs] wait`), and IOW% the time it spent blocked
+  on disk, from the kernel's delay accounting (`sysctl
+  kernel.task_delayacct=1`). Both are summed over the threads, since a
+  process's own files describe only its main thread, and both filter and sort
+  (`wait>20`, `-s iowait`). The machine's iowait and CPU pressure say *that*
+  something is waiting; these say what.
+- **Process churn** — the kernel's count of tasks created per second, which
+  sees the ones that start and exit between two samples and so are never in
+  the table. Over 100/s the header says so, with the parent of most of the new
+  processes it caught: `spawning 820/s (make)`. A `vm` rule's `forks` series
+  alerts on it, and `crabmon_forks_per_second` exports it.
+- **Notes** — `N`, or `crabmon --annotate TEXT` from a deploy script, pins a
+  line of text to the moment, on the timeline and in the recording.
 - **Self-check** — `crabmon --doctor` says what this machine will and will not
   let crabmon see, and exits non-zero when the config asks for something that
   cannot work here. crabmon never reports zero for a thing it could not read,
@@ -501,7 +517,7 @@ run of stuck workers.
 | Option | Meaning |
 | --- | --- |
 | `-r`, `--refresh <MS>` | Refresh interval, 200–10000 ms |
-| `-s`, `--sort <KEY>` | `pid`, `name`, `cpu`, `mem`, `virt`, `disk`, `time`, `user`, `state`, `threads`, `nice`, `fds`, `pss`, `growth`, `majflt`, `swap`, `net` |
+| `-s`, `--sort <KEY>` | `pid`, `name`, `cpu`, `mem`, `virt`, `disk`, `time`, `user`, `state`, `threads`, `nice`, `fds`, `pss`, `growth`, `majflt`, `swap`, `net`, `wait`, `iowait` |
 | `-a`, `--ascending` | Sort ascending |
 | `-d`, `--descending` | Sort descending (the default) |
 | `-f`, `--filter <QUERY>` | Initial process filter |
@@ -527,6 +543,7 @@ run of stuck workers.
 | `--alerts` | With `--serve`/`--stream`: evaluate alert rules headlessly |
 | `--diff <A> [B]` | Compare two snapshots, or one recording end to end |
 | `--doctor` | Report what this host lets crabmon measure, and exit |
+| `--annotate <TEXT>` | Note TEXT on the timeline and in the recordings of every crabmon sampling this host, and exit |
 | `--watch <QUERY>` | Block until processes match QUERY, then exit 1 |
 | `--watch-rule <EXPR>` | ...or until a measurement does: `cpu>=90`, `proc:nginx<1` |
 | `--watch-for <SECS>` | ...only once the match has held this long |
@@ -567,6 +584,8 @@ run of stuck workers.
 | `y` | Copy the command line to the clipboard |
 | `L` | Action log |
 | `Tab`, `Shift-Tab` | Next / previous layout |
+| `M` | Maximise one panel over the whole layout; again for the next panel, and after the last, the layout back |
+| `%` | Process CPU% as a share of one core (the default) or of the whole machine |
 | `v` | Count virtual interfaces in the network total |
 | `g` | Group or expand sensors |
 | `C` | Cycle the compact layout: auto, on, off |
@@ -580,12 +599,14 @@ run of stuck workers.
 | `u` | A systemd unit: its state and journal; `r` restart, `x` reset-failed, `l` re-read the journal |
 | `S` | Silence alert rules for a while: `1h`, `30m <rule>`, `off` (also in the `!` popup) |
 | `!` | Active alerts and the rules behind them |
-| `E` | Events timeline: alerts, kernel events, unit and disk changes, hosts and actions, newest first |
+| `E` | Events timeline: alerts, kernel events, unit and disk changes, hosts, actions and notes, newest first |
+| `N` | Note: pin a line of text to this moment, on the timeline and in the recording |
 | `Ctrl-R` | Reload the config file, keeping the session |
 | `?`, `F1` | Show all key bindings |
 | mouse wheel | Scroll the process list |
 | mouse click | Select a process |
 | `j`/`k`, PgUp/PgDn in a popup | Scroll it |
+| `/`, `Enter` in the `!` and `E` popups | Search them; go to the row's process, unit, host or rule |
 
 Pressing the key of the column you are already sorting by reverses the order.
 
@@ -616,15 +637,57 @@ the layout and the sort are session state and are kept. A file that does not
 parse changes nothing and says so in the status line. Editing a config
 mid-incident is exactly when restarting costs the most.
 
+**Events and alerts** (`E`, `!`) are searchable: `/` narrows either to the
+rows that mention what you type, and `Esc` clears the search before it closes
+the popup. In the events timeline `s` cycles the source (alerts, kernel,
+units, storage, hosts, actions) and `w` the least severity shown; `Enter` goes
+to the event's subject — its host in a fleet, then the process (filtering to
+`pid:` if it is hidden), the unit, or the rule in the alerts popup. In the
+alerts popup `f` shows only what is firing, and `Enter` on a process rule
+filters the table to its query.
+
+**Notes** (`N`) pin a line of text — "deployed v2.3", "restarted the cache
+by hand" — to the moment. A note goes on the events timeline at once and
+into the next sample, so it is in the recording, the flight recorder's dump
+and its incident summary, and in every replay of them. From a script,
+`crabmon --annotate "deployed v2.3"` leaves the note for every crabmon
+sampling this machine — a `--serve --record` running as a service, or the
+`--stream` behind a fleet's `--remote` — which picks it up at its next
+sample. The inbox is `$XDG_STATE_HOME/crabmon/notes`.
+
+**Maximise** (`M`) draws one panel over the whole layout: CPU (per-core),
+memory, processes, then the side column in `panel_order`, with the network
+panel in its per-interface form. `Tab` returns to the layouts.
+
+**Remapping keys.** A `[keys]` table rebinds the main view, each entry naming
+the key pressed and the built-in key it acts as; an empty target unbinds:
+
+```toml
+[keys]
+"x" = "t"        # x opens the signal menu
+"F9" = "t"       # and so does F9
+"t" = ""         # while t does nothing
+"Ctrl-f" = "/"   # filter
+```
+
+Keys are one character, or `Enter`, `Tab`, `S-Tab`, `Esc`, `Space`,
+`Backspace`, `Delete`, `Insert`, arrows, `PgUp`, `PgDn`, `Home`, `End` and
+`F1`–`F12`, optionally after `Ctrl-` or `Alt-`. Prompts and popups are not
+remapped — they take typed text. The help (`?`) lists the remaps after the
+built-in keys, and one that does not parse is named in the status line.
+
 **Saved filters** (`1`–`9`) come from `[[filter_preset]]`. A fresh config ships
 five: `busy` (`cpu>5`), `hungry` (`mem>500M`), `mine` (`user:$USER`), `io`
 (`io>100K`) and `stuck` (`state:D`). `0` clears the filter again.
 
 ### Filter language
 
-Terms are separated by whitespace and combined with AND; `!` negates a term. A
-standalone `|` is OR and binds looser than the implicit AND, so `a b | c` means
-`(a AND b) OR c`.
+Terms are separated by whitespace and combined with AND; `!` negates a term or
+a group. A standalone `|` is OR and binds looser than the implicit AND, so
+`a b | c` means `(a AND b) OR c`; parentheses group, so `(nginx | apache)
+cpu>5` means what it reads as, and `!(user:root | user:daemon)` excludes both.
+A comma is OR within one field: `user:root,daemon`, `pid:1,2,3`,
+`port:80,443`, and `state:RD` matches either letter.
 
 ```
 firefox            name contains "firefox" (name:firefox says the same)
@@ -637,6 +700,9 @@ service:sshd       systemd unit; service:- means "no unit"
 container:abc123   container id or name; container:- means "not in one"
 cmd:--headless     substring of the full command line
 re:^chrom(e|ium)$  regular expression over the process name
+cmd~--port=\d+     regular expression over a field: name~ cmd~ user~
+                   service~ container~
+port:8080          listens on that port (the interface and --once only)
 cpu>5              CPU comparison, with > >= < <= =
 mem>100M           resident memory, with K/M/G/T suffixes
 virt>2G            virtual size, same suffixes
@@ -648,11 +714,22 @@ fd>1000            open file descriptors (needs `[procs] fds`)
 fd%>90             ...as a percentage of the process's own limit
 pss>500M           proportional set size (needs `[procs] pss`)
 uss>100M           unique set size — what killing it would free
+swap>100M          memory pushed to swap (needs `[procs] pss`)
+net>1M             TCP bytes per second, both ways (needs `[procs] net`)
+rx>1M  tx>1M       ...received, or sent
+majflt>10          major page faults per second
+wait>20            % of a CPU spent queued for one (needs `[procs] wait`)
+iowait>20          % of a CPU spent blocked on disk (needs delay accounting)
 ```
 
-Only a `|` with whitespace on both sides is an operator, so
-`re:^chrom(e|ium)$` is still one regular expression rather than two broken
-queries. A `word:value` term whose word is not one of the fields above is an
+Only a `|` with whitespace on both sides is an operator, and a parenthesis
+that is balanced within a word belongs to it, so `re:^chrom(e|ium)$` is still
+one regular expression and `(sd-pam)` still a name. An unclosed or stray
+parenthesis is an error. `port:` needs a look at every process's sockets, so
+`--watch` and alert rules, which run without a screen, refuse it.
+
+`cpu>` compares the figure the table shows, so with `%` set to the whole
+machine, `cpu>50` means half of every core. A `word:value` term whose word is not one of the fields above is an
 error naming them, rather than a search for a process called `nmae:x`; a name
 that merely contains a colon (`kworker/u8:2`, `sshd:`) is still a name.
 
@@ -1017,7 +1094,7 @@ that cannot work, which stop crabmon at start (and fail `--doctor`).
 
 ```toml
 refresh_ms = 800            # clamped to 200..=10000
-sort_by = "cpu"             # pid|name|cpu|mem|virt|disk|time|user|state|threads|nice|fds|pss|growth|majflt|swap|net
+sort_by = "cpu"             # pid|name|cpu|mem|virt|disk|time|user|state|threads|nice|fds|pss|growth|majflt|swap|net|wait|iowait
 sort_desc = true
 filter = ""                 # initial filter query
 tree = false
@@ -1061,8 +1138,8 @@ kernel = true               # OOM kills, segfaults, oopses and block-IO
 
 [procs]
 # Fixed column order; empty means fit as many as the terminal is wide enough
-# for. Names: mark pid user state cpu trend mem pss swap growth majflt net virt thr ni fd
-# disk time ports name. COMMAND is always drawn last, and unknown names are ignored.
+# for. Names: mark pid user state cpu trend wait iowait mem pss swap growth majflt net virt
+# thr ni fd disk time ports name. COMMAND is always drawn last, and unknown names are ignored.
 columns = []
 pss = false                 # read /proc/<pid>/smaps_rollup for proportional
                             # and unique memory: adds the PSS column and the
@@ -1082,6 +1159,14 @@ fds = false                 # count every process's open descriptors and read
                             # on a 2800-process machine it roughly doubles
                             # crabmon's own CPU use (~10% → ~20% of a core).
 pin_marker = true           # show the ▸ pinned / • tagged marker column
+wait = false                # read every thread's run-queue wait from
+                            # /proc/<tid>/schedstat: adds the WAIT% column,
+                            # `wait>` and `-s wait`. One small read per thread
+                            # per sample, so opt-in like fds. IOW% needs no
+                            # option, only `sysctl kernel.task_delayacct=1`.
+cpu_scale = "core"          # process CPU% of one core, as top shows it, or
+                            # "machine": of every core together, so the
+                            # column adds up to the CPU gauge. `%` toggles it.
 
 [units]
 # systemd services: failures and restart loops, from `systemctl show` every
@@ -1090,6 +1175,12 @@ enabled = true
 crash_loop = 3              # automatic restarts within window_secs that make a loop
 window_secs = 600
 redact_logs = true          # hide credential values in units' journal lines
+user = true                 # also read the session's own units, systemctl
+                            # --user; marked "(user)" and controlled there
+
+[keys]
+# Rebind the main view's keys: "pressed" = "acts as"; "" unbinds. See
+# "Remapping keys" above. Empty by default.
 
 [smart]
 # Disk health from SMART, through smartctl (smartmontools 7.0+) on a thread of
@@ -1196,7 +1287,7 @@ target = ""                 # mount point, sensor prefix, GPU or interface
                             # kernel event (oom|segfault|io-error|oops), a
                             # cpu mode for cputime (user|system|iowait|steal|
                             # irq|softirq|nice|idle; empty = not idle), a vm
-                            # series (swap|swapin|swapout|majfault), a
+                            # series (swap|swapin|swapout|majfault|forks), a
                             # container (id or name) or unit for cgroup,
                             # throttle and oomkill, a tcp figure (retrans|
                             # listendrops|resets|failed|closewait|timewait|
@@ -1246,7 +1337,7 @@ for_secs = 120
 [[alert]]
 name = "thrashing"
 kind = "vm"
-target = "swapin"           # or swapout, swap (both), majfault (per second)
+target = "swapin"           # or swapout, swap (both), majfault or forks (per second)
 threshold = 1.0e7           # bytes per second read back from swap
 for_secs = 30
 ```

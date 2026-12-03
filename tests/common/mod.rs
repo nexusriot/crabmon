@@ -58,6 +58,8 @@ pub fn proc_row(pid: u32, ppid: Option<u32>, name: &str, cpu: f32, mem: u64) -> 
         container: None,
         container_name: None,
         major_faults_ps: None,
+        cpu_wait: None,
+        io_wait: None,
         netns: None,
         cmd: format!("/usr/bin/{name} --flag"),
         pss: None,
@@ -282,6 +284,7 @@ pub fn snapshot() -> Snapshot {
             swap_out_bps: 0.0,
             major_faults_ps: 42.0,
             oom_kills: Some(1),
+            forks_ps: Some(12.0),
         }),
         tcp: Some(TcpHealth {
             established: 87,
@@ -298,6 +301,8 @@ pub fn snapshot() -> Snapshot {
         smart_unreadable: None,
         units: Vec::new(),
         units_unreadable: None,
+        churn: None,
+        notes: Vec::new(),
         taken_at_unix: 1_788_297_407,
     }
 }

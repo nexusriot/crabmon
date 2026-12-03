@@ -37,10 +37,15 @@ PLACEHOLDER_HOST = "demo-host.example.net"
 
 
 def same_length(placeholder: str, original: str) -> str:
-    """The placeholder cut or padded to the original's width."""
-    if len(placeholder) >= len(original):
-        return placeholder[: len(original)]
-    return placeholder + " " * (len(original) - len(placeholder))
+    """The placeholder cut or padded to the original's width. A cut keeps
+    whole labels where one fits, so a short name reads `demo-host` rather
+    than `demo-host.`."""
+    width = len(original)
+    if len(placeholder) > width:
+        cut = placeholder[:width]
+        whole = cut.rsplit(".", 1)[0] if "." in cut else cut
+        placeholder = whole if whole else cut
+    return placeholder + " " * (width - len(placeholder))
 
 
 def hostnames() -> list[str]:

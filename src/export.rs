@@ -160,7 +160,10 @@ pub(crate) fn csv_field(s: &str) -> String {
 /// Column order of the CSV export. Every `ProcRow` field the JSON carries is
 /// here too: a CSV that silently drops the cgroup, nice and path columns sends
 /// people back to the JSON for exactly the questions CSV is good at.
-pub const CSV_COLUMNS: [&str; 24] = [
+///
+/// Columns added after the first release go on the end, so a reader that
+/// takes them by position keeps finding the old ones where they were.
+pub const CSV_COLUMNS: [&str; 30] = [
     "pid",
     "ppid",
     "name",
@@ -185,6 +188,12 @@ pub const CSV_COLUMNS: [&str; 24] = [
     "exe",
     "cwd",
     "cmd",
+    "swap_bytes",
+    "net_rx_bps",
+    "net_tx_bps",
+    "major_faults_ps",
+    "cpu_wait_percent",
+    "io_wait_percent",
 ];
 
 pub fn procs_to_csv(procs: &[ProcRow]) -> String {
@@ -193,7 +202,7 @@ pub fn procs_to_csv(procs: &[ProcRow]) -> String {
     for p in procs {
         let opt = |v: &Option<String>| csv_field(v.as_deref().unwrap_or(""));
         out.push_str(&format!(
-            "{},{},{},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.0},{:.0},{},{},{},{},{}\n",
+            "{},{},{},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.0},{:.0},{},{},{},{},{},{},{},{},{},{},{}\n",
             p.pid,
             p.ppid.map(|v| v.to_string()).unwrap_or_default(),
             csv_field(&p.name),
@@ -218,6 +227,12 @@ pub fn procs_to_csv(procs: &[ProcRow]) -> String {
             csv_field(&p.exe),
             csv_field(&p.cwd),
             csv_field(&p.cmd),
+            p.swap.map(|v| v.to_string()).unwrap_or_default(),
+            p.net_rx_bps.map(|v| format!("{v:.0}")).unwrap_or_default(),
+            p.net_tx_bps.map(|v| format!("{v:.0}")).unwrap_or_default(),
+            p.major_faults_ps.map(|v| format!("{v:.1}")).unwrap_or_default(),
+            p.cpu_wait.map(|v| format!("{v:.1}")).unwrap_or_default(),
+            p.io_wait.map(|v| format!("{v:.1}")).unwrap_or_default(),
         ));
     }
     out
@@ -392,13 +407,24 @@ mod tests {
             exe: "/usr/bin/dockerd".into(),
             cwd: "/".into(),
             start_time_unix: 1_700_000_042,
+            swap: Some(4096),
+            net_rx_bps: Some(1500.0),
+            major_faults_ps: Some(3.0),
+            cpu_wait: Some(37.5),
+            io_wait: Some(12.25),
             ..Default::default()
         };
         let csv = procs_to_csv(&[p]);
         let row = csv.lines().nth(1).unwrap();
-        for expected in
-            ["1000", "-5", "docker.service", "abc123def456", "/usr/bin/dockerd", "1700000042"]
-        {
+        for expected in [
+            "1000",
+            "-5",
+            "docker.service",
+            "abc123def456",
+            "/usr/bin/dockerd",
+            "1700000042",
+            ",4096,1500,,3.0,37.5,12.2",
+        ] {
             assert!(row.contains(expected), "{expected} missing from {row}");
         }
         assert_eq!(row.split(',').count(), CSV_COLUMNS.len());

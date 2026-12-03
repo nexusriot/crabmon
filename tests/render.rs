@@ -1344,12 +1344,14 @@ fn the_unit_popup_shows_state_journal_and_the_confirmation() {
         window_secs: 600,
         state: UnitState::Failed,
         log_tail: vec!["2026-11-15T07:45:06 api[7]: bind: address already in use".into()],
+        user: false,
     }];
     for p in &mut snap.procs {
         p.service = Some("api.service".into());
     }
     let mut a = crabmon::App::new(common::config(), Box::new(common::FakeSource::single(snap)));
-    a.unit_journal = |_: &str, _: usize| Vec::new();
+    a.unit_journal = |_: &str, _: usize, _: bool| Vec::new();
+    a.unit_scope = |_: &str| false;
     a.tick();
     a.on_key(crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Char('u'),
@@ -1674,4 +1676,95 @@ fn pss_and_fd_columns_follow_the_data_not_the_local_config() {
     for col in ["PSS", "SWAP", "FD"] {
         assert!(s.contains(col), "{col} missing though the rows carry it:\n{s}");
     }
+}
+
+/// A fractional threshold is drawn as written; rounded, `0.5` read as `0`.
+#[test]
+fn the_alerts_popup_draws_a_fractional_threshold_as_written() {
+    let mut cfg = common::config();
+    cfg.alerts = vec![crabmon::watch::parse_rule("vm:majfault>0.25", 0).unwrap()];
+    let mut a = crabmon::App::new(cfg, Box::new(common::FakeSource::single(common::snapshot())));
+    a.tick();
+    a.on_key(crossterm::event::KeyEvent::new(
+        crossterm::event::KeyCode::Char('!'),
+        crossterm::event::KeyModifiers::NONE,
+    ));
+    let s = screen(&mut a, 160, 30);
+    assert!(s.contains("0.25"), "{s}");
+}
+
+#[test]
+fn a_maximised_panel_fills_the_screen_and_says_so_in_the_status() {
+    let mut a = app();
+    a.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('M')));
+    a.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('M')));
+    a.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('M')));
+    assert_eq!(a.maximized, Some("procs"));
+    let s = screen(&mut a, 120, 40);
+    assert!(s.contains("firefox"), "{s}");
+    assert!(!s.contains("wlp67s0"), "the network panel is not drawn:\n{s}");
+}
+
+#[test]
+fn the_process_table_shows_cpu_as_a_share_of_the_machine_when_asked() {
+    let mut a = app();
+    a.cfg.layout = Layout::Processes;
+    a.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('%')));
+    let s = screen(&mut a, 140, 30);
+    assert!(s.contains("CPU% of machine"), "{s}");
+    assert!(s.contains("21.9"), "87.5% of one core on four: {s}");
+    assert!(!s.contains("87.5"), "{s}");
+}
+
+#[test]
+fn the_help_lists_the_configs_key_remaps() {
+    let mut cfg = common::config();
+    cfg.keys = [("x".to_string(), "t".to_string())].into();
+    let mut a = crabmon::App::new(cfg, Box::new(FakeSource::single(snapshot())));
+    a.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('?')));
+    // On the first page, without scrolling, even on a short terminal.
+    let s = screen(&mut a, 120, 24);
+    assert!(s.contains("acts as t"), "{s}");
+    assert!(s.find("acts as t").unwrap() < s.find("quit").unwrap(), "ahead of the built-ins: {s}");
+}
+
+#[test]
+fn waiting_columns_join_the_table_when_measured() {
+    let mut snap = snapshot();
+    for p in &mut snap.procs {
+        p.cpu_wait = Some(0.0);
+        p.io_wait = Some(0.0);
+    }
+    snap.procs.iter_mut().find(|p| p.pid == 300).unwrap().cpu_wait = Some(37.5);
+    let mut a = crabmon::App::new(common::config(), Box::new(FakeSource::single(snap)));
+    a.cfg.layout = Layout::Processes;
+    let s = screen(&mut a, 180, 30);
+    assert!(s.contains("WAIT%") && s.contains("IOW%"), "{s}");
+    assert!(s.contains("37.5"), "{s}");
+    assert!(s.find("CPU%").unwrap() < s.find("WAIT%").unwrap(), "beside CPU%: {s}");
+
+    // Unmeasured, they stay out of the way.
+    let mut a = app();
+    a.cfg.layout = Layout::Processes;
+    assert!(!screen(&mut a, 180, 30).contains("WAIT%"));
+}
+
+#[test]
+fn the_header_says_when_something_is_spawning_processes_fast() {
+    use crabmon::metrics::waits::{Churn, Spawner};
+    let mut snap = snapshot();
+    snap.vm.as_mut().unwrap().forks_ps = Some(820.0);
+    snap.churn = Some(Churn {
+        started: 40,
+        exited: 38,
+        spawners: vec![Spawner { pid: 50, name: "make".into(), started: 31 }],
+    });
+    let mut a = crabmon::App::new(common::config(), Box::new(FakeSource::single(snap)));
+    let s = screen(&mut a, 160, 40);
+    assert!(s.contains("spawning 820/s (make)"), "{s}");
+    assert!(s.contains("load"), "and the load average is still there: {s}");
+
+    // The fixture's idle 12/s is not worth a word.
+    let mut a = app();
+    assert!(!screen(&mut a, 160, 40).contains("spawning"));
 }

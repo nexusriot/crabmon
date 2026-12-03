@@ -36,6 +36,10 @@ pub struct ThreadedSource {
     error: Option<String>,
     /// A sample has been asked for and has not come back.
     pending: bool,
+    /// `latest` has been returned by `snapshot` at least once. A frame that
+    /// is replaced before then passes its notes on; see
+    /// `Snapshot::absorb_notes`.
+    handed_out: bool,
     /// Incremented for every frame that actually arrives, so the caller can
     /// tell a genuinely new sample from the same one handed out again.
     ///
@@ -123,6 +127,7 @@ impl ThreadedSource {
             label,
             error,
             pending: false,
+            handed_out: false,
             frames: 1,
             inner_id,
             local,
@@ -152,7 +157,18 @@ impl ThreadedSource {
                         let gap = update.received.duration_since(self.received);
                         self.longest_gap = self.longest_gap.max(gap);
                     }
-                    self.latest = update.snap;
+                    let mut snap = update.snap;
+                    // Only if the frame being replaced was never handed out:
+                    // one that was has had its notes seen already.
+                    // Nor from a re-handed copy of the same frame, which a
+                    // remote source sends while the far end is stalled: its
+                    // notes are the ones already here.
+                    let same_frame = update.id.is_some() && update.id == self.inner_id;
+                    if !self.handed_out && !same_frame {
+                        snap.absorb_notes(&mut self.latest);
+                    }
+                    self.handed_out = false;
+                    self.latest = snap;
                     self.label = update.label;
                     self.error = update.error;
                     self.inner_id = update.id;
@@ -188,6 +204,7 @@ impl MetricSource for ThreadedSource {
         if !self.free_running && !self.pending && !self.finished && self.requests.send(()).is_ok() {
             self.pending = true;
         }
+        self.handed_out = true;
         self.latest.clone()
     }
 
@@ -496,5 +513,37 @@ mod tests {
             }
         }
         assert_eq!(Sync.frame_id(), None);
+    }
+
+    /// Frames counting up, with a note on frame 2 only.
+    struct NotedSource {
+        n: u64,
+    }
+
+    impl MetricSource for NotedSource {
+        fn snapshot(&mut self, _dt: Duration) -> Snapshot {
+            self.n += 1;
+            let notes = match self.n {
+                2 => vec![crate::notes::Note { at_unix: 2, text: "deployed".into() }],
+                _ => Vec::new(),
+            };
+            Snapshot { taken_at_unix: self.n, notes, ..Default::default() }
+        }
+    }
+
+    #[test]
+    fn a_note_survives_frames_replaced_before_anyone_looked() {
+        let mut src =
+            ThreadedSource::free_running(Box::new(NotedSource { n: 0 }), Duration::from_millis(5));
+        src.snapshot(Duration::ZERO);
+        // Several frames land while nobody asks; the one with the note is
+        // among those replaced.
+        std::thread::sleep(Duration::from_millis(120));
+        let snap = src.snapshot(Duration::ZERO);
+        assert!(snap.taken_at_unix > 3, "frames moved on: {}", snap.taken_at_unix);
+        assert_eq!(snap.notes.len(), 1, "the skipped frame's note is carried");
+        // ...and only once: a frame already handed out passes nothing on.
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(src.snapshot(Duration::ZERO).notes.is_empty());
     }
 }

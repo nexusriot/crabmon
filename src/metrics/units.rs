@@ -15,7 +15,14 @@
 //! in front of every sample, and the restart count is cumulative, so reading it
 //! every few seconds loses nothing. `systemctl show` only reports units that
 //! are loaded — every running and every failed unit, which is what matters.
-//! User units (`systemctl --user`) are not read.
+//!
+//! User units — `systemctl --user`, the services a desktop session, rootless
+//! Podman's Quadlet units and `syncthing` run under — are read the same way
+//! from the user manager of whoever runs crabmon (`[units] user`, on). There
+//! is none for root, and none over a plain SSH session without lingering, in
+//! which case only the system's units are reported. A user unit carries
+//! `user: true`, is drawn as `name (user)`, and is restarted and has its
+//! journal read with `--user`.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -93,6 +100,30 @@ pub struct UnitHealth {
     /// journal cannot be read, or the unit is healthy.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub log_tail: Vec<String>,
+    /// A unit of the user's service manager (`systemctl --user`) rather than
+    /// the system's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub user: bool,
+}
+
+impl UnitHealth {
+    /// The unit as the interface names it: `syncthing.service (user)` for a
+    /// user unit, so it is not mistaken for a system service of that name.
+    pub fn label(&self) -> String {
+        match self.user {
+            true => format!("{} (user)", self.name),
+            false => self.name.clone(),
+        }
+    }
+
+    /// What keys a unit's history: a user unit and a system unit may share
+    /// a name, and are different services.
+    fn key(&self) -> String {
+        match self.user {
+            true => format!("user:{}", self.name),
+            false => self.name.clone(),
+        }
+    }
 }
 
 impl UnitHealth {
@@ -162,8 +193,11 @@ impl UnitVerb {
 /// password prompt would land in the middle of a full-screen interface that
 /// is not reading the terminal — without the privilege the call fails, and
 /// says so. `--` keeps a unit name from ever being read as an option.
-pub fn control(verb: UnitVerb, unit: &str) -> Result<(), String> {
+pub fn control(verb: UnitVerb, unit: &str, user: bool) -> Result<(), String> {
     let mut cmd = std::process::Command::new("systemctl");
+    if user {
+        cmd.arg("--user");
+    }
     cmd.arg("--no-ask-password");
     if verb == UnitVerb::Restart {
         cmd.arg("--no-block");
@@ -195,9 +229,15 @@ const LOG_LINE_MAX: usize = 300;
 /// without a pager or a prompt. A journal crabmon may not read — another
 /// user's, without the `systemd-journal` group — is an empty answer, not an
 /// error: the unit's state is still worth showing.
-pub fn read_log(unit: &str, lines: usize) -> Vec<String> {
+pub fn read_log(unit: &str, lines: usize, user: bool) -> Vec<String> {
+    // `--user-unit=` matches the user manager's own unit and the messages
+    // its processes logged, in the journals this user may read.
+    let filter = match user {
+        true => format!("--user-unit={unit}"),
+        false => format!("--unit={unit}"),
+    };
     let out = std::process::Command::new("journalctl")
-        .arg(format!("--unit={unit}"))
+        .arg(filter)
         .args(["-n", &lines.to_string(), "-o", "short-iso", "--no-pager", "-q"])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -235,21 +275,21 @@ pub fn redact_lines(lines: Vec<String>, redact: bool) -> Vec<String> {
 pub fn attach_logs(
     units: &mut [UnitHealth],
     cache: &mut LogCache,
-    read: &impl Fn(&str) -> Vec<String>,
+    read: &impl Fn(&str, bool) -> Vec<String>,
 ) {
     for unit in units.iter_mut().filter(|u| u.state != UnitState::Ok).take(LOG_UNITS) {
         let key = LogCache::key(unit);
-        unit.log_tail = match cache.0.get(&unit.name) {
+        unit.log_tail = match cache.0.get(&unit.key()) {
             Some((k, tail)) if *k == key => tail.clone(),
             _ => {
-                let tail = read(&unit.name);
-                cache.0.insert(unit.name.clone(), (key, tail.clone()));
+                let tail = read(&unit.name, unit.user);
+                cache.0.insert(unit.key(), (key, tail.clone()));
                 tail
             }
         };
     }
-    let names: std::collections::HashSet<&str> = units.iter().map(|u| u.name.as_str()).collect();
-    cache.0.retain(|name, _| names.contains(name.as_str()));
+    let names: std::collections::HashSet<String> = units.iter().map(|u| u.key()).collect();
+    cache.0.retain(|name, _| names.contains(name));
 }
 
 /// Fill the log tails that the cache already holds for the units' current
@@ -258,7 +298,7 @@ pub fn attach_logs(
 pub fn attach_cached_logs(units: &mut [UnitHealth], cache: &LogCache) -> bool {
     let mut missing = false;
     for unit in units.iter_mut().filter(|u| u.state != UnitState::Ok).take(LOG_UNITS) {
-        match cache.0.get(&unit.name) {
+        match cache.0.get(&unit.key()) {
             Some((k, tail)) if *k == LogCache::key(unit) => unit.log_tail = tail.clone(),
             _ => missing = true,
         }
@@ -288,12 +328,12 @@ pub fn detail(units: &[UnitHealth], figure: &str, query: &str) -> String {
     let Some(unit) = units
         .iter()
         .filter(|u| names(u, query) && !u.log_tail.is_empty())
-        .find(|u| named.contains(&u.name))
+        .find(|u| named.contains(&u.label()))
     else {
         return String::new();
     };
     let tail = &unit.log_tail[unit.log_tail.len().saturating_sub(5)..];
-    format!("{}:\n{}", unit.name, tail.join("\n"))
+    format!("{}:\n{}", unit.label(), tail.join("\n"))
 }
 
 /// The figures a `unit` alert can measure.
@@ -326,18 +366,16 @@ pub fn measure(units: &[UnitHealth], figure: &str, query: &str) -> Option<f64> {
 /// named, then how many more.
 pub fn subject(units: &[UnitHealth], figure: &str, query: &str) -> String {
     let matching = units.iter().filter(|u| names(u, query));
-    let named: Vec<&str> = match figure.trim() {
+    // By label: a user unit is named `x.service (user)`, as everywhere else,
+    // so a page about it is not read as the system's unit of the same name.
+    let named: Vec<String> = match figure.trim() {
         "restarts" => matching
             .filter(|u| u.recent_restarts > 0)
             .max_by_key(|u| u.recent_restarts)
-            .map(|u| vec![u.name.as_str()])
+            .map(|u| vec![u.label()])
             .unwrap_or_default(),
-        "failed" => {
-            matching.filter(|u| u.state == UnitState::Failed).map(|u| u.name.as_str()).collect()
-        }
-        _ => {
-            matching.filter(|u| u.state == UnitState::CrashLoop).map(|u| u.name.as_str()).collect()
-        }
+        "failed" => matching.filter(|u| u.state == UnitState::Failed).map(|u| u.label()).collect(),
+        _ => matching.filter(|u| u.state == UnitState::CrashLoop).map(|u| u.label()).collect(),
     };
     match named.len() {
         0 => String::new(),
@@ -395,8 +433,8 @@ impl RestartTracker {
     ) {
         let mut present = std::collections::HashSet::new();
         for unit in units.iter_mut() {
-            present.insert(unit.name.clone());
-            let history = self.seen.entry(unit.name.clone()).or_default();
+            present.insert(unit.key());
+            let history = self.seen.entry(unit.key()).or_default();
             if history.back().is_some_and(|(_, n)| unit.restarts < *n) {
                 history.clear();
             }
@@ -446,6 +484,8 @@ pub struct UnitSettings {
     /// and so before they reach a snapshot, `--remote`, a recording or a
     /// notification. See `export::redact_log`.
     pub redact: bool,
+    /// Also read the user manager's units (`systemctl --user`).
+    pub user: bool,
 }
 
 #[derive(Default)]
@@ -495,15 +535,15 @@ pub struct UnitWatcher {
 impl UnitWatcher {
     pub fn spawn(settings: UnitSettings) -> UnitWatcher {
         let redact = settings.redact;
-        Self::spawn_with(settings, query_systemctl, move |unit: &str| {
-            redact_lines(read_log(unit, LOG_LINES), redact)
+        Self::spawn_with(settings, query_systemctl, move |unit: &str, user: bool| {
+            redact_lines(read_log(unit, LOG_LINES, user), redact)
         })
     }
 
     fn spawn_with(
         settings: UnitSettings,
-        query: impl Fn() -> Result<String, String> + Send + 'static,
-        logs: impl Fn(&str) -> Vec<String> + Send + 'static,
+        query: impl Fn(bool) -> Result<String, String> + Send + 'static,
+        logs: impl Fn(&str, bool) -> Vec<String> + Send + 'static,
     ) -> UnitWatcher {
         let shared = std::sync::Arc::new(Shared::default());
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
@@ -525,8 +565,20 @@ impl UnitWatcher {
                 worker.ready.notify_all();
             };
             loop {
-                let result = query().map(|out| {
+                let result = query(false).map(|out| {
                     let mut units = parse_show(&out);
+                    // The user manager is a bonus, not a requirement: root
+                    // has none, and an SSH session without lingering has
+                    // none either. Its absence is not a failure to read the
+                    // system's units, so it is never reported as one.
+                    if settings.user
+                        && let Ok(out) = query(true)
+                    {
+                        units.extend(parse_show(&out).into_iter().map(|mut u| {
+                            u.user = true;
+                            u
+                        }));
+                    }
                     tracker.update(
                         &mut units,
                         Instant::now(),
@@ -540,6 +592,7 @@ impl UnitWatcher {
                             .cmp(&a.state.severity())
                             .then(b.recent_restarts.cmp(&a.recent_restarts))
                             .then_with(|| a.name.cmp(&b.name))
+                            .then(a.user.cmp(&b.user))
                     });
                     units
                 });
@@ -597,8 +650,12 @@ impl UnitWatcher {
     }
 }
 
-fn query_systemctl() -> Result<String, String> {
-    let out = std::process::Command::new("systemctl")
+fn query_systemctl(user: bool) -> Result<String, String> {
+    let mut cmd = std::process::Command::new("systemctl");
+    if user {
+        cmd.arg("--user");
+    }
+    let out = cmd
         .args([
             "show",
             "--no-pager",
@@ -618,7 +675,33 @@ fn query_systemctl() -> Result<String, String> {
 
 /// Whether `systemctl show` answers here, for `--doctor`.
 pub fn probe() -> Result<usize, String> {
-    query_systemctl().map(|out| parse_show(&out).len())
+    query_systemctl(false).map(|out| parse_show(&out).len())
+}
+
+/// Whether this user has a service manager to read, for `--doctor`.
+pub fn probe_user() -> Result<usize, String> {
+    query_systemctl(true).map(|out| parse_show(&out).len())
+}
+
+/// Whether `name` is one of this user's units rather than the system's,
+/// for a unit the snapshot does not carry — a healthy one. Loaded in the
+/// user manager and not in the system's: a name both know is taken to be
+/// the system's, the one a process is far likelier to be running under.
+pub fn is_user_unit(name: &str) -> bool {
+    let loaded = |user: bool| {
+        let mut cmd = std::process::Command::new("systemctl");
+        if user {
+            cmd.arg("--user");
+        }
+        cmd.args(["show", "--no-pager", "-p", "LoadState", "--value", "--", name])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|o| {
+                o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "loaded"
+            })
+    };
+    loaded(true) && !loaded(false)
 }
 
 #[cfg(test)]
@@ -767,7 +850,8 @@ ExecMainStatus=2\n";
         let mut units: Vec<UnitHealth> =
             (0..8).map(|i| mk(&format!("u{i}.service"), UnitState::Failed)).collect();
         units.push(mk("fine.service", UnitState::Ok));
-        let read = |unit: &str| (1..=8).map(|n| format!("{unit} line {n}")).collect::<Vec<_>>();
+        let read =
+            |unit: &str, _: bool| (1..=8).map(|n| format!("{unit} line {n}")).collect::<Vec<_>>();
         attach_logs(&mut units, &mut LogCache::default(), &read);
         assert_eq!(units.iter().filter(|u| !u.log_tail.is_empty()).count(), LOG_UNITS);
         assert!(units.last().unwrap().log_tail.is_empty(), "a healthy unit is not read");
@@ -798,7 +882,7 @@ ExecMainStatus=2\n";
     #[test]
     fn a_journal_is_reread_only_when_its_unit_changes() {
         let reads = std::cell::Cell::new(0);
-        let read = |unit: &str| {
+        let read = |unit: &str, _: bool| {
             reads.set(reads.get() + 1);
             vec![format!("{unit} @ read {}", reads.get())]
         };
@@ -833,12 +917,13 @@ ExecMainStatus=2\n";
             window: Duration::from_secs(600),
             crash_loop: 3,
             redact: true,
+            user: false,
         };
         // Journals slower than the wait: the states arrive without them.
         let slow_logs = UnitWatcher::spawn_with(
             settings,
-            || Ok(SHOW.to_string()),
-            |_: &str| {
+            |_: bool| Ok(SHOW.to_string()),
+            |_: &str, _: bool| {
                 std::thread::sleep(Duration::from_secs(4));
                 vec!["late".into()]
             },
@@ -851,11 +936,11 @@ ExecMainStatus=2\n";
         // systemd itself slower than the wait: not read, rather than healthy.
         let slow_show = UnitWatcher::spawn_with(
             settings,
-            || {
+            |_: bool| {
                 std::thread::sleep(Duration::from_secs(4));
                 Ok(SHOW.to_string())
             },
-            |_: &str| Vec::new(),
+            |_: &str, _: bool| Vec::new(),
         );
         let (units, err) = slow_show.latest();
         assert!(units.is_empty());
@@ -871,14 +956,15 @@ ExecMainStatus=2\n";
             window: Duration::from_secs(600),
             crash_loop: 3,
             redact: true,
+            user: false,
         };
         let w = UnitWatcher::spawn_with(
             settings,
-            move || {
+            move |_: bool| {
                 seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(SHOW.to_string())
             },
-            |_: &str| Vec::new(),
+            |_: &str, _: bool| Vec::new(),
         );
         w.latest();
         let before = calls.load(std::sync::atomic::Ordering::SeqCst);
@@ -931,11 +1017,12 @@ ExecMainStatus=2\n";
             window: Duration::from_secs(600),
             crash_loop: 3,
             redact: true,
+            user: false,
         };
         let w = UnitWatcher::spawn_with(
             settings,
-            || Ok(SHOW.to_string()),
-            |unit: &str| vec![format!("{unit} said goodbye")],
+            |_: bool| Ok(SHOW.to_string()),
+            |unit: &str, _: bool| vec![format!("{unit} said goodbye")],
         );
         let deadline = Instant::now() + Duration::from_secs(10);
         while w.latest().0.is_empty() && Instant::now() < deadline {
@@ -953,12 +1040,94 @@ ExecMainStatus=2\n";
             [vec!["backup.service said goodbye"], vec!["nginx.service said goodbye"]]
         );
 
-        let broken =
-            UnitWatcher::spawn_with(settings, || Err("no systemd".into()), |_: &str| Vec::new());
+        let broken = UnitWatcher::spawn_with(
+            settings,
+            |_: bool| Err("no systemd".into()),
+            |_: &str, _: bool| Vec::new(),
+        );
         let deadline = Instant::now() + Duration::from_secs(10);
         while broken.latest().1.is_none() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(broken.latest().1.as_deref(), Some("no systemd"));
+    }
+
+    /// The user manager's units are read beside the system's, marked as
+    /// theirs, and kept apart from a system unit of the same name. A user
+    /// manager that cannot be reached costs nothing: root has none.
+    #[test]
+    fn user_units_are_read_beside_the_systems_and_kept_apart() {
+        let settings = UnitSettings {
+            interval: Duration::from_secs(600),
+            window: Duration::from_secs(600),
+            crash_loop: 3,
+            redact: true,
+            user: true,
+        };
+        let user_show = "Id=nginx.service\nActiveState=failed\nSubState=failed\n\
+Result=exit-code\nNRestarts=0\nExecMainStatus=7\n\n\
+Id=syncthing.service\nActiveState=failed\nSubState=failed\nResult=signal\nNRestarts=0\n";
+        let w = UnitWatcher::spawn_with(
+            settings,
+            move |user: bool| Ok(if user { user_show.to_string() } else { SHOW.to_string() }),
+            |unit: &str, user: bool| vec![format!("{unit} user={user}")],
+        );
+        let (units, err) = w.latest();
+        assert_eq!(err, None);
+        let labels: Vec<String> = units.iter().map(|u| u.label()).collect();
+        assert!(labels.contains(&"syncthing.service (user)".to_string()), "{labels:?}");
+        assert!(labels.contains(&"nginx.service".to_string()), "{labels:?}");
+        assert!(labels.contains(&"nginx.service (user)".to_string()), "{labels:?}");
+        let user_nginx = units.iter().find(|u| u.user && u.name == "nginx.service").unwrap();
+        assert_eq!(user_nginx.exit_status, Some(7), "not the system unit's reading");
+        assert_eq!(user_nginx.log_tail, ["nginx.service user=true"], "its own journal");
+
+        let off = UnitSettings { user: false, ..settings };
+        let w = UnitWatcher::spawn_with(
+            off,
+            |user: bool| match user {
+                true => panic!("must not ask the user manager"),
+                false => Ok(SHOW.to_string()),
+            },
+            |_: &str, _: bool| Vec::new(),
+        );
+        assert!(w.latest().0.iter().all(|u| !u.user));
+
+        let no_manager = UnitWatcher::spawn_with(
+            settings,
+            |user: bool| match user {
+                true => Err("Failed to connect to bus".into()),
+                false => Ok(SHOW.to_string()),
+            },
+            |_: &str, _: bool| Vec::new(),
+        );
+        let (units, err) = no_manager.latest();
+        assert_eq!(err, None, "no user manager is not a failure to read units");
+        assert!(units.iter().any(|u| u.name == "backup.service"));
+    }
+
+    #[test]
+    fn a_user_unit_round_trips_and_a_system_unit_says_nothing_about_scope() {
+        let u = UnitHealth { name: "a.service".into(), user: true, ..Default::default() };
+        let json = serde_json::to_string(&u).unwrap();
+        assert!(json.contains("\"user\":true"));
+        assert!(serde_json::from_str::<UnitHealth>(&json).unwrap().user);
+        let sys = serde_json::to_string(&UnitHealth::default()).unwrap();
+        assert!(!sys.contains("user"), "older readers see the frame they always did");
+    }
+
+    #[test]
+    fn an_alert_about_a_user_unit_says_so() {
+        let failed = |name: &str, user: bool| UnitHealth {
+            name: name.into(),
+            state: UnitState::Failed,
+            user,
+            log_tail: vec!["boom".into()],
+            ..Default::default()
+        };
+        let units = vec![failed("backup.service", true), failed("nginx.service", false)];
+        assert_eq!(subject(&units, "failed", ""), " (backup.service (user), nginx.service)");
+        assert_eq!(subject(&units, "failed", "backup"), " (backup.service (user))");
+        assert!(detail(&units, "failed", "backup").starts_with("backup.service (user):\nboom"));
     }
 }

@@ -566,11 +566,16 @@ impl FlightRecorder {
         let (Some(path), Some(alert)) = (&opened, alert) else { return Ok(opened) };
         let first = self.ring.front().cloned().unwrap_or_else(|| at.clone());
         let dump_name = path.file_name().map(|n| n.to_string_lossy().to_string());
+        // Every note in the window the dump covers, the frame that tripped
+        // the rule included.
+        let notes: Vec<crate::notes::Note> =
+            self.ring.iter().chain(std::iter::once(at)).flat_map(|f| f.notes.clone()).collect();
         let body = crate::incident::summary(
             alert,
             &first,
             &crate::export::redact_commands(at, self.limits.redact_commands),
             dump_name.as_deref().unwrap_or("recording.jsonl"),
+            &notes,
         );
         // Best effort: the recording is the thing that matters, and a
         // summary that could not be written must not lose it.

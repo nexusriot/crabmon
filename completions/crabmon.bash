@@ -8,18 +8,18 @@ _crabmon() {
           -t --tree -l --layout --theme --no-color --no-mouse -1 --once --format
           -n --top -c --config -g --group --columns --record --record-rotate
           --replay --remote
-          --remote-command --ssh-option --serve --stream --alerts --diff --doctor --watch --watch-rule
+          --remote-command --ssh-option --serve --stream --alerts --diff --doctor --annotate --watch --watch-rule
           --watch-for --watch-timeout -h --help -V --version"
 
     case "$prev" in
         -s|--sort)
-            COMPREPLY=($(compgen -W "pid name cpu mem virt disk time user state threads nice fds pss growth majflt swap net" -- "$cur"))
+            COMPREPLY=($(compgen -W "pid name cpu mem virt disk time user state threads nice fds pss growth majflt swap net wait iowait" -- "$cur"))
             return 0 ;;
         -g|--group)
             COMPREPLY=($(compgen -W "none service container user" -- "$cur"))
             return 0 ;;
         --columns)
-            COMPREPLY=($(compgen -W "mark pid user state cpu trend mem pss swap growth majflt net virt thr ni fd disk time ports name" -- "$cur"))
+            COMPREPLY=($(compgen -W "mark pid user state cpu trend wait iowait mem pss swap growth majflt net virt thr ni fd disk time ports name" -- "$cur"))
             return 0 ;;
         --record|--replay|--diff)
             COMPREPLY=($(compgen -f -- "$cur"))

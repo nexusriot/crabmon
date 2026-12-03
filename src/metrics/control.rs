@@ -14,24 +14,40 @@ pub fn start_ticks(_pid: u32) -> Option<u64> {
     None
 }
 
-/// `(start time in ticks, major faults)` out of one `/proc/<pid>/stat`, so
-/// the identity check the sampler already makes per process also yields the
-/// fault counter, at no extra read.
-pub fn parse_stat_counters(stat: &str) -> Option<(u64, u64)> {
+/// What the sampler takes out of one `/proc/<pid>/stat`: the identity check
+/// it makes per task anyway also yields the fault and block-IO delay
+/// counters, at no extra read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatCounters {
+    /// Start time in clock ticks since boot.
+    pub start_ticks: u64,
+    pub major_faults: u64,
+    /// `delayacct_blkio_ticks`: clock ticks spent blocked on block IO. Zero
+    /// for everything while the kernel's delay accounting is off; `None` on
+    /// kernels too old to have the field.
+    pub blkio_ticks: Option<u64>,
+}
+
+pub fn parse_stat_counters(stat: &str) -> Option<StatCounters> {
     // comm is parenthesised and may itself contain spaces or parentheses, so
     // fields are counted from after the *last* `)`: index 0 is the state
-    // (field 3), majflt is field 12 and starttime field 22.
+    // (field 3), majflt is field 12, starttime field 22 and
+    // delayacct_blkio_ticks field 42.
     let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
-    Some((fields.get(19)?.parse().ok()?, fields.get(9)?.parse().ok()?))
+    Some(StatCounters {
+        start_ticks: fields.get(19)?.parse().ok()?,
+        major_faults: fields.get(9)?.parse().ok()?,
+        blkio_ticks: fields.get(39).and_then(|v| v.parse().ok()),
+    })
 }
 
 #[cfg(target_os = "linux")]
-pub fn stat_counters(pid: u32) -> Option<(u64, u64)> {
+pub fn stat_counters(pid: u32) -> Option<StatCounters> {
     parse_stat_counters(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn stat_counters(_pid: u32) -> Option<(u64, u64)> {
+pub fn stat_counters(_pid: u32) -> Option<StatCounters> {
     None
 }
 
@@ -156,14 +172,21 @@ mod stat_tests {
         // contains ") (" to make a naive split land on the wrong field.
         let stat = "4242 (evil) (name) S 1 4242 4242 0 -1 4194560 1500 0 37 0 \
                     10 5 0 0 20 0 1 0 8765 12345678 900 18446744073709551615";
-        assert_eq!(parse_stat_counters(stat), Some((8765, 37)));
+        let c = parse_stat_counters(stat).unwrap();
+        assert_eq!((c.start_ticks, c.major_faults, c.blkio_ticks), (8765, 37, None));
         assert_eq!(parse_stat_counters("4242 (short) S 1"), None);
+        // A full modern line: field 42 is the block-IO delay.
+        let mut long: Vec<String> = (3..=52).map(|i| i.to_string()).collect();
+        long[0] = "S".into();
+        let c = parse_stat_counters(&format!("1 (x) {}", long.join(" "))).unwrap();
+        assert_eq!((c.start_ticks, c.major_faults, c.blkio_ticks), (22, 12, Some(42)));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn this_process_reads_its_own_counters() {
-        let (ticks, _) = super::stat_counters(std::process::id()).unwrap();
-        assert_eq!(Some(ticks), super::start_ticks(std::process::id()));
+        let c = super::stat_counters(std::process::id()).unwrap();
+        assert_eq!(Some(c.start_ticks), super::start_ticks(std::process::id()));
+        assert!(c.blkio_ticks.is_some(), "every kernel crabmon runs on has field 42");
     }
 }

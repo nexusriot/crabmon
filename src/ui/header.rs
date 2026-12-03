@@ -42,6 +42,29 @@ pub fn unit_trouble_compact(snap: &crate::metrics::Snapshot) -> Option<String> {
     }
 }
 
+/// Tasks created per second from which the header mentions it. An idle
+/// desktop creates a handful a second and a busy server a few dozen; a build,
+/// a shell loop or a crash-looping service outside systemd creates hundreds,
+/// and none of them may ever be on screen long enough to be in the table.
+pub const CHURN_NOTE: f64 = 100.0;
+/// ...and from which it is drawn as a warning, and as trouble.
+pub const CHURN_WARN: f64 = 500.0;
+pub const CHURN_CRIT: f64 = 2000.0;
+
+/// `spawning 320/s (make)`: how fast tasks are being created, and the parent
+/// of most of the new processes this sample caught, when that is notable.
+pub fn churn_text(snap: &crate::metrics::Snapshot) -> Option<(String, f64)> {
+    let rate = snap.vm.and_then(|v| v.forks_ps).filter(|r| *r >= CHURN_NOTE)?;
+    let by = snap
+        .churn
+        .as_ref()
+        .and_then(|c| c.spawners.first())
+        .filter(|s| !s.name.is_empty())
+        .map(|s| format!(" ({})", s.name))
+        .unwrap_or_default();
+    Some((format!("spawning {rate:.0}/s{by}"), rate))
+}
+
 pub fn draw(f: &mut Frame<'_>, area: Rect, app: &App) {
     let h = &app.snap.host;
     let cores = match h.physical_cores {
@@ -98,7 +121,16 @@ pub fn draw(f: &mut Frame<'_>, area: Rect, app: &App) {
             Style::default().fg(app.theme.crit).add_modifier(Modifier::BOLD),
         ));
     }
-    let right = Line::from(vec![
+    let mut right_spans = Vec::new();
+    if let Some((text, rate)) = churn_text(&app.snap) {
+        let color = match rate {
+            r if r >= CHURN_CRIT => app.theme.crit,
+            r if r >= CHURN_WARN => app.theme.warn,
+            _ => app.theme.dim,
+        };
+        right_spans.push(Span::styled(format!("{text}  "), Style::default().fg(color)));
+    }
+    let mut right = Line::from(vec![
         Span::styled(format!("{cores}  "), Style::default().fg(app.theme.text)),
         Span::styled("load ", Style::default().fg(app.theme.dim)),
         Span::styled(
@@ -110,6 +142,16 @@ pub fn draw(f: &mut Frame<'_>, area: Rect, app: &App) {
             Style::default().fg(app.theme.dim),
         ),
     ]);
+    // Ahead of the rest, and only when all of it fits: on a narrow terminal
+    // the load average is worth more than the note.
+    let spans_len =
+        |spans: &[Span<'_>]| -> usize { spans.iter().map(|s| s.content.chars().count()).sum() };
+    if !right_spans.is_empty()
+        && spans_len(&right_spans) + spans_len(&right.spans) < cols[1].width as usize
+    {
+        right_spans.append(&mut right.spans);
+        right = Line::from(right_spans);
+    }
     // The OS takes what is left. A gap is kept before the right half only
     // when that half is full — it ran into the core count on a narrow
     // terminal — and the kernel version goes before the OS name is cut, so
