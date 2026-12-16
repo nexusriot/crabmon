@@ -243,15 +243,15 @@ fn stream_frames(cfg: &Config, args: &Args) -> Result<()> {
     let mut out = io::stdout().lock();
     loop {
         let dt = pacer.wait();
-        let snap = source.snapshot(dt);
+        let mut snap = source.snapshot(dt);
         for note in recordings.write(&snap) {
             eprintln!("crabmon: {note}");
         }
         if let Some(sup) = sup.as_mut() {
             report(sup.observe(&snap), &cfg.notify);
         }
-        let safe = export::redact_commands(&snap, cfg.export.redact_commands);
-        let line = serde_json::to_string(&safe)?;
+        export::redact_in_place(&mut snap, cfg.export.redact_commands);
+        let line = serde_json::to_string(&snap)?;
         // A broken pipe means the reader went away; that is a normal exit here,
         // not a crash to report.
         if out.write_all(line.as_bytes()).is_err()
@@ -343,6 +343,7 @@ fn watch_for(rule: crabmon::alerts::AlertRule, cfg: &Config, args: &Args) -> Res
     if let Some(e) = crabmon::watch::unmeasured_mount(&rule, &first) {
         fail_watch(&e);
     }
+    drop(first);
     let started = Instant::now();
     let mut pacer = Pacer::new(interval);
     let mut engine = crabmon::alerts::AlertEngine::new(vec![rule]);
@@ -354,18 +355,20 @@ fn watch_for(rule: crabmon::alerts::AlertRule, cfg: &Config, args: &Args) -> Res
 
     let (outcome, fired, last) = loop {
         let dt = pacer.wait();
-        let snap = source.snapshot(dt);
+        let mut snap = source.snapshot(dt);
         for note in recordings.write(&snap) {
             eprintln!("crabmon: {note}");
         }
         let now = Instant::now();
         // The engine's hold time is in seconds since the watch started, which
         // is the same clock `--watch-for` is quoted in.
-        let judged = crabmon::watch::without_self(&snap, std::process::id());
-        let active = engine.evaluate(&judged, now.duration_since(started).as_secs());
+        crabmon::watch::exclude_self(&mut snap, std::process::id());
+        let active = engine.evaluate(&snap, now.duration_since(started).as_secs());
         if let Some(alert) = active.into_iter().next() {
             let rows = match &rows_of {
-                Some(f) => judged.procs.iter().filter(|p| f.matches(p)).cloned().collect(),
+                Some(f) => {
+                    std::mem::take(&mut snap.procs).into_iter().filter(|p| f.matches(p)).collect()
+                }
                 None => Vec::new(),
             };
             break (crabmon::watch::Outcome::Matched(rows), Some(alert), snap);
@@ -375,7 +378,8 @@ fn watch_for(rule: crabmon::alerts::AlertRule, cfg: &Config, args: &Args) -> Res
         }
     };
 
-    if let crabmon::watch::Outcome::Matched(rows) = &outcome {
+    let exit_code = outcome.exit_code();
+    if let crabmon::watch::Outcome::Matched(rows) = outcome {
         let format = args
             .format
             .or_else(|| export::ExportFormat::parse(&cfg.export.format))
@@ -391,8 +395,9 @@ fn watch_for(rule: crabmon::alerts::AlertRule, cfg: &Config, args: &Args) -> Res
                 // The machine as it was when the rule fired, with only the
                 // processes that matched: a default snapshot around the rows
                 // printed `localhost up 00:00 … mem 0 B / 0 B` above them.
-                let snap = crabmon::Snapshot { procs: rows.clone(), ..last };
-                export::render(&export::redact_commands(&snap, cfg.export.redact_commands), format)
+                let mut snap = crabmon::Snapshot { procs: rows, ..last };
+                export::redact_in_place(&mut snap, cfg.export.redact_commands);
+                export::render(&snap, format)
             }
             (true, Some(alert)) => match format {
                 export::ExportFormat::Json => {
@@ -430,7 +435,7 @@ fn watch_for(rule: crabmon::alerts::AlertRule, cfg: &Config, args: &Args) -> Res
     if let Some(note) = recordings.summary() {
         eprintln!("crabmon: {note}");
     }
-    std::process::exit(outcome.exit_code());
+    std::process::exit(exit_code);
 }
 
 /// Headless Prometheus exporter.
@@ -548,26 +553,26 @@ fn serve_fleet(addr: &str, cfg: &Config, args: &Args, spec: &str) -> Result<()> 
     }
 
     let notify = cfg.notify.clone();
-    crabmon::serve::serve_rendered(addr, cfg.serve_token(), move |elapsed| {
+    crabmon::serve::serve_rendered(addr, cfg.serve_token(), move |_| {
         let parts: Vec<(String, String)> = hosts
             .iter_mut()
             .map(|host| {
-                let snap = host.source.snapshot(elapsed);
-                let longest_gap = host.source.take_longest_gap();
+                let view = host.source.poll_latest();
+                let snap = view.snapshot;
                 let (fresh, reachable) = host.freshness.update_sampled(
-                    &snap,
-                    host.source.frame_id(),
-                    host.source.error().is_none(),
+                    snap,
+                    view.id,
+                    view.reachable,
                     Instant::now(),
-                    host.source.received_at(),
-                    longest_gap,
+                    view.received,
+                    view.longest_gap,
                     host.sup.as_mut().map(|s| &mut s.alerts),
                 );
                 // Only a frame that actually arrived: re-recording the last
                 // good one on every scrape would fill the file with an
                 // outage drawn as measurement.
                 if fresh {
-                    for note in host.recordings.write(&snap) {
+                    for note in host.recordings.write(snap) {
                         eprintln!("crabmon: {}: {note}", host.name);
                     }
                 }
@@ -575,9 +580,9 @@ fn serve_fleet(addr: &str, cfg: &Config, args: &Args, spec: &str) -> Result<()> 
                     None => Vec::new(),
                     Some(sup) => {
                         if fresh {
-                            report(sup.observe(&snap), &notify);
+                            report(sup.observe(snap), &notify);
                         }
-                        if reachable { sup.alerts.states(&snap) } else { Vec::new() }
+                        if reachable { sup.alerts.states(snap) } else { Vec::new() }
                     }
                 };
                 // A host that cannot be reached is not up, whatever its
@@ -586,7 +591,7 @@ fn serve_fleet(addr: &str, cfg: &Config, args: &Args, spec: &str) -> Result<()> 
                 let age = host.freshness.sample_age(Instant::now());
                 let mut rendered = match age {
                     None => crabmon::serve::render_never_sampled(),
-                    Some(_) => crabmon::serve::render_host(&snap, top, &states, reachable),
+                    Some(_) => crabmon::serve::render_host(snap, top, &states, reachable),
                 };
                 rendered.push_str(&crabmon::serve::render_freshness(age, reachable));
                 (host.name.clone(), rendered)
@@ -717,8 +722,10 @@ fn print_once(cfg: &Config, args: &Args, source: &mut SysinfoSource) -> Result<(
         crabmon::metrics::retain_processes(&mut snap.procs);
     }
     crabmon::sort::sort_rows(&mut snap.procs, cfg.sort_by, cfg.sort_desc);
-    let snap = export::trim_procs(&snap, cfg.export.top_n);
-    let snap = export::redact_commands(&snap, cfg.export.redact_commands);
+    if cfg.export.top_n > 0 {
+        snap.procs.truncate(cfg.export.top_n);
+    }
+    export::redact_in_place(&mut snap, cfg.export.redact_commands);
 
     let mut out = io::stdout().lock();
     // The text table is laid out for whoever is reading it: the terminal's

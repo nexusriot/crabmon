@@ -1115,17 +1115,15 @@ pub fn render_host(
         // `--once` and the recorder both sort before truncating; so must this.
         // Threads are left out: each carries its process's memory and IO, so
         // a busy daemon's threads filled the budget with copies of one series.
-        let distinguishable = crate::metrics::threads_are_distinguishable(&snap.procs);
-        let mut ranked: Vec<&crate::metrics::ProcRow> =
-            snap.procs.iter().filter(|p| !distinguishable || p.threads.is_some()).collect();
-        ranked.sort_by(|a, b| {
-            b.cpu
-                .partial_cmp(&a.cpu)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.mem.cmp(&a.mem))
-                .then_with(|| a.pid.cmp(&b.pid))
-        });
-        let top: Vec<_> = ranked.into_iter().take(top_procs).collect();
+        let mut top: Vec<_> = snap.processes().collect();
+        let compare = |a: &&crate::metrics::ProcRow, b: &&crate::metrics::ProcRow| {
+            b.cpu.total_cmp(&a.cpu).then_with(|| b.mem.cmp(&a.mem)).then_with(|| a.pid.cmp(&b.pid))
+        };
+        if top.len() > top_procs {
+            top.select_nth_unstable_by(top_procs, compare);
+            top.truncate(top_procs);
+        }
+        top.sort_unstable_by(compare);
         metric(
             &mut out,
             "process_cpu_percent",

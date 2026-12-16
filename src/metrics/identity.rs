@@ -17,10 +17,8 @@
 //! that had been exec'd into — a monitor quietly failing at the one thing it
 //! was asked to do.
 //!
-//! `/proc/<pid>/comm` is one small file and always current, so it is read
-//! every tick for every process; the heavier re-reads happen only for the
-//! processes it shows have actually changed, which on any ordinary machine is
-//! none of them.
+//! The sampler reads the current comm alongside the stat counters. Only a
+//! change triggers the heavier reads of argv, exe and cwd.
 
 /// The process's current name: `/proc/<pid>/comm`.
 ///
@@ -121,7 +119,17 @@ impl ExecCache {
     /// read at the same time. One small read says whether any of that is still
     /// true; the rest are only read when it is not.
     pub fn resolve(&mut self, pid: u32, start_time: u64, was: Identity) -> Identity {
-        let Some(comm) = name(pid) else {
+        self.resolve_comm(pid, start_time, was, name(pid).as_deref())
+    }
+
+    pub(super) fn resolve_comm(
+        &mut self,
+        pid: u32,
+        start_time: u64,
+        was: Identity,
+        comm: Option<&str>,
+    ) -> Identity {
+        let Some(comm) = comm else {
             // Unreadable: the process exited mid-sweep, or its `/proc` entry
             // is not ours to read. The sampler's copy is the best there is.
             return was;
@@ -145,13 +153,13 @@ impl ExecCache {
             cmd: cmdline(pid).unwrap_or(was.cmd),
             exe: exe(pid).unwrap_or(was.exe),
             cwd: cwd(pid).unwrap_or(was.cwd),
-            name: comm.clone(),
+            name: comm.to_owned(),
         };
         self.seen.insert(
             pid,
             Entry {
                 start_time,
-                comm,
+                comm: comm.to_owned(),
                 cmd: fresh.cmd.clone(),
                 exe: fresh.exe.clone(),
                 cwd: fresh.cwd.clone(),
@@ -231,7 +239,7 @@ mod tests {
             me,
             1_700_000_000,
             Identity {
-                name: comm.clone(),
+                name: comm.to_owned(),
                 cmd: "what the sampler read".into(),
                 exe: "/sampler/exe".into(),
                 cwd: "/sampler/cwd".into(),

@@ -121,49 +121,72 @@ impl ContainerNames {
         if !cfg!(target_os = "linux") {
             return;
         }
-        let unknown = live.iter().any(|id| !self.names.contains_key(short(id)));
-        let due = self.last_scan.is_none_or(|t| t.elapsed() >= RESCAN_EVERY);
-        if unknown && due {
-            self.scan();
-            self.last_scan = Some(Instant::now());
-        }
         let live_short: HashSet<&str> = live.iter().map(|id| short(id)).collect();
         self.names.retain(|id, _| live_short.contains(id.as_str()));
+        if self.names.len() == live_short.len()
+            || self.last_scan.is_some_and(|t| t.elapsed() < RESCAN_EVERY)
+        {
+            return;
+        }
+        self.scan(&live_short);
+        self.last_scan = Some(Instant::now());
     }
 
-    fn scan(&mut self) {
+    fn scan(&mut self, live: &HashSet<&str>) {
+        // Keep only live ids throughout the scan, so equality means every
+        // requested container has a name and no more sources are needed.
         for dir in &self.roots.docker {
             let Ok(entries) = fs::read_dir(dir) else { continue };
             for entry in entries.flatten() {
                 let id = entry.file_name().to_string_lossy().to_string();
-                if !is_container_id(&id) || self.names.contains_key(short(&id)) {
+                if !is_container_id(&id)
+                    || !live.contains(short(&id))
+                    || self.names.contains_key(short(&id))
+                {
                     continue;
                 }
                 let config = entry.path().join("config.v2.json");
                 if let Some(name) = fs::read_to_string(config).ok().and_then(|c| docker_name(&c)) {
                     self.names.insert(short(&id).to_string(), name);
+                    if self.names.len() == live.len() {
+                        return;
+                    }
                 }
             }
         }
         for file in &self.roots.podman {
             let Ok(content) = fs::read_to_string(file) else { continue };
             for (id, name) in podman_names(&content) {
-                self.names.entry(short(&id).to_string()).or_insert(name);
-            }
-        }
-        // Last, and only while something is still unnamed: the files are
-        // free, and a socket round trip is not.
-        #[cfg(unix)]
-        for sock in &self.roots.sockets {
-            for (id, name) in api_names(sock) {
-                self.names.entry(short(&id).to_string()).or_insert(name);
+                if live.contains(short(&id)) {
+                    self.names.entry(short(&id).to_string()).or_insert(name);
+                    if self.names.len() == live.len() {
+                        return;
+                    }
+                }
             }
         }
         for dir in &self.roots.k8s_logs {
             let Ok(entries) = fs::read_dir(dir) else { continue };
             for entry in entries.flatten() {
-                if let Some((id, name)) = k8s_log_name(&entry.file_name().to_string_lossy()) {
+                if let Some((id, name)) = k8s_log_name(&entry.file_name().to_string_lossy())
+                    && live.contains(short(&id))
+                {
                     self.names.entry(short(&id).to_string()).or_insert(name);
+                    if self.names.len() == live.len() {
+                        return;
+                    }
+                }
+            }
+        }
+        // One bulk list per runtime, only while a live id remains unknown.
+        #[cfg(unix)]
+        for sock in &self.roots.sockets {
+            for (id, name) in api_names(sock) {
+                if live.contains(short(&id)) {
+                    self.names.entry(short(&id).to_string()).or_insert(name);
+                    if self.names.len() == live.len() {
+                        return;
+                    }
                 }
             }
         }
@@ -325,9 +348,23 @@ mod tests {
             let body = format!(r#"[{{"Id":"{ID}","Names":["/clickhouse"]}}]"#);
             conn.write_all(format!("HTTP/1.0 200 OK\r\n\r\n{body}").as_bytes()).unwrap();
         });
-        let mut names = ContainerNames::new(Roots { sockets: vec![sock], ..Default::default() });
+        let extra = dir.join("unused.sock");
+        let unused = std::os::unix::net::UnixListener::bind(&extra).unwrap();
+        unused.set_nonblocking(true).unwrap();
+        let mut names =
+            ContainerNames::new(Roots { sockets: vec![sock, extra.clone()], ..Default::default() });
         names.resolve(&[ID[..12].to_string()].into_iter().collect());
         server.join().unwrap();
+        assert_eq!(unused.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        write(&dir.join(ID).join("config.v2.json"), r#"{"Name":"/local"}"#);
+        let mut local = ContainerNames::new(Roots {
+            docker: vec![dir.clone()],
+            sockets: vec![extra],
+            ..Default::default()
+        });
+        local.resolve(&[ID[..12].to_string()].into_iter().collect());
+        assert_eq!(local.get(ID), Some("local"));
+        assert_eq!(unused.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         assert_eq!(names.get(ID), Some("clickhouse"));
         let _ = fs::remove_dir_all(&dir);
     }

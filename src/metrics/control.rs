@@ -29,26 +29,48 @@ pub struct StatCounters {
 }
 
 pub fn parse_stat_counters(stat: &str) -> Option<StatCounters> {
+    parse_task_stat(stat).map(|(counters, _)| counters)
+}
+
+pub(super) fn parse_task_stat(stat: &str) -> Option<(StatCounters, Option<i32>)> {
     // comm is parenthesised and may itself contain spaces or parentheses, so
     // fields are counted from after the *last* `)`: index 0 is the state
     // (field 3), majflt is field 12, starttime field 22 and
     // delayacct_blkio_ticks field 42.
-    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
-    Some(StatCounters {
-        start_ticks: fields.get(19)?.parse().ok()?,
-        major_faults: fields.get(9)?.parse().ok()?,
-        blkio_ticks: fields.get(39).and_then(|v| v.parse().ok()),
-    })
+    let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace();
+    let major_faults = fields.nth(9)?.parse().ok()?;
+    // Field 19 is the task's nice value, including negative priorities.
+    let nice = fields.nth(6)?.parse().ok();
+    let start_ticks = fields.nth(2)?.parse().ok()?;
+    Some((
+        StatCounters {
+            start_ticks,
+            major_faults,
+            blkio_ticks: fields.nth(19).and_then(|v| v.parse().ok()),
+        },
+        nice,
+    ))
 }
 
-#[cfg(target_os = "linux")]
+pub(super) fn stat_name(stat: &str) -> Option<&str> {
+    let comm = stat.split_once('(')?.1.rsplit_once(')')?.0.trim_end_matches('\n');
+    (!comm.is_empty()).then_some(comm)
+}
+
+pub(super) fn read_stat(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 pub fn stat_counters(pid: u32) -> Option<StatCounters> {
-    parse_stat_counters(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn stat_counters(_pid: u32) -> Option<StatCounters> {
-    None
+    parse_stat_counters(&read_stat(pid)?)
 }
 
 fn gone() -> io::Error {
@@ -172,6 +194,8 @@ mod stat_tests {
         // contains ") (" to make a naive split land on the wrong field.
         let stat = "4242 (evil) (name) S 1 4242 4242 0 -1 4194560 1500 0 37 0 \
                     10 5 0 0 20 0 1 0 8765 12345678 900 18446744073709551615";
+        assert_eq!(super::stat_name(stat), Some("evil) (name"));
+        assert_eq!(super::parse_task_stat(stat).unwrap().1, Some(0));
         let c = parse_stat_counters(stat).unwrap();
         assert_eq!((c.start_ticks, c.major_faults, c.blkio_ticks), (8765, 37, None));
         assert_eq!(parse_stat_counters("4242 (short) S 1"), None);
@@ -185,7 +209,13 @@ mod stat_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn this_process_reads_its_own_counters() {
-        let c = super::stat_counters(std::process::id()).unwrap();
+        let pid = std::process::id();
+        let stat = super::read_stat(pid).unwrap();
+        assert_eq!(
+            super::parse_task_stat(&stat).unwrap().1,
+            crate::metrics::sysinfo_source::get_priority(pid)
+        );
+        let c = super::stat_counters(pid).unwrap();
         assert_eq!(Some(c.start_ticks), super::start_ticks(std::process::id()));
         assert!(c.blkio_ticks.is_some(), "every kernel crabmon runs on has field 42");
     }

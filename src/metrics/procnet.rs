@@ -108,14 +108,28 @@ impl Rates {
 pub struct NetTracker {
     prev: HashMap<u64, (u64, u64)>,
     primed: bool,
+    missed_secs: f64,
 }
 
 impl NetTracker {
+    /// The next successful bulk read spans every missed interval too.
+    pub(super) fn sample(
+        &mut self,
+        sockets: Option<&[SocketBytes]>,
+        secs: f64,
+    ) -> Option<HashMap<u32, Rates>> {
+        let Some(sockets) = sockets else {
+            self.missed_secs += secs;
+            return None;
+        };
+        Some(self.update(sockets, secs))
+    }
+
     /// Feed one sample. The first call only learns the baseline and returns
     /// nothing, because "bytes since the socket opened" is not a rate.
     pub fn update(&mut self, sockets: &[SocketBytes], secs: f64) -> HashMap<u32, Rates> {
         let mut out: HashMap<u32, Rates> = HashMap::new();
-        let secs = secs.max(0.001);
+        let secs = (secs + std::mem::take(&mut self.missed_secs)).max(0.001);
         let mut next = HashMap::with_capacity(sockets.len());
         for s in sockets {
             next.insert(s.inode, (s.sent, s.received));
@@ -232,6 +246,16 @@ ESTAB 0 0 10.0.0.5:22 10.0.0.9:51000 uid:0 ino:42 sk:9 <->
     fn the_first_sample_is_a_baseline_not_a_rate() {
         let mut t = NetTracker::default();
         assert!(t.update(&[sock(1, 10, 1_000_000, 5_000_000)], 1.0).is_empty());
+    }
+
+    #[test]
+    fn missing_bulk_reads_do_not_inflate_recovery_rates() {
+        let mut t = NetTracker::default();
+        t.sample(Some(&[sock(1, 10, 100, 0)]), 1.0);
+        assert!(t.sample(None, 3.0).is_none());
+        let rates = t.sample(Some(&[sock(1, 10, 500, 0)]), 1.0).unwrap();
+        assert_eq!(rates[&10].tx_bps, 100.0);
+        assert_eq!(t.update(&[sock(1, 10, 600, 0)], 1.0)[&10].tx_bps, 100.0);
     }
 
     #[test]

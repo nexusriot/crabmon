@@ -491,6 +491,38 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Copy host data with a selected process table. Avoid cloning thousands
+    /// of discarded command lines and retaining their row capacity in a ring.
+    pub(crate) fn with_procs(&self, procs: Vec<ProcRow>) -> Self {
+        Self {
+            host: self.host.clone(),
+            cpu: self.cpu.clone(),
+            mem: self.mem.clone(),
+            cgroup: self.cgroup.clone(),
+            procs,
+            nets: self.nets.clone(),
+            disks: self.disks.clone(),
+            sensors: self.sensors.clone(),
+            gpus: self.gpus.clone(),
+            psi: self.psi,
+            power: self.power.clone(),
+            netns: self.netns.clone(),
+            cgroups: self.cgroups.clone(),
+            kernel: self.kernel.clone(),
+            kernel_unreadable: self.kernel_unreadable.clone(),
+            cpu_time: self.cpu_time,
+            vm: self.vm,
+            tcp: self.tcp,
+            storage: self.storage.clone(),
+            smart_unreadable: self.smart_unreadable.clone(),
+            units: self.units.clone(),
+            units_unreadable: self.units_unreadable.clone(),
+            churn: self.churn.clone(),
+            notes: self.notes.clone(),
+            taken_at_unix: self.taken_at_unix,
+        }
+    }
+
     /// Take on the notes of a frame this one replaces unseen.
     ///
     /// Sources that sample on another thread, or read a stream, keep only

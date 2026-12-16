@@ -1050,6 +1050,11 @@ crabmon_cpu_usage_percent{host="db-1"} 94.0
 crabmon_alert_active{host="db-1",rule="cpu-saturated",kind="cpu"} 1
 ```
 
+Each remote worker keeps one pending snapshot. When several arrive between
+scrapes, the next scrape uses the latest measurement and the longest gap
+between measurements. The worker carries forward up to 1,024 recent notes.
+Older notes can be dropped if a scraper stops for an extended period.
+
 Each host gets its own alert engine, because a rule is about *a* machine: one
 engine fed three hosts' snapshots in turn would share a single "already
 fired" flag between them and page about whichever host sampled last. Flight

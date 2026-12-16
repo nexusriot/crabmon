@@ -55,23 +55,28 @@ struct Export<'a> {
 
 /// `top_n == 0` keeps every process.
 pub fn trim_procs(snap: &Snapshot, top_n: usize) -> Snapshot {
-    let mut out = snap.clone();
-    if top_n > 0 && out.procs.len() > top_n {
-        out.procs.truncate(top_n);
+    if top_n > 0 && snap.procs.len() > top_n {
+        snap.with_procs(snap.procs[..top_n].to_vec())
+    } else {
+        snap.clone()
     }
-    out
 }
 
 /// Redact common credential arguments while keeping the live snapshot untouched.
 /// Apply before truncation: truncating first can remove a closing quote or key.
 pub fn redact_commands(snap: &Snapshot, enabled: bool) -> Snapshot {
     let mut out = snap.clone();
+    redact_in_place(&mut out, enabled);
+    out
+}
+
+/// For callers that own the frame and have finished observing it.
+pub fn redact_in_place(out: &mut Snapshot, enabled: bool) {
     if enabled {
         for proc in &mut out.procs {
             proc.cmd = redact_command(&proc.cmd);
         }
     }
-    out
 }
 
 pub fn redact_command(command: &str) -> String {

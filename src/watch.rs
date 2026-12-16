@@ -65,6 +65,13 @@ impl Outcome {
 /// found on a real host. PID 1 is kept: it starts everything, and is never
 /// the thing that started a watch on purpose.
 pub fn without_self(snap: &Snapshot, me: u32) -> Snapshot {
+    let mut judged = snap.clone();
+    exclude_self(&mut judged, me);
+    judged
+}
+
+/// Filter an owned frame after recording the full inventory.
+pub fn exclude_self(snap: &mut Snapshot, me: u32) {
     let parent_of: std::collections::HashMap<u32, u32> =
         snap.procs.iter().filter_map(|p| Some((p.pid, p.ppid?))).collect();
     let mut ancestors = std::collections::HashSet::new();
@@ -76,9 +83,7 @@ pub fn without_self(snap: &Snapshot, me: u32) -> Snapshot {
         }
         at = parent;
     }
-    let mut judged = snap.clone();
-    judged.procs.retain(|p| p.pid != me && p.ppid != Some(me) && !ancestors.contains(&p.pid));
-    judged
+    snap.procs.retain(|p| p.pid != me && p.ppid != Some(me) && !ancestors.contains(&p.pid));
 }
 
 pub fn process_rule(query: &str, for_secs: u64) -> AlertRule {

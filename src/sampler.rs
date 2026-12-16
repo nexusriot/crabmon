@@ -10,7 +10,10 @@
 //! the most recent completed sample was. The UI is then never slower than a
 //! redraw, and a stalled source shows stale numbers rather than a dead program.
 
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{
+    Arc, Mutex,
+    mpsc::{self, Sender},
+};
 use std::time::{Duration, Instant};
 
 use crate::metrics::{MetricSource, Snapshot};
@@ -26,11 +29,49 @@ struct Update {
     /// What the inner source calls this frame, when it has an opinion.
     id: Option<u64>,
     received: Instant,
+    gap: Duration,
+    deliveries: u64,
+}
+
+// A slow or absent scraper must never queue a history of process tables.
+// Preserve only the information that cannot be recovered from the last frame.
+impl Update {
+    fn replace(&mut self, mut newer: Update) -> Update {
+        newer.gap = newer.gap.max(self.gap);
+        newer.deliveries += self.deliveries;
+        if newer.id.is_some() && newer.id == self.id {
+            newer.snap.notes = std::mem::take(&mut self.snap.notes);
+        } else {
+            carry_notes(&mut newer.snap, &mut self.snap);
+        }
+        // Return the old process table to be dropped outside the lock.
+        std::mem::replace(self, newer)
+    }
+}
+
+// A free-running exporter may go indefinitely without a scrape.
+const MAX_PENDING_NOTES: usize = 1024;
+
+fn carry_notes(newer: &mut Snapshot, older: &mut Snapshot) {
+    newer.absorb_notes(older);
+    let excess = newer.notes.len().saturating_sub(MAX_PENDING_NOTES);
+    if excess > 0 {
+        newer.notes.drain(..excess);
+    }
+}
+
+/// One consistent view for a remote scrape.
+pub struct SampleView<'a> {
+    pub snapshot: &'a Snapshot,
+    pub id: Option<u64>,
+    pub reachable: bool,
+    pub received: Instant,
+    pub longest_gap: Duration,
 }
 
 pub struct ThreadedSource {
     requests: Sender<()>,
-    updates: Receiver<Update>,
+    updates: Arc<Mutex<Option<Update>>>,
     latest: Snapshot,
     label: Option<String>,
     error: Option<String>,
@@ -90,39 +131,65 @@ impl ThreadedSource {
         let local = inner.is_local();
         let received = Instant::now();
         let (req_tx, req_rx) = mpsc::channel::<()>();
-        let (upd_tx, upd_rx) = mpsc::channel::<Update>();
+        let updates = Arc::new(Mutex::new(None::<Update>));
+        let slot = Arc::clone(&updates);
 
         std::thread::spawn(move || {
             let mut last = Instant::now();
             let mut last_id = inner_id;
             let mut received = received;
             let mut pacer = cadence.map(Pacer::new);
-            // Ends when the source is dropped: `requests` closes, or a
-            // free-running worker's `send` fails.
+            // Dropping the source also wakes a sleeping free-running worker.
             loop {
                 let dt = match pacer.as_mut() {
-                    Some(pacer) => pacer.wait(),
+                    Some(pacer) => {
+                        if let Err(mpsc::RecvTimeoutError::Disconnected) =
+                            req_rx.recv_timeout(pacer.remaining(Instant::now()))
+                        {
+                            return;
+                        }
+                        pacer.mark(Instant::now())
+                    }
                     None if req_rx.recv().is_ok() => last.elapsed(),
                     None => return,
                 };
                 last = Instant::now();
-                let snap = inner.snapshot(dt);
+                let mut snap = inner.snapshot(dt);
                 let label = inner.label();
                 let error = inner.error();
                 let id = inner.frame_id();
+                let previous = received;
                 if id.is_none() || id != last_id {
                     received = Instant::now();
+                } else {
+                    // This copy may be superseded before the consumer drains
+                    // the slot. Never forward already delivered annotations.
+                    snap.notes.clear();
                 }
                 last_id = id;
-                if upd_tx.send(Update { snap, label, error, id, received }).is_err() {
-                    return;
+                let update = Update {
+                    snap,
+                    label,
+                    error,
+                    id,
+                    received,
+                    gap: received.duration_since(previous),
+                    deliveries: 1,
+                };
+                let mut pending = slot.lock().unwrap();
+                if let Some(old) = pending.as_mut() {
+                    let discarded = old.replace(update);
+                    drop(pending);
+                    drop(discarded);
+                } else {
+                    *pending = Some(update);
                 }
             }
         });
 
         ThreadedSource {
             requests: req_tx,
-            updates: upd_rx,
+            updates,
             latest: first,
             label,
             error,
@@ -143,46 +210,46 @@ impl ThreadedSource {
     /// looked at, so the spacing of scrapes says nothing about whether the
     /// host was continuously answering in between; this does.
     pub fn take_longest_gap(&mut self) -> Duration {
-        self.drain();
+        // Do not drain here: the caller is still using the snapshot's id,
+        // timestamp and error. A later arrival belongs to the next scrape.
         std::mem::take(&mut self.longest_gap)
     }
 
-    /// Take everything the worker has finished, keeping only the newest. A
-    /// source that fell behind must not replay a backlog of stale frames.
     fn drain(&mut self) {
-        loop {
-            match self.updates.try_recv() {
-                Ok(update) => {
-                    if update.received > self.received {
-                        let gap = update.received.duration_since(self.received);
-                        self.longest_gap = self.longest_gap.max(gap);
-                    }
-                    let mut snap = update.snap;
-                    // Only if the frame being replaced was never handed out:
-                    // one that was has had its notes seen already.
-                    // Nor from a re-handed copy of the same frame, which a
-                    // remote source sends while the far end is stalled: its
-                    // notes are the ones already here.
-                    let same_frame = update.id.is_some() && update.id == self.inner_id;
-                    if !self.handed_out && !same_frame {
-                        snap.absorb_notes(&mut self.latest);
-                    }
-                    self.handed_out = false;
-                    self.latest = snap;
-                    self.label = update.label;
-                    self.error = update.error;
-                    self.inner_id = update.id;
-                    self.received = update.received;
-                    self.frames += 1;
-                    self.pending = false;
-                }
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => {
-                    self.finished = true;
-                    self.pending = false;
-                    return;
-                }
-            }
+        self.finished = Arc::strong_count(&self.updates) == 1;
+        let update = self.updates.lock().unwrap().take();
+        if self.finished {
+            self.pending = false;
+        }
+        let Some(mut update) = update else { return };
+        self.pending = false;
+        self.longest_gap = self.longest_gap.max(update.gap);
+        self.label = update.label;
+        self.error = update.error;
+        self.frames += update.deliveries;
+        if update.id.is_some() && update.id == self.inner_id {
+            return;
+        }
+        if !self.handed_out {
+            carry_notes(&mut update.snap, &mut self.latest);
+        }
+        self.handed_out = false;
+        self.latest = update.snap;
+        self.inner_id = update.id;
+        self.received = update.received;
+    }
+
+    /// Borrow the most recent completed sample without copying its process
+    /// table. All metadata remains tied to this frame until the next poll.
+    pub fn poll_latest(&mut self) -> SampleView<'_> {
+        self.drain();
+        self.handed_out = true;
+        SampleView {
+            longest_gap: self.take_longest_gap(),
+            id: self.frame_id(),
+            reachable: self.error.is_none() && !self.finished,
+            received: self.received,
+            snapshot: &self.latest,
         }
     }
 
@@ -298,6 +365,42 @@ impl Pacer {
 #[cfg(test)]
 mod wrapper_tests {
     use super::*;
+
+    #[test]
+    fn pending_updates_keep_gaps_and_only_recent_notes() {
+        let frame = |id: u64, gap| Update {
+            snap: Snapshot {
+                taken_at_unix: id,
+                notes: vec![crate::notes::Note { at_unix: id, text: id.to_string() }],
+                ..Default::default()
+            },
+            label: None,
+            error: None,
+            id: Some(id),
+            received: Instant::now(),
+            gap: Duration::from_secs(gap),
+            deliveries: 1,
+        };
+        let mut pending = frame(1, 30);
+        for id in 2..=1026 {
+            pending.replace(frame(id, 1));
+        }
+        pending.replace(frame(1026, 0));
+        assert_eq!(pending.gap, Duration::from_secs(30));
+        assert_eq!(pending.deliveries, 1027);
+        assert_eq!(pending.snap.notes.len(), MAX_PENDING_NOTES);
+        assert_eq!(pending.snap.notes[0].at_unix, 3);
+        assert_eq!(pending.snap.notes.last().unwrap().at_unix, 1026);
+
+        let mut src = ThreadedSource::new(Box::new(Broken));
+        *src.updates.lock().unwrap() = Some(pending);
+        assert_eq!(src.take_longest_gap(), Duration::ZERO);
+        assert_eq!(src.frame_id(), Some(1));
+        let view = src.poll_latest();
+        assert_eq!(view.snapshot.taken_at_unix, 1026);
+        assert_eq!(view.longest_gap, Duration::from_secs(30));
+        assert_eq!(src.frame_id(), Some(1026));
+    }
 
     /// A source that always fails, as an unreachable host does.
     struct Broken;

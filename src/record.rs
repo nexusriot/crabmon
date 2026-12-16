@@ -18,10 +18,7 @@ pub struct Recorder {
     path: PathBuf,
     writer: BufWriter<File>,
     frames: usize,
-    top_n: usize,
-    omit_paths: bool,
-    max_cmd_len: usize,
-    redact_commands: bool,
+    limits: Limits,
 }
 
 impl Recorder {
@@ -36,31 +33,27 @@ impl Recorder {
             path: path.to_path_buf(),
             writer: BufWriter::new(file),
             frames: 0,
-            top_n: 100,
-            omit_paths: false,
-            max_cmd_len: 200,
-            redact_commands: true,
+            limits: Limits::default(),
         })
     }
 
     /// Bound each frame. `top_n == 0` keeps every process, which on a busy
     /// machine means roughly 1.5 MB per frame.
     pub fn with_limits(mut self, top_n: usize, omit_paths: bool, max_cmd_len: usize) -> Recorder {
-        self.top_n = top_n;
-        self.omit_paths = omit_paths;
-        self.max_cmd_len = max_cmd_len;
+        self.limits.top_n = top_n;
+        self.limits.omit_paths = omit_paths;
+        self.limits.max_cmd_len = max_cmd_len;
         self
     }
 
     pub fn with_redaction(mut self, enabled: bool) -> Self {
-        self.redact_commands = enabled;
+        self.limits.redact_commands = enabled;
         self
     }
 
     /// Write one frame. Flushed immediately so a recording survives a kill.
     pub fn write(&mut self, snap: &Snapshot) -> std::io::Result<()> {
-        let safe = crate::export::redact_commands(snap, self.redact_commands);
-        let trimmed = trim_frame(&safe, self.top_n, self.omit_paths, self.max_cmd_len);
+        let trimmed = prepare_frame(snap, self.limits);
         self.write_trimmed(&trimmed)
     }
 
@@ -68,7 +61,10 @@ impl Recorder {
     /// which trims once on the way into its ring rather than once per frame
     /// per dump.
     pub fn write_trimmed(&mut self, snap: &Snapshot) -> std::io::Result<()> {
-        let line = serde_json::to_string(snap)?;
+        self.write_line(&serde_json::to_string(snap)?)
+    }
+
+    fn write_line(&mut self, line: &str) -> std::io::Result<()> {
         self.writer.write_all(line.as_bytes())?;
         self.writer.write_all(b"\n")?;
         self.writer.flush()?;
@@ -231,8 +227,20 @@ impl Recordings {
         // itself, and `--serve` would otherwise write an identical line per
         // scrape for as long as it ran. The same shape as an alert, which
         // fires on the crossing rather than on every sample over the line.
+        // Both destinations use the same config. Share the expensive part
+        // while keeping write failures and recovery independent.
+        let shared = match (&self.plain, &self.rotating) {
+            (Some(plain), Some(rotating)) if plain.limits == rotating.limits => {
+                serde_json::to_string(&prepare_frame(snap, plain.limits)).ok()
+            }
+            _ => None,
+        };
         if let Some(rec) = self.plain.as_mut() {
-            match (rec.write(snap), self.plain_failing) {
+            let result = match &shared {
+                Some(line) => rec.write_line(line),
+                None => rec.write(snap),
+            };
+            match (result, self.plain_failing) {
                 (Err(e), false) => {
                     errors.push(format!("recording failed: {e}"));
                     self.plain_failing = true;
@@ -246,7 +254,11 @@ impl Recordings {
             }
         }
         if let Some(rec) = self.rotating.as_mut() {
-            match (rec.write(snap, snap.taken_at_unix), self.rotating_failing) {
+            let result = match &shared {
+                Some(line) => rec.write_line(line, snap.taken_at_unix),
+                None => rec.write(snap, snap.taken_at_unix),
+            };
+            match (result, self.rotating_failing) {
                 (Err(e), false) => {
                     errors.push(format!("rotating recording failed: {e}"));
                     self.rotating_failing = true;
@@ -426,17 +438,16 @@ impl RotatingRecorder {
 
     /// Write one frame, rotating and pruning as needed.
     pub fn write(&mut self, snap: &Snapshot, at_unix: u64) -> std::io::Result<()> {
+        let trimmed = prepare_frame(snap, self.limits);
+        self.write_line(&serde_json::to_string(&trimmed)?, at_unix)
+    }
+
+    fn write_line(&mut self, line: &str, at_unix: u64) -> std::io::Result<()> {
         if self.current.is_none() || self.written >= self.per_segment {
             self.rotate(at_unix)?;
         }
-        let trimmed = trim_frame(
-            &crate::export::redact_commands(snap, self.limits.redact_commands),
-            self.limits.top_n,
-            self.limits.omit_paths,
-            self.limits.max_cmd_len,
-        );
         if let Some(rec) = self.current.as_mut() {
-            rec.write_trimmed(&trimmed)?;
+            rec.write_line(line)?;
             self.written += 1;
         }
         Ok(())
@@ -519,12 +530,7 @@ impl FlightRecorder {
 
     /// Offer a frame. Returns the path of a dump that this frame completed.
     pub fn push(&mut self, snap: &Snapshot) -> Option<PathBuf> {
-        let trimmed = trim_frame(
-            &crate::export::redact_commands(snap, self.limits.redact_commands),
-            self.limits.top_n,
-            self.limits.omit_paths,
-            self.limits.max_cmd_len,
-        );
+        let trimmed = prepare_frame(snap, self.limits);
 
         let mut finished = None;
         if let Some(dump) = &mut self.active {
@@ -710,25 +716,38 @@ pub struct ReplaySource {
 /// Reduce a snapshot to what is worth keeping in a recording: the busiest
 /// processes, optionally without their paths.
 pub fn trim_frame(snap: &Snapshot, top_n: usize, omit_paths: bool, max_cmd_len: usize) -> Snapshot {
-    let mut out = snap.clone();
-    if top_n > 0 && out.procs.len() > top_n {
-        // Rank real processes ahead of threads. Ranking by CPU alone fills the
-        // budget with a busy process's threads, and since the UI hides threads
-        // by default the replay would then look almost empty.
-        out.procs.sort_by(|a, b| {
+    prepare_frame(snap, Limits { top_n, omit_paths, max_cmd_len, redact_commands: false })
+}
+
+fn prepare_frame(snap: &Snapshot, limits: Limits) -> Snapshot {
+    let Limits { top_n, omit_paths, max_cmd_len, redact_commands } = limits;
+    let mut out = if top_n > 0 && snap.procs.len() > top_n {
+        // Prefer processes over threads. The original index preserves the
+        // stable tie order even when selecting only the busiest prefix.
+        let mut ranked: Vec<_> = snap.procs.iter().enumerate().collect();
+        let compare = |(i, a): &(usize, &crate::metrics::ProcRow),
+                       (j, b): &(usize, &crate::metrics::ProcRow)| {
             b.threads
                 .is_some()
                 .cmp(&a.threads.is_some())
-                .then_with(|| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| b.cpu.total_cmp(&a.cpu))
                 .then_with(|| b.mem.cmp(&a.mem))
-        });
-        out.procs.truncate(top_n);
-    }
+                .then_with(|| i.cmp(j))
+        };
+        ranked.select_nth_unstable_by(top_n, compare);
+        ranked.truncate(top_n);
+        ranked.sort_unstable_by(compare);
+        snap.with_procs(ranked.into_iter().map(|(_, p)| p.clone()).collect())
+    } else {
+        snap.clone()
+    };
+    // Select rows first, but always redact before cutting command text.
+    crate::export::redact_in_place(&mut out, redact_commands && !omit_paths);
     for p in &mut out.procs {
         if omit_paths {
-            p.cmd.clear();
-            p.exe.clear();
-            p.cwd.clear();
+            p.cmd = String::new();
+            p.exe = String::new();
+            p.cwd = String::new();
         } else if max_cmd_len > 0 {
             p.cmd = crate::format::truncate_fit(&p.cmd, max_cmd_len);
             p.cwd = crate::format::truncate_fit(&p.cwd, max_cmd_len);
@@ -1390,6 +1409,7 @@ mod tests {
 
         let trimmed = trim_frame(&snap, 10, false, 0);
         assert_eq!(trimmed.procs.len(), 10);
+        assert!(trimmed.procs.capacity() < 500, "ring must release discarded row storage");
         assert_eq!(trimmed.procs[0].pid, 499, "the busiest process is kept");
         assert!(!trimmed.procs[0].cmd.is_empty());
 
@@ -2017,6 +2037,17 @@ mod redaction_tests {
             assert_eq!(text.contains("hunter2"), !enabled);
             assert_eq!(text.lines().count(), 2);
         }
+        let plain = dir.join("both.jsonl");
+        let rotated = dir.join("both");
+        let mut both =
+            Recordings::open(plain.to_str(), rotated.to_str(), &Default::default()).unwrap();
+        assert!(both.write(&snap).is_empty());
+        let written = std::fs::read_to_string(plain).unwrap();
+        assert!(!written.contains("hunter2"));
+        assert_eq!(
+            written,
+            std::fs::read_to_string(&both.rotating.unwrap().segments()[0]).unwrap()
+        );
         // A secret cut in half by the length budget must never be persisted.
         let path = dir.join("short.jsonl");
         let mut rec = Recorder::create(&path).unwrap().with_limits(0, false, 23);

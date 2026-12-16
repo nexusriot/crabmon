@@ -37,13 +37,13 @@ pub struct SysinfoSource {
 
     prev_net: BTreeMap<String, (u64, u64)>,
     prev_diskstats: DiskStats,
-    prev_proc_io: HashMap<u32, (u64, u64)>,
+    prev_proc_io: HashMap<u32, (u64, u64, u64)>,
     /// device path → kernel name, cached because it hits the filesystem.
     dev_key_cache: HashMap<String, Option<String>>,
     /// pid → cgroup path, cached because reading it for every process on every
     /// tick would mean thousands of extra file reads a second.
     cgroup_paths: CgroupPaths,
-    /// pid → (start time, nice). A `getpriority` per process per tick costs a
+    /// Fallback where stat is unavailable. A `getpriority` per process per tick costs a
     /// couple of percent of a core on a busy machine for a value that almost
     /// never changes, so it is refreshed on the relist cadence instead.
     nice_cache: HashMap<u32, (u64, Option<i32>)>,
@@ -199,6 +199,18 @@ fn nice_of(cache: &mut HashMap<u32, (u64, Option<i32>)>, pid: u32, start_time: u
     }
 }
 
+// A recycled PID needs its own baseline even if its counters are higher.
+fn io_rates(
+    previous: Option<(u64, u64, u64)>,
+    (start, read, written): (u64, u64, u64),
+    secs: f64,
+) -> (f64, f64) {
+    match previous {
+        Some((seen, pr, pw)) if seen == start => (rate(pr, read, secs), rate(pw, written, secs)),
+        _ => (0.0, 0.0),
+    }
+}
+
 fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -233,7 +245,7 @@ impl SysinfoSource {
             .iter()
             .map(|(pid, p)| {
                 let du = p.disk_usage();
-                (pid.as_u32(), (du.total_read_bytes, du.total_written_bytes))
+                (pid.as_u32(), (p.start_time(), du.total_read_bytes, du.total_written_bytes))
             })
             .collect();
 
@@ -361,13 +373,11 @@ impl SysinfoSource {
         &self.host
     }
 
-    fn relist_if_due(&mut self) {
+    fn relist_if_due(&mut self) -> bool {
         if self.last_relist.elapsed() < RELIST_EVERY {
-            return;
+            return false;
         }
         self.last_relist = Instant::now();
-        // Picks up hot-plugged disks, new veth/tun interfaces and new sensors.
-        self.refresh_lists(true);
         if let Some(u) = &mut self.users {
             u.refresh();
         }
@@ -375,6 +385,7 @@ impl SysinfoSource {
         // Picks up nice values changed by anything other than crabmon.
         self.nice_cache.clear();
         self.delayacct = super::waits::delayacct_on();
+        true
     }
 
     fn device_key(&mut self, device: &str, stats: &DiskStats) -> Option<String> {
@@ -397,23 +408,17 @@ impl SysinfoSource {
         // One `ss` run for the whole table, before the loop. `None` where it
         // cannot be run, which leaves every row's figure unmeasured rather
         // than claiming the machine is idle.
-        let net_rates = if self.read_net {
-            procnet::read().map(|socks| self.net.update(&socks, secs))
-        } else {
-            None
-        };
+        let net_rates =
+            if self.read_net { self.net.sample(procnet::read().as_deref(), secs) } else { None };
 
         for (pid, p) in self.sys.processes() {
             let pid_u = pid.as_u32();
             seen.insert(pid_u);
             let du = p.disk_usage();
-            let (read_bps, write_bps) = match self.prev_proc_io.get(&pid_u) {
-                Some(&(pr, pw)) => {
-                    (rate(pr, du.total_read_bytes, secs), rate(pw, du.total_written_bytes, secs))
-                }
-                None => (0.0, 0.0),
-            };
-            self.prev_proc_io.insert(pid_u, (du.total_read_bytes, du.total_written_bytes));
+            let start_time = p.start_time();
+            let current = (start_time, du.total_read_bytes, du.total_written_bytes);
+            let (read_bps, write_bps) =
+                io_rates(self.prev_proc_io.insert(pid_u, current), current, secs);
 
             let user = p
                 .user_id()
@@ -421,7 +426,6 @@ impl SysinfoSource {
                 .map(|u| u.name().to_string())
                 .map(|n| super::bsd::user_name(uid_of(p), n));
 
-            let start_time = p.start_time();
             // Both are `None` when the sweep is off, which the UI renders as
             // "not asked for" rather than as a process holding nothing.
             let (fd_count, fd_limit) = if self.count_fds {
@@ -455,7 +459,12 @@ impl SysinfoSource {
             // One read of /proc/<pid>/stat answers both "is this still the
             // process we sampled?" and "how many major faults has it taken?".
             // Threads are skipped: their counters are the process's again.
-            let now_stat = super::control::stat_counters(pid_u);
+            let stat = super::control::read_stat(pid_u);
+            let task = stat.as_deref().and_then(super::control::parse_task_stat);
+            let now_stat = task.map(|(counters, _)| counters);
+            let nice = task
+                .and_then(|(_, nice)| nice)
+                .or_else(|| nice_of(&mut self.nice_cache, pid_u, start_time));
             let major_faults_ps = match now_stat.filter(|_| is_process) {
                 Some(c) => match self.prev_majflt.insert(pid_u, (c.start_ticks, c.major_faults)) {
                     Some((seen, prev)) if seen == c.start_ticks => {
@@ -485,15 +494,9 @@ impl SysinfoSource {
                 );
             }
 
-            // What the process is running *now*. `exec` keeps the PID and the
-            // start time, and sysinfo reads a process's name only when it
-            // first sees the PID and treats an unchanged start time as
-            // "nothing to re-read" — so a wrapper that execs the real program
-            // kept the wrapper's name, argv, exe and cwd for as long as it
-            // ran. `/proc/<pid>/comm` is one tiny file and always current, so
-            // it is checked for every process on every tick; the heavier
-            // re-reads happen only when it disagrees, and are remembered.
-            let identity::Identity { name, cmd, exe, cwd } = self.execs.resolve(
+            // Detect exec from field 2 of the same stat read. Keep the
+            // separate pre-refresh tick check for PID reuse.
+            let identity::Identity { name, cmd, exe, cwd } = self.execs.resolve_comm(
                 pid_u,
                 start_time,
                 identity::Identity {
@@ -502,6 +505,7 @@ impl SysinfoSource {
                     exe: p.exe().map(|e| e.to_string_lossy().to_string()).unwrap_or_default(),
                     cwd: p.cwd().map(|c| c.to_string_lossy().to_string()).unwrap_or_default(),
                 },
+                stat.as_deref().and_then(super::control::stat_name),
             );
 
             let name = super::bsd::tidy_name(name, &exe);
@@ -557,7 +561,7 @@ impl SysinfoSource {
                 threads: p.tasks().map(|t| t.len() + 1),
                 read_bps,
                 write_bps,
-                nice: nice_of(&mut self.nice_cache, pid_u, start_time),
+                nice,
                 fds: fd_count,
                 fd_limit,
                 service,
@@ -588,12 +592,6 @@ impl SysinfoSource {
         rows
     }
 
-    /// `(name, cmd, exe, cwd)` for one process, correcting the sampler's
-    /// cached copies when the process has exec'd since they were taken.
-    ///
-    /// Split out so the exec check is one place rather than four, and so the
-    /// ordinary path — the name is what it always was — is visibly the cheap
-    /// one: a single small read, and nothing else.
     /// Per-namespace throughput, read once per namespace rather than once per
     /// process: the counters belong to the namespace, and every process in a
     /// container reports the same ones.
@@ -612,10 +610,10 @@ impl SysinfoSource {
     /// Attach a name to every container id the runtimes' files can name.
     fn name_containers(&mut self, procs: &mut [ProcRow], cgroups: &mut [cgroup::CgroupStat]) {
         let live: HashSet<String> = procs.iter().filter_map(|p| p.container.clone()).collect();
+        self.container_names.resolve(&live);
         if live.is_empty() {
             return;
         }
-        self.container_names.resolve(&live);
         for p in procs.iter_mut() {
             p.container_name = p
                 .container
@@ -842,7 +840,7 @@ pub fn effective_interval(last: Option<Instant>, now: Instant, dt: Duration) -> 
 
 impl MetricSource for SysinfoSource {
     fn snapshot(&mut self, dt: Duration) -> Snapshot {
-        self.relist_if_due();
+        let relist = self.relist_if_due();
         self.kmsg.drain();
 
         self.sample_ticks = self
@@ -856,7 +854,7 @@ impl MetricSource for SysinfoSource {
         let quiet = super::bsd::MuteStderr::new();
         self.sys.refresh_specifics(refresh_kind());
         drop(quiet);
-        self.refresh_lists(false);
+        self.refresh_lists(relist);
 
         // Stamped here, after the slow part, because this is where the counters
         // below are read. Taken at the top instead, a refresh that stalled for
@@ -1099,6 +1097,13 @@ pub fn parse_cpu_list(s: &str, max_cpu: usize) -> Result<Vec<usize>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_rates_start_over_when_the_pid_changes_owner() {
+        let prev = Some((1, 10, 20));
+        assert_eq!(super::io_rates(prev, (1, 30, 60), 2.0), (10.0, 20.0));
+        assert_eq!(super::io_rates(prev, (2, 30, 60), 2.0), (0.0, 0.0));
+    }
 
     #[test]
     fn container_rootfs_overlays_are_not_disks_but_an_overlay_root_is() {

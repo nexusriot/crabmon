@@ -201,33 +201,38 @@ impl ChurnTracker {
     /// tells them apart, as `Snapshot::processes` does.
     pub fn update(&mut self, rows: &[ProcRow]) -> Option<Churn> {
         let counted = rows.iter().any(|r| r.threads.is_some());
-        let procs: Vec<&ProcRow> =
-            rows.iter().filter(|r| !counted || r.threads.is_some()).collect();
-        let now: HashMap<u32, u64> = procs.iter().map(|r| (r.pid, r.start_time_unix)).collect();
-        let prev = self.prev.replace(now.clone())?;
-
-        let is_new = |r: &&&ProcRow| prev.get(&r.pid) != Some(&r.start_time_unix);
-        let new: Vec<&&ProcRow> = procs.iter().filter(is_new).collect();
-        let exited = prev.iter().filter(|(pid, start)| now.get(pid) != Some(start)).count();
-
-        let names: HashMap<u32, &str> = rows.iter().map(|r| (r.pid, r.name.as_str())).collect();
-        let mut by_parent: HashMap<u32, u32> = HashMap::new();
-        for r in &new {
-            if let Some(ppid) = r.ppid {
-                *by_parent.entry(ppid).or_default() += 1;
+        let mut now = HashMap::with_capacity(self.prev.as_ref().map_or(0, HashMap::len));
+        let mut started = 0;
+        let mut by_parent = HashMap::<u32, u32>::new();
+        for row in rows.iter().filter(|r| !counted || r.threads.is_some()) {
+            now.insert(row.pid, row.start_time_unix);
+            if let Some(prev) = &self.prev
+                && prev.get(&row.pid) != Some(&row.start_time_unix)
+            {
+                started += 1;
+                if let Some(pid) = row.ppid {
+                    *by_parent.entry(pid).or_default() += 1;
+                }
             }
         }
-        let mut spawners: Vec<Spawner> = by_parent
+        // Each continuing process has exactly one previous row. A reused
+        // PID contributes one exit and one start.
+        let continuing = now.len().saturating_sub(started as usize);
+        let prev = self.prev.replace(now)?;
+        let exited = prev.len().saturating_sub(continuing) as u32;
+        let mut spawners: Vec<_> = by_parent
             .into_iter()
-            .map(|(pid, started)| Spawner {
-                pid,
-                name: names.get(&pid).map(|n| n.to_string()).unwrap_or_default(),
-                started,
-            })
+            .map(|(pid, started)| Spawner { pid, started, name: String::new() })
             .collect();
         spawners.sort_by(|a, b| b.started.cmp(&a.started).then(a.pid.cmp(&b.pid)));
         spawners.truncate(SPAWNERS);
-        Some(Churn { started: new.len() as u32, exited: exited as u32, spawners })
+        // At most five names are needed, usually none.
+        for spawner in &mut spawners {
+            if let Some(parent) = rows.iter().find(|r| r.pid == spawner.pid) {
+                spawner.name.clone_from(&parent.name);
+            }
+        }
+        Some(Churn { started, exited, spawners })
     }
 }
 

@@ -105,6 +105,8 @@ impl CgroupPaths {
     pub fn get(&mut self, pid: u32, start_time_unix: u64) -> Option<&str> {
         let fresh = !matches!(self.cache.get(&pid), Some((seen, _)) if *seen == start_time_unix);
         if fresh {
+            // A failed refresh must also invalidate peek() for the cgroup sweep.
+            self.cache.remove(&pid);
             let path = read_proc_cgroup(pid)?;
             self.cache.insert(pid, (start_time_unix, path));
         }
@@ -247,6 +249,7 @@ mod tests {
         // (`get` re-reads /proc and finds nothing for a fake pid, so it fails
         // closed rather than returning the stale group.)
         assert_ne!(paths.get(42, 2000), Some("/system.slice/old.service"));
+        assert_ne!(paths.peek(42), Some("/system.slice/old.service"));
     }
 
     #[test]

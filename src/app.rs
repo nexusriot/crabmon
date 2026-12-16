@@ -2810,10 +2810,12 @@ impl App {
             std::path::PathBuf::from(&self.cfg.export.dir)
         };
         let format = self.export_format();
-        let mut snap = self.snap.clone();
-        snap.procs = self.rows().to_vec();
-        let snap = export::trim_procs(&snap, self.cfg.export.top_n);
-        let snap = export::redact_commands(&snap, self.cfg.export.redact_commands);
+        let limit = match self.cfg.export.top_n {
+            0 => self.rows().len(),
+            n => n,
+        };
+        let mut snap = self.snap.with_procs(self.rows().iter().take(limit).cloned().collect());
+        export::redact_in_place(&mut snap, self.cfg.export.redact_commands);
         let path = export::export_path(&dir, snap.taken_at_unix, format);
         match std::fs::write(&path, export::render(&snap, format)) {
             Ok(()) => self.set_status(format!("wrote {}", path.display())),
