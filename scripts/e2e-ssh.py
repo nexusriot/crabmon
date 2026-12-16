@@ -71,8 +71,10 @@ try:
     frames = [json.loads(line) for line in (root / "record.jsonl").read_text().splitlines()]
     assert any(p["pid"] in [c.pid for c in children] and "[REDACTED]" in p["cmd"] for frame in frames for p in frame["procs"])
     # A private wrapper lets the collector exercise failures without disrupting SSH.
+    cfg = root / "sample.toml"
+    cfg.write_text("[units]\nenabled=false\n")
     wrapper = root / "sample.sh"
-    wrapper.write_text('#!/bin/sh\n[ ! -e ' + str(root / "failed") + ' ] || exit 1\nif [ -e ' + str(root / "stalled") + ' ]; then sleep 7; fi\nexec ' + binary + ' --once --refresh 200 --config ' + str(raw) + '\n')
+    wrapper.write_text('#!/bin/sh\n[ ! -e ' + str(root / "failed") + ' ] || exit 1\nif [ -e ' + str(root / "stalled") + ' ]; then sleep 7; fi\nexec ' + binary + ' --once --refresh 200 --config ' + str(cfg) + '\n')
     print(json.dumps({"remote": "passed", "checks": ["exports", "redaction-opt-out", "hysteresis-hooks", "stream", "recording", "rotation", "flight-evidence"]}))
 finally:
     if stream is not None:
@@ -80,6 +82,50 @@ finally:
     for child in children:
         if child.poll() is None:
             child.terminate(); child.wait(timeout=5)
+'''
+
+
+SCAN_TEST = r'''
+import json, os, pathlib, resource, subprocess, sys
+root = pathlib.Path(sys.argv[1])
+binary = str(root / "crabmon")
+cfg = root / "scan.toml"
+cfg.write_text("refresh_ms=200\n[units]\nenabled=false\n[procs]\nfds=true\npss=true\nfds_interval_ms=800\npss_interval_ms=1600\n")
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+initial = min(512, hard) if hard != resource.RLIM_INFINITY else 512
+resource.setrlimit(resource.RLIMIT_NOFILE, (initial, hard))
+stream = subprocess.Popen([binary, "--stream", "--config", str(cfg)], stdout=subprocess.PIPE)
+try:
+    def sample():
+        frame = json.loads(stream.stdout.readline())
+        row = next(p for p in frame["procs"] if p["pid"] == os.getpid())
+        return frame["fds_age_ms"], frame["pss_age_ms"], row
+    fd, pss, first = sample()
+    assert (fd, pss) == (0, 0) and first["pss"] > 0 and first["fd_limit"] == initial
+    with open(os.devnull):
+        resource.setrlimit(resource.RLIMIT_NOFILE, (initial - 1, hard))
+        cached = updated = independent = False
+        for _ in range(25):
+            fd, pss, row = sample()
+            if not updated and fd:
+                assert row["fds"] == first["fds"] and row["fd_limit"] == initial
+                cached = True
+            if pss:
+                assert row["pss"] == first["pss"]
+            if not fd and pss:
+                independent = True
+            if not fd and not updated:
+                assert row["fds"] == first["fds"] + 1
+                assert row["fd_limit"] == initial - 1, ("stale soft limit", row["fd_limit"])
+                updated = True
+            if updated and not pss:
+                break
+        assert cached and independent and updated and not pss
+    print(json.dumps({"scans":"passed","checks":["warmup","cache","descriptor-change","limit-change","pss-refresh"]}))
+finally:
+    stream.terminate()
+    stream.wait(timeout=5)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 '''
 
 
@@ -96,12 +142,16 @@ def run(*args, **kw):
 try:
     run("systemd-run", "--quiet", "--unit=" + loop, "-p", "Restart=always", "-p", "RestartSec=1",
         "-p", "StartLimitIntervalSec=0", "/bin/sh", "-c", "sleep 0.2; exit 1")
-    run("systemd-run", "--quiet", "--unit=" + fail, "/bin/sh", "-c", "exit 3")
+    run("systemd-run", "--quiet", "--unit=" + fail, "/bin/sh", "-c", "echo quiet-fixture password=journal-fixture-value; exit 3")
     time.sleep(2)
     units = {u["name"]: u for u in json.loads(run(binary, "--once"))["units"]}
     assert units[fail + ".service"]["state"] == "failed", units
     assert units[fail + ".service"]["exit_status"] == 3, units
     assert units[loop + ".service"]["state"] in ("restarting", "crashloop"), units
+    tail = "\n".join(units[fail + ".service"]["log_tail"])
+    assert "quiet-fixture" in tail and "[REDACTED]" in tail, "missing redacted journal entry"
+    assert "journal-fixture-value" not in tail, "test password visible in the journal"
+    assert "quiet-fixture" not in "\n".join(units[loop + ".service"]["log_tail"]), "misrouted journal"
     # The loop is promoted once crabmon has watched it restart three times.
     out = subprocess.run([binary, "--watch-rule", "unit:crashloop:" + loop + ">=1",
                           "--watch-timeout", "60", "--format", "text"],
@@ -146,7 +196,7 @@ try:
     if snap.get("kernel_unreadable") is None:
         new = [e for e in snap["kernel"] if e["seq"] not in seqs]
         assert [e["kind"] for e in new] == ["oomkill"], new
-    print(json.dumps({"units": "passed", "checks": ["failed", "exit-status", "crash-loop", "named-in-alert", "recovery", "oom-kill"]}))
+    print(json.dumps({"units": "passed", "checks": ["failed", "exit-status", "journal-routing", "journal-redaction", "crash-loop", "named-in-alert", "recovery", "oom-kill"]}))
 finally:
     for unit in (loop, fail, "cm-e2e-oom-" + tag):
         subprocess.run(["systemctl", "stop", unit + ".service"], capture_output=True)
@@ -253,17 +303,17 @@ def main():
     root = remote("mktemp -d /tmp/crabmon-e2e.XXXXXXXX").decode().strip()
     exporter = None
     try:
-        remote("cat > " + shlex.quote(root + "/crabmon"), args.binary.read_bytes())
-        remote("chmod 700 " + shlex.quote(root + "/crabmon"))
-        remote("cat > " + shlex.quote(root + "/test.py"), REMOTE_TEST.encode())
-        print(remote("python3 " + shlex.quote(root + "/test.py") + " " + shlex.quote(root)).decode().strip())
-        remote("cat > " + shlex.quote(root + "/smart.py"), SMART_TEST.encode())
-        print(remote("python3 " + shlex.quote(root + "/smart.py") + " " + shlex.quote(root)).decode().strip())
+        binary = shlex.quote(root + "/crabmon")
+        remote(f"cat > {binary} && chmod 700 {binary}", args.binary.read_bytes())
+        # Send each script over stdin so only the binary needs staging.
+        def check(script, *extra):
+            command = shlex.join(["python3", "-", root, *extra])
+            print(remote(command, script.encode()).decode().strip())
+        check(REMOTE_TEST)
+        check(SCAN_TEST)
+        check(SMART_TEST)
         if args.units:
-            remote("cat > " + shlex.quote(root + "/units.py"), UNITS_TEST.encode())
-            tag = root.rsplit(".", 1)[-1].lower()
-            print(remote("python3 " + shlex.quote(root + "/units.py") + " " + shlex.quote(root)
-                         + " " + shlex.quote(tag)).decode().strip())
+            check(UNITS_TEST, root.rsplit(".", 1)[-1].lower())
         with tempfile.TemporaryDirectory(prefix="crabmon-ssh-") as local:
             cfg = Path(local) / "config.toml"
             cfg.write_text('refresh_ms=200\n')

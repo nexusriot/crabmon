@@ -1883,13 +1883,15 @@ the lines as they are.
 
 For opt-in end-to-end checks over real SSH, build the release binary and run
 `python3 scripts/e2e-ssh.py --target user@host --binary target/release/crabmon`.
-Add `--units` when the target login is root to also check systemd failure and
-crash-loop detection with transient units, which are stopped and reset
-afterwards.
+On a disposable test server with root access, add `--units` to check systemd
+failures, journal routing and redaction, crash loops and recovery. This starts
+transient units, including one that deliberately exceeds its own 30 MiB memory
+limit. The harness stops and resets its units afterwards. Journal entries remain.
 The harness requires Linux on both ends, Python 3, noninteractive SSH access,
 and a release binary compatible with the remote architecture and libc. It
 uploads into a private remote `/tmp` directory, starts temporary workloads,
-checks exports, hysteresis hooks, recording/rotation/flight evidence, then
+checks exports, changing FD limits, independent FD and PSS scans, SMART fixtures,
+hysteresis hooks, recording/rotation/flight evidence, then
 checks collector sample age, stalls, failures and recovery. It cleans up its
 test processes and files; it does not install a system binary.
 

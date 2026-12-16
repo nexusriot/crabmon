@@ -6,8 +6,8 @@
 //! and `open` while its CPU, memory and disk figures all look ordinary.
 //!
 //! Counting is one `getdents` sweep per process, so it is opt-in (`[procs]
-//! fds`). The *limit* barely changes over a process's life, so it is read once
-//! per process and cached, the same trick `procgroup` uses for cgroup paths.
+//! fds`). Threads share their process's soft limit, which may change between
+//! samples. Cache that limit only within a single scan.
 
 use std::collections::HashMap;
 
@@ -185,6 +185,10 @@ pub struct LimitCache {
 }
 
 impl LimitCache {
+    pub(crate) fn clear(&mut self) {
+        self.seen.clear();
+    }
+
     pub fn get(&mut self, pid: u32, start_time: u64) -> Option<u64> {
         match self.seen.get(&pid) {
             Some((at, limit)) if *at == start_time => *limit,

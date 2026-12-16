@@ -225,17 +225,65 @@ const LOG_LINE_MAX: usize = 300;
 const JOURNAL_BYTES: usize = 1024 * 1024;
 const JOURNAL_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Opening a large archive can consume the entire deadline before journalctl
+/// reaches a single recent entry. Reserve time for one active-files pass.
+fn with_active_retry(names: &[&str], read: impl Fn(&[&str], bool, Duration) -> Tails) -> Tails {
+    let deadline = Instant::now() + JOURNAL_TIMEOUT;
+    let mut tails = read(names, false, JOURNAL_TIMEOUT / 2);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let missing: Vec<_> = names.iter().copied().filter(|n| !tails.contains_key(*n)).collect();
+    if !missing.is_empty() && !remaining.is_zero() {
+        // Absence in the active files says nothing about rotated logs.
+        // Leave those units uncached so the next poll can try again.
+        tails.extend(
+            read(&missing, true, remaining).into_iter().filter(|(_, lines)| !lines.is_empty()),
+        );
+    }
+    tails
+}
+
+fn active_journals(user: bool) -> Vec<std::path::PathBuf> {
+    let Ok(id) = std::fs::read_to_string("/etc/machine-id") else { return vec![] };
+    let id = id.trim();
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return vec![];
+    }
+    let mut files = Vec::new();
+    for root in ["/run/log/journal", "/var/log/journal"] {
+        let dir = std::path::Path::new(root).join(id);
+        files.push(dir.join("system.journal"));
+        #[cfg(unix)]
+        if user {
+            // SAFETY: geteuid only reads this process's effective UID.
+            let uid = unsafe { libc::geteuid() };
+            files.push(dir.join(format!("user-{uid}.journal")));
+        }
+    }
+    files.retain(|p| p.is_file());
+    files
+}
+
 fn journal(
     names: &[&str],
     user: bool,
     lines: usize,
     json: bool,
     timeout: Duration,
+    active_only: bool,
 ) -> Option<Vec<u8>> {
     if timeout.is_zero() {
         return None;
     }
     let mut cmd = std::process::Command::new("journalctl");
+    if active_only {
+        let files = active_journals(user);
+        if files.is_empty() {
+            return None;
+        }
+        for path in files {
+            cmd.arg("--file").arg(path);
+        }
+    }
     for name in names {
         cmd.arg(if user { format!("--user-unit={name}") } else { format!("--unit={name}") });
     }
@@ -259,7 +307,19 @@ fn journal(
 
 /// Single-unit detail requests and older journals use the short format.
 pub fn read_log(unit: &str, lines: usize, user: bool) -> Vec<String> {
-    let bytes = journal(&[unit], user, lines, false, JOURNAL_TIMEOUT).unwrap_or_default();
+    let start = Instant::now();
+    let bytes = journal(&[unit], user, lines, false, JOURNAL_TIMEOUT / 2, false)
+        .or_else(|| {
+            journal(
+                &[unit],
+                user,
+                lines,
+                false,
+                JOURNAL_TIMEOUT.saturating_sub(start.elapsed()),
+                true,
+            )
+        })
+        .unwrap_or_default();
     short_lines(&bytes)
         .into_iter()
         .map(|line| crate::format::truncate_fit(&line, LOG_LINE_MAX))
@@ -340,9 +400,10 @@ fn read_tails(
     names: &[&str],
     user: bool,
     redact: bool,
+    timeout: Duration,
     run: &impl Fn(&[&str], bool, usize, bool, Duration) -> Option<Vec<u8>>,
 ) -> Tails {
-    let deadline = Instant::now() + JOURNAL_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let mut tails = Tails::new();
     if names.len() > 1 {
         let budget = names.len() * LOG_LINES * 4;
@@ -685,7 +746,11 @@ impl UnitWatcher {
     pub fn spawn(settings: UnitSettings) -> UnitWatcher {
         let redact = settings.redact;
         Self::spawn_batched(settings, query_systemctl, move |names, user| {
-            read_tails(names, user, redact, &journal)
+            with_active_retry(names, |batch, active, timeout| {
+                read_tails(batch, user, redact, timeout, &|units, user, lines, json, left| {
+                    journal(units, user, lines, json, left, active)
+                })
+            })
         })
     }
 
@@ -1060,7 +1125,7 @@ ExecMainStatus=2\n";
             }
             Some(bytes)
         };
-        let read = |names: &[&str], user| read_tails(names, user, true, &run);
+        let read = |names: &[&str], user| read_tails(names, user, true, JOURNAL_TIMEOUT, &run);
         let mut cache = LogCache::default();
         attach_batches(&mut units, &mut cache, &read);
         assert_eq!(*requests.borrow(), [(false, 2, true), (true, 2, true)]);
@@ -1077,6 +1142,22 @@ ExecMainStatus=2\n";
     }
 
     #[test]
+    fn slow_archive_retries_only_missing_units_and_does_not_cache_partial_misses() {
+        let tails = with_active_retry(&["ok", "recent", "rotated"], |batch, active, budget| {
+            assert!(!budget.is_zero() && budget <= JOURNAL_TIMEOUT);
+            if !active {
+                assert_eq!(budget, JOURNAL_TIMEOUT / 2);
+                return Tails::from([("ok".into(), vec!["complete".into()])]);
+            }
+            assert_eq!(batch, ["recent", "rotated"]);
+            Tails::from([("recent".into(), vec!["active".into()]), ("rotated".into(), vec![])])
+        });
+        assert_eq!(tails["ok"], ["complete"]);
+        assert_eq!(tails["recent"], ["active"]);
+        assert!(!tails.contains_key("rotated"));
+    }
+
+    #[test]
     fn binary_journal_message_retries_only_its_own_unit() {
         let run = |names: &[&str], _: bool, _: usize, json: bool, _: Duration| {
             if json {
@@ -1089,7 +1170,7 @@ ExecMainStatus=2\n";
             assert_eq!(names, ["b"]);
             Some(b"binary".to_vec())
         };
-        let tails = read_tails(&["a", "b"], false, false, &run);
+        let tails = read_tails(&["a", "b"], false, false, JOURNAL_TIMEOUT, &run);
         assert_eq!(tails["a"], ["ready"]);
         assert_eq!(tails["b"], ["binary"]);
     }
@@ -1097,22 +1178,29 @@ ExecMainStatus=2\n";
     #[test]
     fn a_noisy_unit_only_requires_a_fallback_for_the_quiet_neighbour() {
         let requests = std::cell::Cell::new(0);
-        let tails = read_tails(&["noisy", "quiet"], false, false, &|names, _, n, json, _| {
-            requests.set(requests.get() + 1);
-            if json {
-                return Some(
-                    (0..n)
-                        .map(|i| {
-                            serde_json::json!({"UNIT":"noisy","MESSAGE":i.to_string()}).to_string()
-                                + "\n"
-                        })
-                        .collect::<String>()
-                        .into_bytes(),
-                );
-            }
-            assert_eq!(names, ["quiet"]);
-            Some(b"older failure".to_vec())
-        });
+        let tails = read_tails(
+            &["noisy", "quiet"],
+            false,
+            false,
+            JOURNAL_TIMEOUT,
+            &|names, _, n, json, _| {
+                requests.set(requests.get() + 1);
+                if json {
+                    return Some(
+                        (0..n)
+                            .map(|i| {
+                                serde_json::json!({"UNIT":"noisy","MESSAGE":i.to_string()})
+                                    .to_string()
+                                    + "\n"
+                            })
+                            .collect::<String>()
+                            .into_bytes(),
+                    );
+                }
+                assert_eq!(names, ["quiet"]);
+                Some(b"older failure".to_vec())
+            },
+        );
         assert_eq!(requests.get(), 2);
         assert_eq!(tails["quiet"], ["older failure"]);
         assert_eq!(tails["noisy"].len(), LOG_LINES);

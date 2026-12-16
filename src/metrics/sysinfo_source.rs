@@ -102,8 +102,7 @@ pub struct SysinfoSource {
     /// couple of percent of a core on a busy machine for a value that almost
     /// never changes, so it is refreshed on the relist cadence instead.
     nice_cache: HashMap<u32, (u64, Option<i32>)>,
-    /// pid → RLIMIT_NOFILE, on the same "read once per process" terms as the
-    /// cgroup path: a limit is set at exec and almost never changed after.
+    /// Threads share RLIMIT_NOFILE. Read it once per thread group per sweep.
     fd_limits: LimitCache,
     /// pid → what it exec'd into, for the processes whose name the sampler is
     /// still reporting from before the hand-off.
@@ -140,7 +139,7 @@ pub struct SysinfoSource {
     /// Count each process's open descriptors. Off by default: it is a
     /// `getdents` sweep per process per sample.
     count_fds: bool,
-    fd_sweep: Sweep<u32>,
+    fd_sweep: Sweep<(u32, Option<u64>)>,
     pss_sweep: Sweep<smaps::Rollup>,
     /// Read `/proc/<pid>/smaps_rollup` per process. Opt-in for the same
     /// reason the descriptor walk is: one more read per process per sample.
@@ -549,13 +548,23 @@ impl SysinfoSource {
             let task = stat.as_deref().and_then(super::control::parse_task_stat);
             let now_stat = task.map(|(counters, _)| counters);
             let ticks = now_stat.map(|c| c.start_ticks);
-            let fd_count = self.fd_sweep.sample(pid_u, ticks, || fds::count(pid_u));
-            let fd_limit =
-                if self.count_fds && (fd_count.is_some() || self.fd_sweep.age_ms == Some(0)) {
-                    self.fd_limits.get(pid_u, ticks.unwrap_or(start_time))
-                } else {
+            // setrlimit can change the denominator without changing the PID
+            // or the number of open files. Keep count and limit together.
+            let descriptors = self.fd_sweep.sample(pid_u, ticks, || {
+                let count = fds::count(pid_u)?;
+                let leader = if is_process {
                     None
+                } else {
+                    p.parent()
+                        .and_then(|id| self.sys.process(id))
+                        .filter(|proc| proc.tasks().is_some_and(|tasks| tasks.contains(pid)))
                 };
+                let owner = leader.unwrap_or(p);
+                let limit = self.fd_limits.get(owner.pid().as_u32(), owner.start_time());
+                Some((count, limit))
+            });
+            let fd_count = descriptors.map(|(count, _)| count);
+            let fd_limit = descriptors.and_then(|(_, limit)| limit);
             // Threads share the process address space. Sampling them again
             // would multiply both the cost and the apparent memory usage.
             let rollup = if is_process {
@@ -680,7 +689,6 @@ impl SysinfoSource {
         self.prev_proc_io.retain(|pid, _| seen.contains(pid));
         self.cgroup_paths.retain_live(&|pid| seen.contains(&pid));
         self.nice_cache.retain(|pid, _| seen.contains(pid));
-        self.fd_limits.retain_live(&|pid| seen.contains(&pid));
         self.execs.retain_live(&|pid| seen.contains(&pid));
         self.netns_of.retain(|pid, _| seen.contains(pid));
         self.prev_majflt.retain(|pid, _| seen.contains(pid));
@@ -1005,6 +1013,9 @@ impl MetricSource for SysinfoSource {
         self.observe("tcp", start, tcp.is_some());
         let start = self.start_timer();
         self.fd_sweep.begin(started, self.count_fds);
+        if self.fd_sweep.age_ms == Some(0) {
+            self.fd_limits.clear();
+        }
         self.pss_sweep.begin(started, self.read_pss);
         let mut procs = self.collect_procs(secs);
         self.observe("processes", start, !procs.is_empty());

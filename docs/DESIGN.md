@@ -388,8 +388,8 @@ counters produces a gap rather than an absurd spike.
 - **File descriptors** — a `getdents` sweep of `/proc/<pid>/fd`, counted rather
   than collected so a process holding 200k sockets does not materialise 200k
   `PathBuf`s, and capped at `MAX_FDS_COUNTED`. The *limit* comes from
-  `/proc/<pid>/limits` and is cached per PID and start time, like the cgroup
-  path: it is set at exec and almost never changes. The count alone says
+  `/proc/<pid>/limits` once per thread group per FD sweep. Processes can
+  change it at runtime, so cached counts retain their matching limits. The count alone says
   nothing — 4000 descriptors is unremarkable against a limit of a million and
   fatal against the default 1024 — so the ratio is what the column, the filter
   and the alert are all written against. Unlike the `ports` column this is
@@ -420,7 +420,10 @@ counters produces a gap rather than an absurd spike.
   read, or was not asked. The five worst units in trouble also carry their
   last 12 journal entries. Changed tails are batched by system or user
   manager using structured journal output. Single units and unresolved
-  tails use short-iso within the same time budget. Results are read on the
+  tails use short-iso. The first pass gets one second. Unresolved units
+  retry against active journal files within the original two-second budget
+  when opening archived files is slow. This can yield fewer entries, and a
+  miss on the active files stays eligible for the next poll. Results are read on the
   same thread and cached by the unit's restart count, state, result and exit
   status (`units::LogCache`) — each read cost a second on a busy one-core
   host, and the fresh states waited behind every one — so a pass publishes

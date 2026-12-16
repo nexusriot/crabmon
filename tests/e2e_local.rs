@@ -56,6 +56,30 @@ fn spawn(command: &mut Command) -> Workload {
 }
 
 #[test]
+fn a_live_process_can_change_its_fd_limit_between_sweeps() {
+    use crabmon::{MetricSource, metrics::SysinfoSource};
+
+    let dir = Scratch::new("fd-limit");
+    let mut child = spawn(
+        Command::new("sh")
+            .current_dir(&dir.0)
+            .args(["-ec", "ulimit -Sn 64; echo ready; while [ ! -f change ]; do sleep 0.05; done; ulimit -Sn 48; echo changed; sleep 30"])
+            .stdout(Stdio::piped()),
+    );
+    let mut lines = BufReader::new(child.0.stdout.take().unwrap()).lines();
+    let mut source = SysinfoSource::new(vec![], false).unwrap().with_fds(true);
+    let mut limit = || {
+        let snap = source.snapshot(Duration::ZERO);
+        snap.procs.iter().find(|p| p.pid == child.0.id()).unwrap().fd_limit
+    };
+    assert_eq!(lines.next().unwrap().unwrap(), "ready");
+    assert_eq!(limit(), Some(64));
+    fs::write(dir.file("change"), "").unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "changed");
+    assert_eq!(limit(), Some(48));
+}
+
+#[test]
 fn stream_transports_every_process_and_the_full_command_despite_recording_limits() {
     let dir = Scratch::new("stream");
     let cfg = dir.file("config.toml");
