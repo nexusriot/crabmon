@@ -26,6 +26,60 @@ const RELIST_EVERY: Duration = Duration::from_secs(5);
 /// anything; the UI refuses to go faster.
 pub const MIN_REFRESH: Duration = Duration::from_millis(200);
 
+/// A sweep belongs to one source. Only a successful identity match can
+/// reuse a value between sweeps. New tasks wait for the next full scan.
+#[derive(Default)]
+struct Sweep<T> {
+    interval: Duration,
+    last: Option<Instant>,
+    age_ms: Option<u64>,
+    values: HashMap<u32, (u64, T)>,
+}
+
+impl<T: Copy> Sweep<T> {
+    fn begin(&mut self, now: Instant, enabled: bool) {
+        if !enabled {
+            self.age_ms = None;
+            self.last = None;
+            self.values.clear();
+            return;
+        }
+        let elapsed = self.last.map(|last| now.saturating_duration_since(last));
+        if let Some(dt) = elapsed
+            && dt < self.interval
+        {
+            self.age_ms = Some((dt.as_millis() as u64).max(1));
+        } else {
+            self.last = Some(now);
+            self.age_ms = Some(0);
+            self.values.clear();
+        }
+    }
+
+    fn sample(
+        &mut self,
+        pid: u32,
+        ticks: Option<u64>,
+        read: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        match self.age_ms? {
+            0 => {
+                let value = read()?;
+                if !self.interval.is_zero()
+                    && let Some(ticks) = ticks
+                {
+                    self.values.insert(pid, (ticks, value));
+                }
+                Some(value)
+            }
+            _ => {
+                let (seen, value) = self.values.get(&pid)?;
+                (*seen == ticks?).then_some(*value)
+            }
+        }
+    }
+}
+
 pub struct SysinfoSource {
     health: Option<BTreeMap<&'static str, crate::health::Collector>>,
     sys: System,
@@ -86,6 +140,8 @@ pub struct SysinfoSource {
     /// Count each process's open descriptors. Off by default: it is a
     /// `getdents` sweep per process per sample.
     count_fds: bool,
+    fd_sweep: Sweep<u32>,
+    pss_sweep: Sweep<smaps::Rollup>,
     /// Read `/proc/<pid>/smaps_rollup` per process. Opt-in for the same
     /// reason the descriptor walk is: one more read per process per sample.
     read_pss: bool,
@@ -309,6 +365,8 @@ impl SysinfoSource {
             units: None,
             smart: None,
             count_fds: false,
+            fd_sweep: Sweep::default(),
+            pss_sweep: Sweep::default(),
             read_pss: false,
             read_net: false,
             net: procnet::NetTracker::default(),
@@ -325,8 +383,6 @@ impl SysinfoSource {
         })
     }
 
-    /// Ask for the FD column's data. A builder rather than a constructor
-    /// argument so every existing caller keeps the cheap behaviour.
     /// Watch systemd units for failures and restart loops. Linux only: there
     /// is no systemd anywhere else.
     pub fn with_units(mut self, settings: Option<units::UnitSettings>) -> SysinfoSource {
@@ -366,9 +422,28 @@ impl SysinfoSource {
         self
     }
 
+    /// Enable descriptor counts and limits for the FD column.
     pub fn with_fds(mut self, count_fds: bool) -> SysinfoSource {
         self.count_fds = count_fds;
         self
+    }
+
+    /// Minimum spacing between enabled sweeps. Zero runs on every frame.
+    pub fn with_scan_intervals(mut self, fds_ms: u64, pss_ms: u64) -> Self {
+        self.fd_sweep.interval = Duration::from_millis(fds_ms);
+        self.pss_sweep.interval = Duration::from_millis(pss_ms);
+        self
+    }
+
+    /// Warm up rate counters without spending a sweep on an unseen frame.
+    pub fn prime(&mut self) -> Snapshot {
+        let (fds, pss) = (self.count_fds, self.read_pss);
+        self.count_fds = false;
+        self.read_pss = false;
+        let frame = self.snapshot(Duration::ZERO);
+        self.count_fds = fds;
+        self.read_pss = pss;
+        frame
     }
 
     pub fn enable_health(&mut self) {
@@ -454,24 +529,7 @@ impl SysinfoSource {
                 .map(|u| u.name().to_string())
                 .map(|n| super::bsd::user_name(uid_of(p), n));
 
-            // Both are `None` when the sweep is off, which the UI renders as
-            // "not asked for" rather than as a process holding nothing.
-            let (fd_count, fd_limit) = if self.count_fds {
-                (fds::count(pid_u), self.fd_limits.get(pid_u, start_time))
-            } else {
-                (None, None)
-            };
-            // `None` when it was not asked for, so an absent figure is
-            // never confused with a process that shares nothing.
-            //
-            // Threads are skipped: every thread of a process shares one
-            // address space, so `smaps_rollup` reports the *process's*
-            // figures for each of them. Showing that on a thread row would
-            // invite exactly the double-counting PSS exists to remove — and
-            // on a machine with thousands of threads it is thousands of
-            // reads for numbers already shown one row up.
             let is_process = p.tasks().is_some();
-            let rollup = (self.read_pss && is_process).then(|| smaps::read(pid_u)).flatten();
             let netns = match self.netns_of.get(&pid_u) {
                 Some((seen, ns)) if *seen == start_time => *ns,
                 _ => {
@@ -490,6 +548,21 @@ impl SysinfoSource {
             let stat = super::control::read_stat(pid_u);
             let task = stat.as_deref().and_then(super::control::parse_task_stat);
             let now_stat = task.map(|(counters, _)| counters);
+            let ticks = now_stat.map(|c| c.start_ticks);
+            let fd_count = self.fd_sweep.sample(pid_u, ticks, || fds::count(pid_u));
+            let fd_limit =
+                if self.count_fds && (fd_count.is_some() || self.fd_sweep.age_ms == Some(0)) {
+                    self.fd_limits.get(pid_u, ticks.unwrap_or(start_time))
+                } else {
+                    None
+                };
+            // Threads share the process address space. Sampling them again
+            // would multiply both the cost and the apparent memory usage.
+            let rollup = if is_process {
+                self.pss_sweep.sample(pid_u, ticks, || smaps::read(pid_u))
+            } else {
+                None
+            };
             let nice = task
                 .and_then(|(_, nice)| nice)
                 .or_else(|| nice_of(&mut self.nice_cache, pid_u, start_time));
@@ -931,6 +1004,8 @@ impl MetricSource for SysinfoSource {
         let tcp = self.tcp.sample(secs);
         self.observe("tcp", start, tcp.is_some());
         let start = self.start_timer();
+        self.fd_sweep.begin(started, self.count_fds);
+        self.pss_sweep.begin(started, self.read_pss);
         let mut procs = self.collect_procs(secs);
         self.observe("processes", start, !procs.is_empty());
         let churn = self.churn.update(&procs);
@@ -976,6 +1051,8 @@ impl MetricSource for SysinfoSource {
         let gpus = self.collect_gpus();
         self.observe("gpu", start, !gpus.is_empty());
         let snapshot = Snapshot {
+            fds_age_ms: self.fd_sweep.age_ms,
+            pss_age_ms: self.pss_sweep.age_ms,
             host,
             cpu,
             mem,
@@ -1153,6 +1230,25 @@ pub fn parse_cpu_list(s: &str, max_cpu: usize) -> Result<Vec<usize>, String> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn warmup_leaves_both_scans_fresh_for_the_first_sample() {
+        let mut src = SysinfoSource::new(vec![], false)
+            .unwrap()
+            .with_pss(true)
+            .with_fds(true)
+            .with_scan_intervals(60000, 60000);
+        let warm = src.prime();
+        assert_eq!((warm.fds_age_ms, warm.pss_age_ms), (None, None));
+        let first = src.snapshot(Duration::ZERO);
+        assert_eq!((first.fds_age_ms, first.pss_age_ms), (Some(0), Some(0)));
+        let next = src.snapshot(Duration::ZERO);
+        assert!(next.fds_age_ms.unwrap() > 0 && next.pss_age_ms.unwrap() > 0);
+        assert!(
+            crate::serve::render_scan_ages(&next).contains("crabmon_collector_scan_age_seconds")
+        );
+    }
+
     #[test]
     fn disk_rates_start_over_when_the_pid_changes_owner() {
         let prev = Some((1, 10, 20));
@@ -1324,5 +1420,32 @@ mod tests {
         assert!(churn.spawners.iter().any(|s| s.pid == std::process::id()), "{churn:?}");
         let forks = snap.vm.and_then(|v| v.forks_ps).expect("/proc/stat has `processes`");
         assert!(forks > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+    #[test]
+    fn independent_scans_use_elapsed_time_and_reject_reused_pids() {
+        let mut fast = Sweep { interval: Duration::from_millis(500), ..Default::default() };
+        let mut slow = Sweep { interval: Duration::from_secs(2), ..Default::default() };
+        let t = Instant::now();
+        for sweep in [&mut fast, &mut slow] {
+            sweep.begin(t, true);
+            assert_eq!(sweep.sample(42, Some(7), || Some(12)), Some(12));
+            sweep.begin(t + Duration::from_millis(1), true);
+            assert_eq!(sweep.sample(42, Some(8), || panic!()), None);
+            assert_eq!(sweep.sample(42, None, || panic!()), None);
+            assert_eq!(sweep.sample(43, Some(7), || panic!()), None);
+            sweep.begin(t + Duration::from_millis(650), true);
+        }
+        assert_eq!(fast.sample(42, Some(7), || Some(15)), Some(15));
+        assert_eq!(slow.sample(42, Some(7), || panic!()), Some(12));
+        assert_eq!((fast.age_ms, slow.age_ms), (Some(0), Some(650)));
+        slow.begin(t + Duration::from_secs(3), true);
+        assert_eq!(slow.sample(42, Some(7), || None), None);
+        slow.begin(t + Duration::from_secs(4), true);
+        assert_eq!(slow.sample(42, Some(7), || panic!()), None);
     }
 }

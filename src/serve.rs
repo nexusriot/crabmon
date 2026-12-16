@@ -2757,6 +2757,23 @@ mod freshness_tests {
     }
 }
 
+/// Age at the time of collection. Transport staleness is reported separately.
+pub fn render_scan_ages(snap: &Snapshot) -> String {
+    let samples: Vec<_> = [("fds", snap.fds_age_ms), ("pss", snap.pss_age_ms)]
+        .into_iter()
+        .filter_map(|(key, age)| Some((format!("collector=\"{key}\""), age? as f64 / 1000.)))
+        .collect();
+    let mut out = String::new();
+    metric(
+        &mut out,
+        "collector_scan_age_seconds",
+        "Age of the last process sweep at sample time.",
+        "gauge",
+        &samples,
+    );
+    out
+}
+
 /// A fixed set of collector names, without per-process or error-text labels.
 pub fn render_collectors(
     collectors: impl IntoIterator<Item = (&'static str, crate::health::Collector)>,

@@ -172,6 +172,12 @@ under `--remote` or `--replay` a local PID that happens to match is an
 unrelated program, so signalling, renicing, affinity, ionice and the detail
 pane's `/proc` reads are all gated on it.
 
+`MetricSource::shared_snapshot` wraps an owned sample by default. Remote
+sources and the interactive sampler override it to reuse a `SharedSnapshot`
+backed by an Arc. Fleet and app state hold the same handle type. Mutating
+notes uses copy-on-write so a cached frame remains unchanged. Call
+`into_owned()` when an owned frame is required.
+
 `Snapshot` is plain data (`HostInfo`, `CpuSample`, `MemSample`, `ProcRow`,
 `NetIface`, `DiskRow`, `Sensor`, `GpuInfo`, `CgroupInfo`, and the newer
 `PsiSample`, `PowerSample`, `NetNamespace`, `CgroupStat`, `KernelEvent`,
@@ -412,7 +418,9 @@ counters produces a gap rather than an absurd spike.
   restarted at all — the rest would be in every frame of every recording —
   and `units_unreadable` says why there are none where systemd could not be
   read, or was not asked. The five worst units in trouble also carry their
-  last journal lines (`journalctl --unit=… -n 12 -o short-iso`), read on the
+  last 12 journal entries. Changed tails are batched by system or user
+  manager using structured journal output. Single units and unresolved
+  tails use short-iso within the same time budget. Results are read on the
   same thread and cached by the unit's restart count, state, result and exit
   status (`units::LogCache`) — each read cost a second on a busy one-core
   host, and the fresh states waited behind every one — so a pass publishes

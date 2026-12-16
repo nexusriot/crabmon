@@ -146,6 +146,7 @@ fn live_source(cfg: &Config) -> Result<SysinfoSource> {
     )?
     .with_fds(cfg.procs.fds)
     .with_pss(cfg.procs.pss)
+    .with_scan_intervals(cfg.procs.fds_interval_ms, cfg.procs.pss_interval_ms)
     .with_net(cfg.procs.net)
     .with_wait(cfg.procs.wait)
     .with_notes(Some(crabmon::notes::default_path()))
@@ -240,7 +241,7 @@ fn open_recordings(cfg: &Config, args: &Args) -> Result<crabmon::record::Recordi
 /// stream does not fill the disk to say what it has already said.
 fn stream_frames(cfg: &Config, args: &Args) -> Result<()> {
     let mut source = live_source(cfg)?;
-    source.snapshot(Duration::ZERO);
+    source.prime();
     // The interval the rates are divided by has to be the one that actually
     // passed, not the one that was asked for — see `Pacer`.
     let mut pacer = Pacer::new(Duration::from_millis(cfg.refresh_ms));
@@ -350,7 +351,7 @@ fn watch_for(rule: crabmon::alerts::AlertRule, cfg: &Config, args: &Args) -> Res
     let interval = crabmon::watch::interval(cfg.refresh_ms);
 
     let mut source = live_source(cfg)?;
-    let first = source.snapshot(Duration::ZERO);
+    let first = source.prime();
     // A rule about a filesystem crabmon does not measure measures nothing,
     // and a watch on nothing timed out with exit 0 — "it never filled" —
     // about a tmpfs nobody was reading. Found on a real host.
@@ -471,7 +472,7 @@ fn serve_metrics(addr: &str, cfg: &Config, args: &Args) -> Result<()> {
         source.enable_health();
     }
     // Prime the counters so the first scrape carries real rates.
-    source.snapshot(Duration::ZERO);
+    source.prime();
     std::thread::sleep(interval);
     let top = cfg.serve.top_procs;
     let mut sup = alerts.then(|| supervisor::Supervisor::new(cfg));
@@ -504,6 +505,7 @@ fn serve_metrics(addr: &str, cfg: &Config, args: &Args) -> Result<()> {
         let mut body = crabmon::serve::render_with_alerts(&snap, top, &states);
         if collector_metrics {
             body.push_str(&crabmon::serve::render_collectors(source.collectors()));
+            body.push_str(&crabmon::serve::render_scan_ages(&snap));
         }
         body
     })?;
@@ -618,6 +620,7 @@ fn serve_fleet(addr: &str, cfg: &Config, args: &Args, spec: &str) -> Result<()> 
                 };
                 rendered.push_str(&crabmon::serve::render_freshness(age, reachable));
                 if collector_metrics {
+                    rendered.push_str(&crabmon::serve::render_scan_ages(snap));
                     let mut health = view.health;
                     health.available &= reachable;
                     rendered.push_str(&crabmon::serve::render_collectors([("remote", health)]));
@@ -713,7 +716,7 @@ fn apply_args(mut cfg: Config, args: &Args) -> Config {
 /// `--once`: sample twice so CPU percentages are real, then print and exit.
 fn print_once(cfg: &Config, args: &Args, source: &mut SysinfoSource) -> Result<()> {
     let interval = Duration::from_millis(cfg.refresh_ms.max(crabmon::MIN_REFRESH_MS));
-    source.snapshot(Duration::from_secs(0));
+    source.prime();
     // Not `interval`: the priming sample costs real time, and the rates in the
     // printed snapshot are counter deltas over the gap between the two reads.
     let mut pacer = Pacer::new(interval);

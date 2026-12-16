@@ -704,6 +704,13 @@ fixes the column order instead of fitting the terminal width. Names are
 \fBwait\fR, \fBiowait\fR, \fBmem\fR, \fBpss\fR, \fBswap\fR, \fBgrowth\fR, \fBmajflt\fR, \fBnet\fR, \fBvirt\fR, \fBthr\fR, \fBni\fR,
 \fBfd\fR, \fBdisk\fR, \fBtime\fR, \fBports\fR and \fBname\fR; COMMAND is always drawn last and
 unknown names are ignored. Empty (the default) fits as many as will go.
+.B fds_interval_ms
+and
+.B pss_interval_ms
+set independent minimum intervals in milliseconds for enabled scans.
+Zero (default) scans every sample. New processes wait for the next scan.
+Rules using cached fields wait until all required scans are fresh together.
+.TP
 .B pss
 reads \fB/proc/<pid>/smaps_rollup\fR for each process, which adds the
 \fBPSS\fR column and the \fBpss>\fR and \fBuss>\fR filters. RSS counts a

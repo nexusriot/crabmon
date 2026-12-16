@@ -216,40 +216,161 @@ pub fn control(verb: UnitVerb, unit: &str, user: bool) -> Result<(), String> {
 
 /// Journal lines carried per unit in trouble.
 pub const LOG_LINES: usize = 12;
-/// Units whose journal is read per pass, worst first: each read is a
-/// `journalctl` run, and a machine with forty failed units needs the first
-/// few explained, not all of them every five seconds.
+/// Units whose journal is read per pass, worst first.
 pub const LOG_UNITS: usize = 5;
 /// A journal line longer than this is cut: a stack trace on one line is
 /// still evidence, but not a kilobyte of it in every frame.
 const LOG_LINE_MAX: usize = 300;
 
-/// The last `lines` journal lines of `unit`, oldest first. `--unit=` rather
-/// than `-u NAME`, so a unit name can never be read as an option, and
-/// without a pager or a prompt. A journal crabmon may not read — another
-/// user's, without the `systemd-journal` group — is an empty answer, not an
-/// error: the unit's state is still worth showing.
-pub fn read_log(unit: &str, lines: usize, user: bool) -> Vec<String> {
-    // `--user-unit=` matches the user manager's own unit and the messages
-    // its processes logged, in the journals this user may read.
-    let filter = match user {
-        true => format!("--user-unit={unit}"),
-        false => format!("--unit={unit}"),
-    };
-    let out = std::process::Command::new("journalctl")
-        .arg(filter)
-        .args(["-n", &lines.to_string(), "-o", "short-iso", "--no-pager", "-q"])
+const JOURNAL_BYTES: usize = 1024 * 1024;
+const JOURNAL_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn journal(
+    names: &[&str],
+    user: bool,
+    lines: usize,
+    json: bool,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    if timeout.is_zero() {
+        return None;
+    }
+    let mut cmd = std::process::Command::new("journalctl");
+    for name in names {
+        cmd.arg(if user { format!("--user-unit={name}") } else { format!("--unit={name}") });
+    }
+    let child = cmd
+        .args([
+            "-n",
+            &lines.to_string(),
+            "-o",
+            if json { "json" } else { "short-iso" },
+            "--no-pager",
+            "-q",
+        ])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .output();
-    match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| crate::format::truncate_fit(&without_hostname(l), LOG_LINE_MAX))
-            .collect(),
-        _ => Vec::new(),
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    let out = crate::remote::wait_limited(child, timeout, JOURNAL_BYTES).ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+/// Single-unit detail requests and older journals use the short format.
+pub fn read_log(unit: &str, lines: usize, user: bool) -> Vec<String> {
+    let bytes = journal(&[unit], user, lines, false, JOURNAL_TIMEOUT).unwrap_or_default();
+    short_lines(&bytes)
+        .into_iter()
+        .map(|line| crate::format::truncate_fit(&line, LOG_LINE_MAX))
+        .collect()
+}
+
+fn short_lines(bytes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(without_hostname)
+        .collect()
+}
+
+type Tails = HashMap<String, Vec<String>>;
+
+/// Manager messages name the affected unit in UNIT/USER_UNIT, even when
+/// the emitting process itself belongs to init.scope or user@.service.
+fn route_journal(bytes: &[u8], names: &[&str], user: bool, budget: usize) -> Tails {
+    let fields = if user {
+        ["USER_UNIT", "_SYSTEMD_USER_UNIT", "COREDUMP_USER_UNIT"]
+    } else {
+        ["UNIT", "_SYSTEMD_UNIT", "COREDUMP_UNIT"]
+    };
+    let mut tails = Tails::new();
+    let mut incomplete = false;
+    let mut unresolved = Vec::new();
+    let mut count = 0;
+    for raw in bytes.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        count += 1;
+        let Ok(entry) = serde_json::from_slice::<serde_json::Value>(raw) else {
+            return Tails::new();
+        };
+        let Some(name) =
+            fields.iter().filter_map(|key| entry[*key].as_str()).find(|name| names.contains(name))
+        else {
+            incomplete = true;
+            continue;
+        };
+        let Some(message) = entry["MESSAGE"].as_str() else {
+            // A binary or omitted message invalidates only this unit's prefix.
+            tails.remove(name);
+            unresolved.push(name.to_owned());
+            continue;
+        };
+        let mut line = String::new();
+        if let Some(micros) =
+            entry["__REALTIME_TIMESTAMP"].as_str().and_then(|s| s.parse::<u64>().ok())
+        {
+            let t = micros / 1_000_000;
+            line.push_str(&format!("{:02}:{:02}:{:02}Z ", t / 3600 % 24, t / 60 % 60, t % 60));
+        }
+        if let Some(id) = entry["SYSLOG_IDENTIFIER"].as_str().or_else(|| entry["_COMM"].as_str()) {
+            line.push_str(id);
+            if let Some(pid) = entry["_PID"].as_str() {
+                line.push_str(&format!("[{pid}]"));
+            }
+            line.push_str(": ");
+        }
+        line.push_str(message);
+        let line = line.replace(char::is_control, " ");
+        tails.entry(name.to_owned()).or_default().push(line);
     }
+    // A short combined response contains the complete history. At the
+    // global cap a busy neighbour can hide a quiet unit's earlier records.
+    for &name in names {
+        let tail = tails.entry(name.to_owned()).or_default();
+        if tail.len() >= LOG_LINES {
+            tail.drain(..tail.len() - LOG_LINES);
+        } else if incomplete || count >= budget || unresolved.iter().any(|n| n == name) {
+            tails.remove(name);
+        }
+    }
+    tails
+}
+
+fn read_tails(
+    names: &[&str],
+    user: bool,
+    redact: bool,
+    run: &impl Fn(&[&str], bool, usize, bool, Duration) -> Option<Vec<u8>>,
+) -> Tails {
+    let deadline = Instant::now() + JOURNAL_TIMEOUT;
+    let mut tails = Tails::new();
+    if names.len() > 1 {
+        let budget = names.len() * LOG_LINES * 4;
+        if let Some(bytes) =
+            run(names, user, budget, true, deadline.saturating_duration_since(Instant::now()))
+        {
+            tails = route_journal(&bytes, names, user, budget);
+        }
+    }
+    for &name in names {
+        if tails.contains_key(name) {
+            continue;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        if let Some(bytes) = run(&[name], user, LOG_LINES, false, left) {
+            tails.insert(name.to_string(), short_lines(&bytes));
+        }
+    }
+    for tail in tails.values_mut() {
+        *tail = redact_lines(std::mem::take(tail), redact)
+            .into_iter()
+            .map(|line| crate::format::truncate_fit(&line, LOG_LINE_MAX))
+            .collect();
+    }
+    tails
 }
 
 /// A `short-iso` journal line without its second field, the hostname: every
@@ -277,19 +398,39 @@ pub fn attach_logs(
     cache: &mut LogCache,
     read: &impl Fn(&str, bool) -> Vec<String>,
 ) {
-    for unit in units.iter_mut().filter(|u| u.state != UnitState::Ok).take(LOG_UNITS) {
-        let key = LogCache::key(unit);
-        unit.log_tail = match cache.0.get(&unit.key()) {
-            Some((k, tail)) if *k == key => tail.clone(),
-            _ => {
-                let tail = read(&unit.name, unit.user);
-                cache.0.insert(unit.key(), (key, tail.clone()));
-                tail
+    attach_batches(units, cache, &|names, user| {
+        names.iter().map(|&name| (name.to_owned(), read(name, user))).collect()
+    });
+}
+
+fn attach_batches(
+    units: &mut [UnitHealth],
+    cache: &mut LogCache,
+    read: &impl Fn(&[&str], bool) -> Tails,
+) {
+    for user in [false, true] {
+        let missing: Vec<_> = units
+            .iter()
+            .filter(|u| u.state != UnitState::Ok)
+            .take(LOG_UNITS)
+            .filter(|u| {
+                u.user == user
+                    && !cache.0.get(&u.key()).is_some_and(|(key, _)| *key == LogCache::key(u))
+            })
+            .map(|u| u.name.as_str())
+            .collect();
+        if missing.is_empty() {
+            continue;
+        }
+        let mut tails = read(&missing, user);
+        for unit in units.iter().filter(|u| u.user == user) {
+            if let Some(tail) = tails.remove(&unit.name) {
+                cache.0.insert(unit.key(), (LogCache::key(unit), tail));
             }
-        };
+        }
     }
-    let names: std::collections::HashSet<String> = units.iter().map(|u| u.key()).collect();
-    cache.0.retain(|name, _| names.contains(name));
+    attach_cached_logs(units, cache);
+    cache.prune(units);
 }
 
 /// Fill the log tails that the cache already holds for the units' current
@@ -316,6 +457,14 @@ pub fn attach_cached_logs(units: &mut [UnitHealth], cache: &LogCache) -> bool {
 pub struct LogCache(std::collections::HashMap<String, (String, Vec<String>)>);
 
 impl LogCache {
+    fn prune(&mut self, units: &[UnitHealth]) {
+        if self.0.is_empty() {
+            return;
+        }
+        let live: std::collections::HashSet<_> = units.iter().map(UnitHealth::key).collect();
+        self.0.retain(|key, _| live.contains(key));
+    }
+
     fn key(u: &UnitHealth) -> String {
         format!("{}|{}|{}|{}|{:?}", u.restarts, u.active, u.sub, u.result, u.exit_status)
     }
@@ -535,15 +684,26 @@ pub struct UnitWatcher {
 impl UnitWatcher {
     pub fn spawn(settings: UnitSettings) -> UnitWatcher {
         let redact = settings.redact;
-        Self::spawn_with(settings, query_systemctl, move |unit: &str, user: bool| {
-            redact_lines(read_log(unit, LOG_LINES, user), redact)
+        Self::spawn_batched(settings, query_systemctl, move |names, user| {
+            read_tails(names, user, redact, &journal)
         })
     }
 
+    #[cfg(test)]
     fn spawn_with(
         settings: UnitSettings,
         query: impl Fn(bool) -> Result<String, String> + Send + 'static,
         logs: impl Fn(&str, bool) -> Vec<String> + Send + 'static,
+    ) -> UnitWatcher {
+        Self::spawn_batched(settings, query, move |names, user| {
+            names.iter().map(|&name| (name.to_owned(), logs(name, user))).collect()
+        })
+    }
+
+    fn spawn_batched(
+        settings: UnitSettings,
+        query: impl Fn(bool) -> Result<String, String> + Send + 'static,
+        logs: impl Fn(&[&str], bool) -> Tails + Send + 'static,
     ) -> UnitWatcher {
         let shared = std::sync::Arc::new(Shared::default());
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
@@ -602,7 +762,9 @@ impl UnitWatcher {
                         // known; then the journals that changed, if any.
                         if attach_cached_logs(&mut units, &cache) {
                             publish(Ok(units.clone()), false);
-                            attach_logs(&mut units, &mut cache, &logs);
+                            attach_batches(&mut units, &mut cache, &logs);
+                        } else {
+                            cache.prune(&units);
                         }
                         publish(Ok(units), true);
                     }
@@ -863,6 +1025,99 @@ ExecMainStatus=2\n";
         );
         assert_eq!(detail(&units, "failed", "u7"), "", "no tail was read for it");
         assert_eq!(detail(&units, "crashloop", ""), "", "nothing crash-looping");
+    }
+
+    #[test]
+    fn journal_batches_are_scoped_and_only_changed_units_are_requested() {
+        let unit = |name: &str, user| UnitHealth {
+            name: name.into(),
+            user,
+            state: UnitState::Failed,
+            ..Default::default()
+        };
+        let mut units = vec![
+            unit("a.service", false),
+            unit("b.service", false),
+            unit("a.service", true),
+            unit("c.service", true),
+        ];
+        let requests = std::cell::RefCell::new(Vec::new());
+        let run = |names: &[&str], user: bool, _: usize, json: bool, timeout: Duration| {
+            assert!(timeout <= JOURNAL_TIMEOUT);
+            requests.borrow_mut().push((user, names.len(), json));
+            if !json {
+                return Some(b"retry token=secret".to_vec());
+            }
+            let field = if user { "USER_UNIT" } else { "_SYSTEMD_UNIT" };
+            let mut bytes = Vec::new();
+            for name in names {
+                let entry = serde_json::json!({
+                    (field): name,
+                    "MESSAGE": format!("scope {user} password=secret")
+                });
+                serde_json::to_writer(&mut bytes, &entry).unwrap();
+                bytes.push(b'\n');
+            }
+            Some(bytes)
+        };
+        let read = |names: &[&str], user| read_tails(names, user, true, &run);
+        let mut cache = LogCache::default();
+        attach_batches(&mut units, &mut cache, &read);
+        assert_eq!(*requests.borrow(), [(false, 2, true), (true, 2, true)]);
+        for u in &units {
+            assert!(u.log_tail[0].contains(&format!("scope {}", u.user)));
+            assert!(!u.log_tail[0].contains("secret"));
+        }
+        attach_batches(&mut units, &mut cache, &read);
+        assert_eq!(requests.borrow().len(), 2);
+        units[0].restarts += 1;
+        attach_batches(&mut units, &mut cache, &read);
+        assert_eq!(requests.borrow()[2], (false, 1, false));
+        assert!(!units[0].log_tail[0].contains("secret"));
+    }
+
+    #[test]
+    fn binary_journal_message_retries_only_its_own_unit() {
+        let run = |names: &[&str], _: bool, _: usize, json: bool, _: Duration| {
+            if json {
+                return Some(
+                    br#"{"_SYSTEMD_UNIT":"a","MESSAGE":"ready"}
+{"_SYSTEMD_UNIT":"b","MESSAGE":[0,1]}"#
+                        .to_vec(),
+                );
+            }
+            assert_eq!(names, ["b"]);
+            Some(b"binary".to_vec())
+        };
+        let tails = read_tails(&["a", "b"], false, false, &run);
+        assert_eq!(tails["a"], ["ready"]);
+        assert_eq!(tails["b"], ["binary"]);
+    }
+
+    #[test]
+    fn a_noisy_unit_only_requires_a_fallback_for_the_quiet_neighbour() {
+        let requests = std::cell::Cell::new(0);
+        let tails = read_tails(&["noisy", "quiet"], false, false, &|names, _, n, json, _| {
+            requests.set(requests.get() + 1);
+            if json {
+                return Some(
+                    (0..n)
+                        .map(|i| {
+                            serde_json::json!({"UNIT":"noisy","MESSAGE":i.to_string()}).to_string()
+                                + "\n"
+                        })
+                        .collect::<String>()
+                        .into_bytes(),
+                );
+            }
+            assert_eq!(names, ["quiet"]);
+            Some(b"older failure".to_vec())
+        });
+        assert_eq!(requests.get(), 2);
+        assert_eq!(tails["quiet"], ["older failure"]);
+        assert_eq!(tails["noisy"].len(), LOG_LINES);
+        assert_eq!(tails["noisy"][0], (7 * LOG_LINES).to_string());
+        assert_eq!(tails["noisy"].last().unwrap(), &(8 * LOG_LINES - 1).to_string());
     }
 
     #[test]

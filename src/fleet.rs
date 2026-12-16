@@ -25,7 +25,7 @@ pub struct FleetHost {
     /// `MetricSource::select_host` takes. The table may be sorted otherwise.
     pub index: usize,
     /// The most recent frame, or a default one if none has arrived yet.
-    pub snapshot: Snapshot,
+    pub snapshot: crate::metrics::SharedSnapshot,
     /// Why this host has no current numbers, when it has none.
     pub error: Option<String>,
     /// No frame has ever arrived: the first one is still in flight, or the
@@ -64,7 +64,7 @@ impl FleetHost {
 struct Host {
     target: String,
     source: Box<dyn MetricSource>,
-    latest: Snapshot,
+    latest: crate::metrics::SharedSnapshot,
     seen: bool,
 }
 
@@ -95,7 +95,7 @@ impl FleetSource {
                 .map(|(target, source)| Host {
                     target,
                     source,
-                    latest: Snapshot::default(),
+                    latest: Default::default(),
                     seen: false,
                 })
                 .collect(),
@@ -119,9 +119,9 @@ impl FleetSource {
     /// point of the fleet table is to see the machine that is in trouble
     /// *before* you have selected it, and a row that only updates while it is
     /// highlighted would show the fleet as it was whenever you last looked.
-    fn poll(&mut self, dt: Duration) -> Snapshot {
+    fn poll(&mut self, dt: Duration) -> crate::metrics::SharedSnapshot {
         for host in &mut self.hosts {
-            let snap = host.source.snapshot(dt);
+            let snap = host.source.shared_snapshot(dt);
             // A source with nothing yet hands back a default frame; taking it
             // would draw a machine idling at zero rather than one not yet
             // heard from.
@@ -154,6 +154,10 @@ impl Host {
 
 impl MetricSource for FleetSource {
     fn snapshot(&mut self, dt: Duration) -> Snapshot {
+        self.poll(dt).into_owned()
+    }
+
+    fn shared_snapshot(&mut self, dt: Duration) -> crate::metrics::SharedSnapshot {
         self.poll(dt)
     }
 
@@ -666,7 +670,8 @@ mod tests {
             snapshot: Snapshot {
                 cpu: CpuSample { per_core: vec![cpu], freq_mhz: vec![] },
                 ..Default::default()
-            },
+            }
+            .into(),
             error: (!live).then(|| "down".to_string()),
             waiting: false,
         }

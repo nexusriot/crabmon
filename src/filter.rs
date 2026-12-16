@@ -202,6 +202,17 @@ impl Filter {
     pub fn needs_ports(&self) -> bool {
         self.expr.as_ref().is_some_and(|e| e.any_term(&|t| matches!(t, Term::Port(_))))
     }
+
+    /// A negated or disjunctive term still depends on its collector.
+    pub(crate) fn uses_cached_scan(&self, snap: &crate::Snapshot) -> bool {
+        self.expr.as_ref().is_some_and(|e| {
+            e.any_term(&|t| match t {
+                Term::Fds(..) | Term::FdPercent(..) => snap.fds_age_ms.unwrap_or(0) > 0,
+                Term::Pss(..) | Term::Uss(..) | Term::Swap(..) => snap.pss_age_ms.unwrap_or(0) > 0,
+                _ => false,
+            })
+        })
+    }
 }
 
 fn split_cmp(s: &str) -> Option<(&str, Cmp, &str)> {

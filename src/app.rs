@@ -134,7 +134,7 @@ pub struct App {
     pub cfg: Config,
     pub theme: Theme,
     pub source: Box<dyn MetricSource>,
-    pub snap: Snapshot,
+    pub snap: crate::metrics::SharedSnapshot,
 
     /// Tree metadata, positionally aligned with `rows()` when tree view is on.
     pub tree_rows: Vec<TreeRow>,
@@ -340,7 +340,7 @@ pub struct App {
 impl App {
     pub fn new(cfg: Config, mut source: Box<dyn MetricSource>) -> Self {
         let theme = Theme::preset(&cfg.theme).unwrap_or_default().with_overrides(&cfg.colors);
-        let snap = source.snapshot(Duration::from_secs(0));
+        let snap = source.shared_snapshot(Duration::ZERO);
         let hist = || History::new(cfg.history_len);
         let mut app = App {
             events: crate::events::Timeline::default(),
@@ -484,7 +484,7 @@ impl App {
     pub fn tick(&mut self) {
         self.poll_timeline_scan();
         let dt = self.last_refresh.elapsed();
-        let next = self.source.snapshot(dt);
+        let next = self.source.shared_snapshot(dt);
         // Compare against the preceding sample, not mere PID membership:
         // the kernel may recycle a number without an empty intervening frame.
         let identities: HashMap<_, _> = self
@@ -526,7 +526,9 @@ impl App {
 
         // Into the frame that will be recorded, and so into every replay
         // of it. The timeline already has them, and lists each once.
-        self.snap.notes.append(&mut self.pending_notes);
+        if !self.pending_notes.is_empty() {
+            self.snap.notes.append(&mut self.pending_notes);
+        }
         self.record_history();
         self.alerts.muted = self.muted.clone();
         let host = self.fleet_target().unwrap_or_default();
@@ -920,7 +922,7 @@ impl App {
             }
         }
         self.source.select_host(host.index);
-        self.snap = self.source.peek().unwrap_or_else(|| host.snapshot.clone());
+        self.snap = self.source.peek().map(Into::into).unwrap_or_else(|| host.snapshot.clone());
         self.reset_histories();
         self.selected = 0;
         self.selected_pid = None;
@@ -1988,7 +1990,7 @@ impl App {
         // `peek`, not `snapshot`: snapshot would advance past the frame just
         // sought, so every step forward would move two frames.
         if let Some(snap) = self.source.peek() {
-            self.snap = snap;
+            self.snap = snap.into();
             let host = self.fleet_target().unwrap_or_default();
             self.events.observe(&host, &self.snap);
             self.rebuild_view();

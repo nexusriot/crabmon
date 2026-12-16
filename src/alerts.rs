@@ -415,6 +415,7 @@ pub struct ActiveAlert {
 
 #[derive(Debug, Clone, Default)]
 struct Tracked {
+    last_active: Option<ActiveAlert>,
     /// Monotonic seconds at which the condition first held.
     over_since: Option<u64>,
     fired: bool,
@@ -553,6 +554,22 @@ impl AlertEngine {
         self.observe_trends(snap);
         let hosts = [self.host.as_str(), snap.host.hostname.as_str()];
         for (i, rule) in self.rules.iter().enumerate() {
+            let query = self.queries.get(i).and_then(|q| q.as_ref());
+            if cached_input(rule, snap, query) {
+                // Keep the displayed alarm, but never page, resolve or advance
+                // a hold on the strength of the previous sweep.
+                if let Some(mut held) = self.state[i].last_active.clone() {
+                    held.silenced = crate::silence::covering(
+                        &self.windows,
+                        &self.muted,
+                        &rule.name,
+                        &hosts,
+                        at_unix,
+                    );
+                    active.push(held);
+                }
+                continue;
+            }
             let Some((value, unit)) = measure(
                 rule,
                 snap,
@@ -578,6 +595,7 @@ impl AlertEngine {
                 st.over_since = None;
             }
             if !held {
+                st.last_active = None;
                 // Recovering is a transition worth reporting: an alert that
                 // only ever says "started" leaves you guessing when it ended.
                 if std::mem::take(&mut st.fired) {
@@ -721,6 +739,9 @@ impl AlertEngine {
                 threshold: rule.threshold,
                 silenced,
             });
+            if rule.kind == AlertKind::Fd || query.is_some() {
+                st.last_active = active.last().cloned();
+            }
         }
         for call in calls {
             if !call.command.is_empty() {
@@ -1477,6 +1498,11 @@ impl TrendTracker {
     }
 }
 
+fn cached_input(rule: &AlertRule, snap: &Snapshot, query: Option<&filter::Filter>) -> bool {
+    (rule.kind == AlertKind::Fd && snap.fds_age_ms.unwrap_or(0) > 0)
+        || query.is_some_and(|q| q.uses_cached_scan(snap))
+}
+
 /// The measured value for a rule plus the unit used in its message.
 ///
 /// `query` is the pre-parsed filter for `proc` rules, and `None` for every
@@ -1487,6 +1513,9 @@ fn measure(
     query: Option<&filter::Filter>,
     trends: Option<&TrendTracker>,
 ) -> Option<(f64, &'static str)> {
+    if cached_input(rule, snap, query) {
+        return None;
+    }
     let v = match rule.kind {
         AlertKind::Cpu => snap.cpu.avg(),
         AlertKind::Mem => snap.mem.ratio() * 100.0,
@@ -2984,6 +3013,52 @@ mod tests {
         let active = lower.evaluate(&snap, 0);
         assert_eq!(active.len(), 1);
         assert!(active[0].message.contains("B/s"), "{}", active[0].message);
+    }
+
+    #[test]
+    fn cached_sweeps_neither_trigger_nor_clear_alerts() {
+        let mut r = rule("fds", AlertKind::Fd, 80.0, 1);
+        r.command = "fire".into();
+        let mut engine = AlertEngine::new(vec![r]);
+        let mut snap = Snapshot {
+            procs: vec![ProcRow { fds: Some(90), fd_limit: Some(100), ..Default::default() }],
+            ..Default::default()
+        };
+        assert!(engine.evaluate(&snap, 0).is_empty());
+        snap.fds_age_ms = Some(2000);
+        assert!(engine.evaluate(&snap, 2).is_empty());
+        assert_eq!(engine.states(&snap)[0].value, None);
+        snap.fds_age_ms = Some(0);
+        assert_eq!(engine.evaluate(&snap, 3).len(), 1);
+        assert_eq!(commands_of(&mut engine), ["fire"]);
+        snap.procs[0].fds = Some(0);
+        snap.fds_age_ms = Some(100);
+        assert_eq!(engine.evaluate(&snap, 4).len(), 1);
+        assert!(commands_of(&mut engine).is_empty());
+        snap.fds_age_ms = Some(0);
+        assert!(engine.evaluate(&snap, 5).is_empty());
+    }
+
+    #[test]
+    fn cached_memory_filters_do_not_count_as_observations() {
+        for query in ["pss>1", "uss>1", "swap>1"] {
+            let mut r = rule("memory", AlertKind::Proc, 1., 0);
+            r.query = query.into();
+            let mut engine = AlertEngine::new(vec![r]);
+            let mut snap = Snapshot {
+                pss_age_ms: Some(10),
+                procs: vec![ProcRow {
+                    pss: Some(10),
+                    uss: Some(10),
+                    swap: Some(10),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            assert!(engine.evaluate(&snap, 0).is_empty());
+            snap.pss_age_ms = Some(0);
+            assert_eq!(engine.evaluate(&snap, 1).len(), 1);
+        }
     }
 
     #[test]

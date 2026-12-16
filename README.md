@@ -1055,12 +1055,20 @@ scrapes, the next scrape uses the latest measurement and the longest gap
 between measurements. The worker carries forward up to 1,024 recent notes.
 Older notes can be dropped if a scraper stops for an extended period.
 
+For expensive Linux scans, set `[procs]` options `fds_interval_ms` and
+`pss_interval_ms` independently. Each enabled scan runs on the first sample
+at or after its deadline. New processes wait for the next scan. JSON fields
+`fds_age_ms` and `pss_age_ms` are zero on fresh samples and positive on reuse.
+Alerts using cached fields keep their previous state until all required scans
+are fresh together. Use matching intervals for rules combining both scans.
+
 Set `collector_metrics = true` under `[serve]` to expose collector health.
 The following series use a fixed `collector` label and the fleet's existing
 `host` label when applicable.
 
 | Series | Meaning |
 | --- | --- |
+| `crabmon_collector_scan_age_seconds` | Age of the enabled FD or PSS scan at sample time |
 | `crabmon_collector_available` | 1 when available, 0 otherwise |
 | `crabmon_collector_duration_seconds` | Time spent in the last collection attempt |
 | `crabmon_collector_last_success_timestamp_seconds` | Last successful Unix timestamp, absent until the first success |
@@ -1190,6 +1198,9 @@ kernel = true               # OOM kills, segfaults, oopses and block-IO
 # for. Names: mark pid user state cpu trend wait iowait mem pss swap growth majflt net virt
 # thr ni fd disk time ports name. COMMAND is always drawn last, and unknown names are ignored.
 columns = []
+# Minimum time between enabled scans. Zero scans on every sample.
+pss_interval_ms = 0
+fds_interval_ms = 0
 pss = false                 # read /proc/<pid>/smaps_rollup for proportional
                             # and unique memory: adds the PSS column and the
                             # pss> and uss> filters, and a SWAP column. One

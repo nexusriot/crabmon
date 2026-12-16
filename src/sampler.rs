@@ -17,12 +17,12 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use crate::health::Collector;
-use crate::metrics::{MetricSource, Snapshot};
+use crate::metrics::{MetricSource, SharedSnapshot, Snapshot};
 
 struct Update {
     health: Collector,
     measured: bool,
-    snap: Snapshot,
+    snap: SharedSnapshot,
     label: Option<String>,
     /// Why the inner source could not sample, when it could not. Carried
     /// alongside the label because the worker is the only thing that can ask
@@ -45,10 +45,12 @@ impl Update {
         newer.deliveries += self.deliveries;
         if newer.id.is_some() && newer.id == self.id {
             newer.measured |= self.measured;
-            newer.snap.notes = std::mem::take(&mut self.snap.notes);
+            std::mem::swap(&mut newer.snap, &mut self.snap);
         } else {
             newer.health.losses.skipped_frames += u64::from(self.measured);
-            newer.health.losses.dropped_notes += carry_notes(&mut newer.snap, &mut self.snap);
+            if !self.snap.notes.is_empty() && self.measured {
+                newer.health.losses.dropped_notes += carry_notes(&mut newer.snap, &mut self.snap);
+            }
         }
         // Return the old process table to be dropped outside the lock.
         std::mem::replace(self, newer)
@@ -81,7 +83,7 @@ pub struct ThreadedSource {
     health: Collector,
     requests: Sender<()>,
     updates: Arc<Mutex<Option<Update>>>,
-    latest: Snapshot,
+    latest: SharedSnapshot,
     label: Option<String>,
     error: Option<String>,
     /// A sample has been asked for and has not come back.
@@ -134,7 +136,7 @@ impl ThreadedSource {
 
     fn start(mut inner: Box<dyn MetricSource + Send>, cadence: Option<Duration>) -> ThreadedSource {
         let start = Instant::now();
-        let first = inner.snapshot(Duration::ZERO);
+        let first = inner.shared_snapshot(Duration::ZERO);
         let label = inner.label();
         let error = inner.error();
         let inner_id = inner.frame_id();
@@ -169,7 +171,7 @@ impl ThreadedSource {
                     None => return,
                 };
                 last = Instant::now();
-                let mut snap = inner.snapshot(dt);
+                let snap = inner.shared_snapshot(dt);
                 let label = inner.label();
                 let error = inner.error();
                 let id = inner.frame_id();
@@ -184,7 +186,6 @@ impl ThreadedSource {
                     // the slot. Never forward already delivered annotations.
                     observation.duration = last.elapsed();
                     observation.available = error.is_none() && observation.last_success.is_some();
-                    snap.notes.clear();
                 }
                 last_id = id;
                 let update = Update {
@@ -257,7 +258,9 @@ impl ThreadedSource {
         }
         if !self.handed_out {
             self.health.losses.skipped_frames += u64::from(self.inner_id != Some(0));
-            self.health.losses.dropped_notes += carry_notes(&mut update.snap, &mut self.latest);
+            if !self.latest.notes.is_empty() {
+                self.health.losses.dropped_notes += carry_notes(&mut update.snap, &mut self.latest);
+            }
         }
         self.handed_out = false;
         self.latest = update.snap;
@@ -291,7 +294,11 @@ impl ThreadedSource {
 }
 
 impl MetricSource for ThreadedSource {
-    fn snapshot(&mut self, _dt: Duration) -> Snapshot {
+    fn snapshot(&mut self, dt: Duration) -> Snapshot {
+        self.shared_snapshot(dt).into_owned()
+    }
+
+    fn shared_snapshot(&mut self, _dt: Duration) -> SharedSnapshot {
         self.drain();
         // One outstanding request at a time: asking again while the worker is
         // still busy would queue work it can never catch up on.
@@ -402,7 +409,8 @@ mod wrapper_tests {
                 taken_at_unix: id,
                 notes: vec![crate::notes::Note { at_unix: id, text: id.to_string() }],
                 ..Default::default()
-            },
+            }
+            .into(),
             label: None,
             error: None,
             id: Some(id),
@@ -460,6 +468,29 @@ mod wrapper_tests {
     /// A scraper that calls once a minute must still be handed a frame
     /// sampled on the source's own cadence, not the one its previous call
     /// asked for a minute ago.
+    #[test]
+    fn fleet_and_worker_share_until_a_consumer_mutates_the_frame() {
+        struct Fixed;
+        impl MetricSource for Fixed {
+            fn snapshot(&mut self, _: Duration) -> Snapshot {
+                Snapshot { taken_at_unix: 1, procs: vec![Default::default()], ..Default::default() }
+            }
+            fn frame_id(&self) -> Option<u64> {
+                Some(1)
+            }
+        }
+        let worker = ThreadedSource::new(Box::new(Fixed));
+        let ptr = worker.latest.procs.as_ptr();
+        let mut fleet = crate::fleet::FleetSource::new(vec![("a".into(), Box::new(worker))]);
+        let mut selected = fleet.shared_snapshot(Duration::ZERO);
+        assert_eq!(selected.procs.as_ptr(), ptr);
+        assert_eq!(fleet.fleet()[0].snapshot.procs.as_ptr(), ptr);
+        let id = fleet.frame_id();
+        selected.notes.push(crate::notes::Note { at_unix: 1, text: "only here".into() });
+        assert!(fleet.shared_snapshot(Duration::ZERO).notes.is_empty());
+        assert_eq!(fleet.frame_id(), id);
+    }
+
     #[test]
     fn a_free_running_worker_samples_without_being_asked() {
         struct Counting(u64);

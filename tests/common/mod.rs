@@ -75,6 +75,8 @@ pub fn proc_row(pid: u32, ppid: Option<u32>, name: &str, cpu: f32, mem: u64) -> 
 /// A representative host: 4 cores, 16 GiB, a few processes, one of each panel.
 pub fn snapshot() -> Snapshot {
     Snapshot {
+        fds_age_ms: None,
+        pss_age_ms: None,
         host: HostInfo {
             hostname: "testbox".into(),
             os: "Debian 12".into(),

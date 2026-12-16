@@ -424,10 +424,46 @@ pub fn group_sensors(sensors: &[Sensor]) -> Vec<SensorGroup> {
     out
 }
 
+/// Cheap to pass between the SSH reader, sampler, fleet and UI. A consumer
+/// editing a frame (for example to annotate it) gets a private copy.
+#[derive(Clone, Debug, Default)]
+pub struct SharedSnapshot(std::sync::Arc<Snapshot>);
+
+impl From<Snapshot> for SharedSnapshot {
+    fn from(snap: Snapshot) -> Self {
+        Self(std::sync::Arc::new(snap))
+    }
+}
+
+impl std::ops::Deref for SharedSnapshot {
+    type Target = Snapshot;
+    fn deref(&self) -> &Snapshot {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SharedSnapshot {
+    fn deref_mut(&mut self) -> &mut Snapshot {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl SharedSnapshot {
+    pub fn into_owned(self) -> Snapshot {
+        std::sync::Arc::unwrap_or_clone(self.0)
+    }
+}
+
 /// One complete poll of the host. The UI renders only from this.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Snapshot {
+    /// Age at sample time. Zero means measured on this tick. Legacy frames
+    /// omit these fields and keep their original every-tick semantics.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fds_age_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pss_age_ms: Option<u64>,
     pub host: HostInfo,
     pub cpu: CpuSample,
     pub mem: MemSample,
@@ -495,6 +531,8 @@ impl Snapshot {
     /// of discarded command lines and retaining their row capacity in a ring.
     pub(crate) fn with_procs(&self, procs: Vec<ProcRow>) -> Self {
         Self {
+            fds_age_ms: self.fds_age_ms,
+            pss_age_ms: self.pss_age_ms,
             host: self.host.clone(),
             cpu: self.cpu.clone(),
             mem: self.mem.clone(),
@@ -617,6 +655,11 @@ impl Snapshot {
 /// the real host, `ReplaySource` for a recording, `RemoteSource` for another
 /// machine, and by fixtures in the test-suite.
 pub trait MetricSource {
+    /// Sources that retain the last good measurement can share it with readers.
+    fn shared_snapshot(&mut self, dt: std::time::Duration) -> SharedSnapshot {
+        self.snapshot(dt).into()
+    }
+
     /// Losses since the sampler's previous poll, before worker coalescing.
     fn take_losses(&mut self) -> crate::health::Losses {
         Default::default()

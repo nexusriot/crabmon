@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
-use crate::metrics::{MetricSource, Snapshot};
+use crate::metrics::{MetricSource, SharedSnapshot, Snapshot};
 
 /// Whether a `--remote-command` asks crabmon to stream: `--stream` as a word
 /// of its own, `/opt/bin/crabmon --stream --refresh 1000`.
@@ -103,7 +103,7 @@ pub struct RemoteSource {
     /// out again whenever the far end stalls, and a caller that cannot tell
     /// the two apart charts an outage as flat, real-looking measurement.
     frames: u64,
-    last_good: Option<Snapshot>,
+    last_good: Option<SharedSnapshot>,
     pub last_error: Option<String>,
 }
 
@@ -118,7 +118,7 @@ pub fn wait_with_timeout(
     wait_limited(child, timeout, frame::DEFAULT_MAX_FRAME_BYTES)
 }
 
-fn wait_limited(
+pub(crate) fn wait_limited(
     mut child: Child,
     timeout: Duration,
     limit: usize,
@@ -421,7 +421,11 @@ impl MetricSource for RemoteSource {
         std::mem::take(&mut self.losses)
     }
 
-    fn snapshot(&mut self, _dt: Duration) -> Snapshot {
+    fn snapshot(&mut self, dt: Duration) -> Snapshot {
+        self.shared_snapshot(dt).into_owned()
+    }
+
+    fn shared_snapshot(&mut self, _dt: Duration) -> SharedSnapshot {
         if self.stream_wanted {
             if self.stream.is_none() {
                 // Back off between attempts. An unreachable host fails in
@@ -441,6 +445,7 @@ impl MetricSource for RemoteSource {
             if let Some(snap) = self.drain_stream() {
                 self.last_error = None;
                 self.frames = self.frames.wrapping_add(1);
+                let snap = SharedSnapshot::from(snap);
                 self.last_good = Some(snap.clone());
                 return snap;
             }
@@ -465,6 +470,7 @@ impl MetricSource for RemoteSource {
             Ok(snap) => {
                 self.last_error = None;
                 self.frames = self.frames.wrapping_add(1);
+                let snap = SharedSnapshot::from(snap);
                 self.last_good = Some(snap.clone());
                 snap
             }
@@ -641,7 +647,7 @@ mod tests {
     #[test]
     fn a_held_frame_is_not_reported_as_a_new_sample() {
         let mut src = RemoteSource::new("nonexistent.invalid", None, vec![]);
-        src.last_good = Some(Snapshot { taken_at_unix: 99, ..Default::default() });
+        src.last_good = Some(Snapshot { taken_at_unix: 99, ..Default::default() }.into());
         let before = src.frame_id();
         for _ in 0..3 {
             src.snapshot(Duration::ZERO);
@@ -652,7 +658,7 @@ mod tests {
     #[test]
     fn a_failed_fetch_holds_the_previous_frame_instead_of_blanking_the_ui() {
         let mut src = RemoteSource::new("nonexistent.invalid", None, vec![]);
-        src.last_good = Some(Snapshot { taken_at_unix: 99, ..Default::default() });
+        src.last_good = Some(Snapshot { taken_at_unix: 99, ..Default::default() }.into());
         let snap = src.snapshot(Duration::ZERO);
         assert_eq!(snap.taken_at_unix, 99, "the stale frame is kept");
         assert!(src.last_error.is_some());
@@ -733,7 +739,7 @@ mod tests {
     #[test]
     fn a_broken_stream_holds_the_last_frame_instead_of_running_the_stream_command_once() {
         let mut src = RemoteSource::streaming("nonexistent.invalid", 800, vec![]);
-        src.last_good = Some(Snapshot { taken_at_unix: 77, ..Default::default() });
+        src.last_good = Some(Snapshot { taken_at_unix: 77, ..Default::default() }.into());
 
         let (tx, rx) = mpsc::channel();
         tx.send(Err("ssh: Permission denied (publickey)".to_string())).unwrap();
@@ -839,6 +845,30 @@ mod tests {
         drop(rx);
         finished.recv_timeout(Duration::from_secs(3)).expect("reader stuck after source drop");
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn cached_frames_share_process_storage_but_not_annotation_edits() {
+        let mut src = RemoteSource::streaming("host", 800, vec![]);
+        let (tx, rx) = frame_channel();
+        tx.send(Ok(Snapshot {
+            taken_at_unix: 1,
+            procs: vec![Default::default()],
+            ..Default::default()
+        }))
+        .unwrap();
+        let child = Command::new("true").spawn().unwrap();
+        src.stream = Some(Stream { child, frames: rx });
+        let mut first = src.shared_snapshot(Duration::ZERO);
+        let id = src.frame_id();
+        let second = src.shared_snapshot(Duration::ZERO);
+        assert_eq!(first.procs.as_ptr(), second.procs.as_ptr());
+        first.notes.push(crate::notes::Note { at_unix: 1, text: "private".into() });
+        assert!(second.notes.is_empty());
+        let third = src.shared_snapshot(Duration::ZERO);
+        assert_eq!(third.procs.as_ptr(), second.procs.as_ptr());
+        assert!(third.notes.is_empty());
+        assert_eq!(src.frame_id(), id);
     }
 
     #[test]

@@ -213,6 +213,9 @@ pub struct ProcsConfig {
     /// process, not only the visible rows, because a filter that only saw the
     /// rows already on screen would be a filter over the wrong set.
     pub fds: bool,
+    /// Minimum time between full sweeps. Zero follows the sample cadence.
+    pub fds_interval_ms: u64,
+    pub pss_interval_ms: u64,
     /// Read each process's proportional and unique memory from
     /// `/proc/<pid>/smaps_rollup`, which adds the PSS column and makes
     /// `pss>` filters work. Off by default for the same reason `fds` is: one
@@ -261,6 +264,8 @@ impl Default for ProcsConfig {
             columns: Vec::new(),
             ports: false,
             fds: false,
+            fds_interval_ms: 0,
+            pss_interval_ms: 0,
             pss: false,
             net: false,
             pin_marker: true,

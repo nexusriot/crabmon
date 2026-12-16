@@ -205,7 +205,8 @@ mod tests {
             snapshot: Snapshot {
                 host: HostInfo { uptime_secs: up, ..Default::default() },
                 ..Default::default()
-            },
+            }
+            .into(),
             error: error.map(String::from),
             waiting,
         }
