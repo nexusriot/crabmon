@@ -1859,10 +1859,11 @@ impl App {
     /// from its first frame meanwhile.
     pub fn scan_replay(&mut self, path: PathBuf) {
         let rules = self.cfg.alerts.clone();
+        let limit = self.cfg.max_frame_bytes;
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned =
             std::thread::Builder::new().name("crabmon-timeline".into()).spawn(move || {
-                let _ = tx.send(crate::record::scan_timeline(&path, rules));
+                let _ = tx.send(crate::record::scan_timeline_with_limit(&path, rules, limit));
             });
         if spawned.is_ok() {
             self.timeline_scan = Some(rx);

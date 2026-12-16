@@ -27,6 +27,7 @@ const RELIST_EVERY: Duration = Duration::from_secs(5);
 pub const MIN_REFRESH: Duration = Duration::from_millis(200);
 
 pub struct SysinfoSource {
+    health: Option<BTreeMap<&'static str, crate::health::Collector>>,
     sys: System,
     /// `None` where the platform cannot list them; everything else still works.
     networks: Option<Networks>,
@@ -282,6 +283,7 @@ impl SysinfoSource {
             sys,
             networks,
             disks,
+            health: None,
             components,
             users,
             last_relist: Instant::now(),
@@ -369,6 +371,26 @@ impl SysinfoSource {
         self
     }
 
+    pub fn enable_health(&mut self) {
+        self.health.get_or_insert_with(BTreeMap::new);
+    }
+
+    pub fn collectors(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, crate::health::Collector)> + '_ {
+        self.health.iter().flatten().map(|(&key, &collector)| (key, collector))
+    }
+
+    fn start_timer(&self) -> Option<Instant> {
+        self.health.as_ref().map(|_| Instant::now())
+    }
+
+    fn observe(&mut self, key: &'static str, start: Option<Instant>, available: bool) {
+        if let (Some(health), Some(start)) = (&mut self.health, start) {
+            health.entry(key).or_default().observe(start.elapsed(), available);
+        }
+    }
+
     pub fn host(&self) -> &HostInfo {
         &self.host
     }
@@ -408,8 +430,14 @@ impl SysinfoSource {
         // One `ss` run for the whole table, before the loop. `None` where it
         // cannot be run, which leaves every row's figure unmeasured rather
         // than claiming the machine is idle.
-        let net_rates =
-            if self.read_net { self.net.sample(procnet::read().as_deref(), secs) } else { None };
+        let net_rates = if self.read_net {
+            let start = self.start_timer();
+            let rates = self.net.sample(procnet::read().as_deref(), secs);
+            self.observe("process_network", start, rates.is_some());
+            rates
+        } else {
+            None
+        };
 
         for (pid, p) in self.sys.processes() {
             let pid_u = pid.as_u32();
@@ -840,6 +868,7 @@ pub fn effective_interval(last: Option<Instant>, now: Instant, dt: Duration) -> 
 
 impl MetricSource for SysinfoSource {
     fn snapshot(&mut self, dt: Duration) -> Snapshot {
+        let total = self.start_timer();
         let relist = self.relist_if_due();
         self.kmsg.drain();
 
@@ -855,6 +884,7 @@ impl MetricSource for SysinfoSource {
         self.sys.refresh_specifics(refresh_kind());
         drop(quiet);
         self.refresh_lists(relist);
+        self.observe("refresh", total, !self.sys.cpus().is_empty());
 
         // Stamped here, after the slow part, because this is where the counters
         // below are read. Taken at the top instead, a refresh that stalled for
@@ -897,13 +927,19 @@ impl MetricSource for SysinfoSource {
         };
 
         let (cpu_time, vm) = self.kstat.sample(secs);
+        let start = self.start_timer();
         let tcp = self.tcp.sample(secs);
+        self.observe("tcp", start, tcp.is_some());
+        let start = self.start_timer();
         let mut procs = self.collect_procs(secs);
+        self.observe("processes", start, !procs.is_empty());
         let churn = self.churn.update(&procs);
         let notes = self.notes.as_mut().map(|n| n.poll()).unwrap_or_default();
+        let start = self.start_timer();
         let netns = self.collect_netns(&procs, secs);
         let mut cgroups = self.collect_cgroups(secs);
         self.name_containers(&mut procs, &mut cgroups);
+        self.observe("groups", start, !cgroups.is_empty() || !netns.is_empty());
 
         // Not watched is said as such, so a `unit` rule stays quiet and the
         // exporter leaves the series out rather than reporting zero failures
@@ -927,17 +963,29 @@ impl MetricSource for SysinfoSource {
             }
             None => None,
         };
-        Snapshot {
+        let start = self.start_timer();
+        let nets = self.collect_nets(secs);
+        self.observe("interfaces", start, self.networks.is_some());
+        let start = self.start_timer();
+        let disks = self.collect_disks(secs);
+        self.observe("disks", start, self.disks.is_some());
+        let start = self.start_timer();
+        let sensors = self.collect_sensors();
+        self.observe("sensors", start, !sensors.is_empty());
+        let start = self.start_timer();
+        let gpus = self.collect_gpus();
+        self.observe("gpu", start, !gpus.is_empty());
+        let snapshot = Snapshot {
             host,
             cpu,
             mem,
             cgroup: cgroup::read().filter(|c| c.is_interesting()),
             cgroups,
             procs,
-            nets: self.collect_nets(secs),
-            disks: self.collect_disks(secs),
-            sensors: self.collect_sensors(),
-            gpus: self.collect_gpus(),
+            nets,
+            disks,
+            sensors,
+            gpus,
             psi: psi::read(),
             power: power::read(&mut self.prev_rapl_uj, secs),
             netns,
@@ -953,7 +1001,14 @@ impl MetricSource for SysinfoSource {
             churn,
             notes,
             taken_at_unix: now_unix(),
+        };
+        self.observe("snapshot", total, true);
+        if let Some(health) = &mut self.health
+            && let Some(inbox) = &self.notes
+        {
+            health.entry("snapshot").or_default().losses.dropped_notes = inbox.dropped;
         }
+        snapshot
     }
 }
 

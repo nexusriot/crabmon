@@ -21,6 +21,7 @@ docs/
   crabmon.1          the man page
   DESIGN.md          this document
   CHANGELOG.md       the release history
+  PERFORMANCE.md     resource review, benchmark procedure and roadmap
   crabmon.png        the mascot the README leads with
 completions/         bash, zsh and fish
 scripts/build.sh     the build driver; build-deb.sh is an alias CI still uses
@@ -58,6 +59,8 @@ src/
   app.rs             all state and input handling
   record.rs          JSONL recording, rotation, the replay source and
                      `Recordings`, which every mode records through
+  frame.rs           bounded JSON Lines reader for SSH and recording inputs
+  health.rs          collection timings, last success and loss counters
   remote.rs          monitoring another host over SSH
   sampler.rs         sampling on a worker thread
   diff.rs            comparing two snapshots
@@ -659,6 +662,19 @@ lasts, with the reader on its own thread and stderr drained on another — a ful
 stderr pipe would otherwise block the far end mid-frame and stall the stream
 with nothing to show for it. The frame channel holds at most two snapshots;
 a reader that gets ahead blocks rather than growing a queue without limit.
+
+The input reader enforces `max_frame_bytes` before decoding. It discards an
+oversized line through its newline so the next frame remains aligned. Replay
+and timeline scans share this reader and count only retained positions. The
+worker downstream of the SSH channel holds one pending snapshot. It carries
+forward the longest gap, loss counts and up to 1,024 pending notes. A scrape
+borrows the measurement and its metadata together.
+
+Collector health belongs to the local process. It stays outside the wire
+snapshot and recording schema. Enabling `[serve] collector_metrics` times
+existing reads and adds a fixed set of series. A failed attempt preserves
+the previous success timestamp. Before the first success that series is
+absent. See [the resource review](PERFORMANCE.md) for measurement scope.
 
 Falling back to the old behaviour is deliberately narrow: only the far end's
 argument parser refusing `--stream` triggers it. Falling back on any failure

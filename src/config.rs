@@ -175,6 +175,8 @@ impl RecordConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServeConfig {
+    /// Publish collector health metrics on the existing endpoint.
+    pub collector_metrics: bool,
     /// Per-process series to export. 0 disables them.
     pub top_procs: usize,
     /// A bearer token every scrape must present, or empty for none.
@@ -191,7 +193,7 @@ pub struct ServeConfig {
 
 impl Default for ServeConfig {
     fn default() -> Self {
-        Self { top_procs: 20, token: String::new() }
+        Self { collector_metrics: false, top_procs: 20, token: String::new() }
     }
 }
 
@@ -399,6 +401,8 @@ impl Default for ExportConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Maximum incoming SSH or recording frame payload.
+    pub max_frame_bytes: usize,
     pub refresh_ms: u64,
     pub sort_by: SortBy,
     pub sort_desc: bool,
@@ -456,6 +460,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            max_frame_bytes: crate::frame::DEFAULT_MAX_FRAME_BYTES,
             refresh_ms: 800,
             sort_by: SortBy::Cpu,
             sort_desc: true,
@@ -535,6 +540,7 @@ impl Config {
     /// Clamp anything a hand-edited file could set to a value that would break
     /// rendering or make the metrics meaningless.
     pub fn sanitize(mut self) -> Config {
+        self.max_frame_bytes = self.max_frame_bytes.clamp(1, crate::frame::MAX_FRAME_BYTES);
         self.refresh_ms = self.refresh_ms.clamp(crate::MIN_REFRESH_MS, crate::MAX_REFRESH_MS);
         self.history_len = self.history_len.clamp(16, 4096);
         // TOML has a real `nan` literal, and `NaN.clamp(0.0, 1.0)` returns NaN
@@ -713,6 +719,21 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "temporary files left behind: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frame_limits_and_health_are_backward_compatible() {
+        let cfg = Config::parse("");
+        assert_eq!(cfg.max_frame_bytes, 32 * 1024 * 1024);
+        assert!(!cfg.serve.collector_metrics);
+        assert_eq!(Config::parse("max_frame_bytes = 0").sanitize().max_frame_bytes, 1);
+        assert_eq!(
+            Config::parse("max_frame_bytes = 1073741825").sanitize().max_frame_bytes,
+            crate::frame::MAX_FRAME_BYTES
+        );
+        let cfg = Config::parse("max_frame_bytes = 65536\n[serve]\ncollector_metrics = true");
+        assert_eq!(cfg.max_frame_bytes, 65536);
+        assert!(cfg.serve.collector_metrics);
     }
 
     #[test]

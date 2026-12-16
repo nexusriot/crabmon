@@ -304,7 +304,7 @@ fn fleet_exporter_honors_custom_remote_command_and_exports_freshness() {
     fs::write(&ssh, "#!/bin/sh\nfor arg do last=$arg; done\n[ \"$last\" = 'chosen-command' ] || exit 1\nprintf '%s\\n' '{\"taken_at_unix\":100,\"host\":{\"hostname\":\"custom\"}}'\n").unwrap();
     fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
     let cfg = dir.file("config.toml");
-    fs::write(&cfg, "refresh_ms = 200\n").unwrap();
+    fs::write(&cfg, "refresh_ms = 200\n[serve]\ncollector_metrics = true\n").unwrap();
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let addr = format!("127.0.0.1:{port}");
     let path = format!("{}:{}", dir.0.display(), std::env::var("PATH").unwrap_or_default());
@@ -326,7 +326,9 @@ fn fleet_exporter_honors_custom_remote_command_and_exports_freshness() {
     );
     wait_until(|| {
         scrape(&addr).is_some_and(|s| {
-            s.contains("crabmon_up{host=\"custom-host\"} 1")
+            s.contains("crabmon_collector_available{host=\"custom-host\",collector=\"remote\"} 1")
+                && s.contains("crabmon_collector_last_success_timestamp_seconds{host=\"custom-host\",collector=\"remote\"}")
+                && s.contains("crabmon_up{host=\"custom-host\"} 1")
                 && s.contains("crabmon_sample_stale{host=\"custom-host\"} 0")
                 && s.contains("crabmon_sample_age_seconds{host=\"custom-host\"}")
         })
@@ -476,4 +478,51 @@ fn the_exporter_removes_its_unix_socket_on_sigterm() {
         libc::kill(app.0.id() as i32, libc::SIGTERM);
     }
     wait_until(|| !sock.exists());
+}
+
+#[test]
+fn local_collector_metrics_are_opt_in() {
+    let dir = Scratch::new("collector-metrics");
+    let cfg = dir.file("config.toml");
+    for enabled in [false, true] {
+        let extra = if enabled { "[serve]\ncollector_metrics = true\n" } else { "" };
+        fs::write(&cfg, format!("refresh_ms = 200\n{extra}")).unwrap();
+        let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let _app = spawn(
+            Command::new(BIN)
+                .args(["--serve", &addr, "--config"])
+                .arg(&cfg)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        );
+        wait_until(|| {
+            scrape(&addr).is_some_and(|s| {
+                s.contains("crabmon_cpu_usage_percent")
+                    && s.contains("crabmon_collector_") == enabled
+                    && (!enabled
+                        || s.contains("crabmon_collector_available{collector=\"snapshot\"} 1"))
+            })
+        });
+    }
+}
+
+#[test]
+fn doctor_can_report_skips_in_a_recording() {
+    let dir = Scratch::new("doctor-bounds");
+    let cfg = dir.file("config.toml");
+    let recording = dir.file("recording.jsonl");
+    fs::write(&cfg, "max_frame_bytes = 64\n").unwrap();
+    fs::write(&recording, format!("{}\n{{}}\n", "x".repeat(65))).unwrap();
+    let out = Command::new(BIN)
+        .args(["--doctor", "--format", "json", "--config"])
+        .arg(cfg)
+        .arg("--replay")
+        .arg(recording)
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let check =
+        report["checks"].as_array().unwrap().iter().find(|c| c["id"] == "recording").unwrap();
+    assert_eq!(check["skipped_frames"], 1);
+    assert_eq!(check["status"], "limited");
 }

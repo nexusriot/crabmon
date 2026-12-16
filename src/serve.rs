@@ -2756,3 +2756,70 @@ mod freshness_tests {
         assert!(fleet.contains("crabmon_sample_stale{host=\"two\"} 0"));
     }
 }
+
+/// A fixed set of collector names, without per-process or error-text labels.
+pub fn render_collectors(
+    collectors: impl IntoIterator<Item = (&'static str, crate::health::Collector)>,
+) -> String {
+    let rows: Vec<_> = collectors
+        .into_iter()
+        .map(|(key, h)| (format!("collector=\"{}\"", escape_label(key)), h))
+        .collect();
+    let mut out = String::new();
+    let mut emit = |name, help, kind, value: fn(&crate::health::Collector) -> Option<f64>| {
+        let samples: Vec<_> =
+            rows.iter().filter_map(|(label, h)| Some((label.clone(), value(h)?))).collect();
+        metric(&mut out, name, help, kind, &samples);
+    };
+    emit("collector_available", "Whether the collector is currently available.", "gauge", |h| {
+        Some(u8::from(h.available) as f64)
+    });
+    emit("collector_duration_seconds", "Duration of the last collection attempt.", "gauge", |h| {
+        Some(h.duration.as_secs_f64())
+    });
+    emit(
+        "collector_last_success_timestamp_seconds",
+        "Unix time of the most recent success, when known.",
+        "gauge",
+        |h| h.last_success.map(|t| t as f64),
+    );
+    emit(
+        "collector_skipped_frames_total",
+        "Frames superseded or rejected before delivery.",
+        "counter",
+        |h| Some(h.losses.skipped_frames as f64),
+    );
+    emit(
+        "collector_dropped_notes_total",
+        "Notes discarded at the pending or inbox limit.",
+        "counter",
+        |h| Some(h.losses.dropped_notes as f64),
+    );
+    out
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+    #[test]
+    fn missing_is_distinct_from_zero_and_failure_preserves_success() {
+        let mut health = crate::health::Collector::default();
+        let render = |h| render_collectors([("tcp", h)]);
+        let missing = render(health);
+        assert!(missing.contains("collector_available{collector=\"tcp\"} 0"));
+        assert!(!missing.contains("last_success_timestamp"));
+        health.observe(Duration::ZERO, true);
+        let good = render(health);
+        assert!(good.contains("collector_available{collector=\"tcp\"} 1"));
+        assert!(good.contains("collector_duration_seconds{collector=\"tcp\"} 0"));
+        let success = health.last_success.unwrap();
+        health.observe(Duration::from_secs(1), false);
+        let failed = render(health);
+        assert!(failed.contains(&format!(
+            "collector_last_success_timestamp_seconds{{collector=\"tcp\"}} {success}"
+        )));
+        let merged = merge_hosts(&[("a".into(), good), ("b".into(), failed)]);
+        assert_eq!(merged.matches("# HELP crabmon_collector_available ").count(), 1);
+        assert!(merged.contains("host=\"b\",collector=\"tcp\"} 0"));
+    }
+}

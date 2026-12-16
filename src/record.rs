@@ -11,6 +11,7 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::frame::{self, Line};
 use crate::metrics::{MetricSource, Snapshot};
 
 /// Appends snapshots to a JSONL file.
@@ -701,6 +702,7 @@ pub const INDEX_ABOVE_BYTES: u64 = 8 * 1024 * 1024;
 
 pub struct ReplaySource {
     frames: Frames,
+    pub skipped_oversized: usize,
     position: usize,
     label: String,
     /// When false, `snapshot` holds position instead of advancing.
@@ -756,37 +758,126 @@ fn prepare_frame(snap: &Snapshot, limits: Limits) -> Snapshot {
     out
 }
 
-/// Scan a JSONL file for the byte offset and length of every non-blank line.
-///
-/// No JSON is parsed here: that is the entire point. A gigabyte recording is
-/// a gigabyte of `read`, not a gigabyte of `serde_json` plus the `Snapshot`
-/// tree it builds.
-fn index_lines(mut reader: BufReader<File>) -> Result<Vec<(u64, u32)>, String> {
+/// Keep replay, timeline and diff aligned when a line exceeds the byte budget.
+struct RecordingLines<R> {
+    reader: R,
+    limit: usize,
+    buf: Vec<u8>,
+    offset: u64,
+    skipped: usize,
+}
+
+impl<R: BufRead> RecordingLines<R> {
+    fn new(reader: R, limit: usize) -> Self {
+        Self {
+            reader,
+            limit: limit.min(frame::MAX_FRAME_BYTES),
+            buf: Vec::new(),
+            offset: 0,
+            skipped: 0,
+        }
+    }
+
+    fn next(&mut self) -> Result<Option<(u64, &[u8])>, String> {
+        loop {
+            let start = self.offset;
+            match frame::read_line(&mut self.reader, &mut self.buf, self.limit)
+                .map_err(|e| e.to_string())?
+            {
+                Line::End => return Ok(None),
+                Line::Oversized(n) => {
+                    self.offset += n;
+                    self.skipped += 1;
+                }
+                Line::Data(n) => {
+                    self.offset += n;
+                    if !self.buf.iter().all(u8::is_ascii_whitespace) {
+                        return Ok(Some((start, &self.buf)));
+                    }
+                }
+            }
+        }
+    }
+
+    fn empty_error(&self) -> String {
+        if self.skipped == 0 {
+            "no frames in recording".into()
+        } else {
+            format!(
+                "no frames in recording, {} exceeded max_frame_bytes ({})",
+                self.skipped, self.limit
+            )
+        }
+    }
+}
+
+/// Doctor needs the counts even if every line was rejected. Scan in
+/// constant frame space without building an index or running replay rules.
+pub(crate) fn inspect_recording(path: &Path, limit: usize) -> Result<(u64, u64), String> {
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut lines = RecordingLines::new(BufReader::new(file), limit);
+    let mut frames = 0;
+    while let Some((offset, line)) = lines.next()? {
+        serde_json::from_slice::<Snapshot>(line)
+            .map_err(|e| format!("{} at byte {offset}: {e}", path.display()))?;
+        frames += 1;
+    }
+    Ok((frames, lines.skipped as u64))
+}
+
+/// Stream both ends without keeping intermediate process tables. A pretty
+/// single export begins with an incomplete first line and gets one budget
+/// for the entire document.
+pub(crate) fn read_ends(file: File, limit: usize) -> Result<(Snapshot, Snapshot, usize), String> {
+    let mut lines = RecordingLines::new(BufReader::new(file), limit);
+    let mut first: Option<Snapshot> = None;
+    let mut last = None;
+    let mut tail_error = None;
+    while let Some((offset, line)) = lines.next()? {
+        if let Some(error) = tail_error {
+            return Err(error);
+        }
+        match serde_json::from_slice::<Snapshot>(line) {
+            Ok(snap) if first.is_none() => first = Some(snap),
+            Ok(snap) => last = Some(snap),
+            Err(e) if first.is_none() && e.is_eof() => {
+                let mut bytes = std::mem::take(&mut lines.buf);
+                bytes.push(b'\n');
+                let remaining = (lines.limit + 2).saturating_sub(bytes.len());
+                lines
+                    .reader
+                    .take(remaining as u64)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| e.to_string())?;
+                if bytes.last() == Some(&b'\n') {
+                    bytes.pop();
+                }
+                if bytes.last() == Some(&b'\r') {
+                    bytes.pop();
+                }
+                if bytes.len() > lines.limit {
+                    return Err(format!("document exceeds max_frame_bytes ({})", lines.limit));
+                }
+                let snap: Snapshot = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+                return Ok((snap.clone(), snap, lines.skipped));
+            }
+            Err(e) => tail_error = Some(format!("at byte {offset}: {e}")),
+        }
+    }
+    let first = first.ok_or_else(|| lines.empty_error())?;
+    let last = last.unwrap_or_else(|| first.clone());
+    Ok((first, last, lines.skipped))
+}
+
+/// Index offsets without parsing JSON or retaining discarded lines.
+fn index_lines(reader: &mut RecordingLines<impl BufRead>) -> Result<Vec<(u64, u32)>, String> {
     let mut lines = Vec::new();
-    let mut offset = 0u64;
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        let read = reader.read_until(b'\n', &mut buf).map_err(|e| e.to_string())?;
-        if read == 0 {
-            break;
-        }
-        // The newline itself is not part of the frame, and a trailing \r
-        // from a file that has been through Windows is not either.
-        let mut len = read;
-        while len > 0 && matches!(buf[len - 1], b'\n' | b'\r') {
-            len -= 1;
-        }
-        if buf[..len].iter().any(|b| !b.is_ascii_whitespace()) {
-            lines.push((offset, len as u32));
-        }
-        offset += read as u64;
+    while let Some((offset, line)) = reader.next()? {
+        lines.push((offset, line.len() as u32));
     }
     if lines.is_empty() {
-        return Err("no frames in recording".into());
+        return Err(reader.empty_error());
     }
-    // A recording killed mid-write leaves a truncated final line, which
-    // `parse_jsonl` drops for the same reason.
     Ok(lines)
 }
 
@@ -903,24 +994,24 @@ pub fn scan_timeline(
     path: &Path,
     rules: Vec<crate::alerts::AlertRule>,
 ) -> Result<Timeline, String> {
+    scan_timeline_with_limit(path, rules, frame::DEFAULT_MAX_FRAME_BYTES)
+}
+
+pub fn scan_timeline_with_limit(
+    path: &Path,
+    rules: Vec<crate::alerts::AlertRule>,
+    limit: usize,
+) -> Result<Timeline, String> {
     let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut reader = BufReader::new(file);
+    let mut reader = RecordingLines::new(BufReader::new(file), limit);
     let mut scan = TimelineScan::new(rules);
-    let mut line = String::new();
     // A line that does not parse is held back until another follows it: the
     // last line of a recording killed mid-write is not a frame at all, and
     // `ReplaySource` drops it, so counting it would put every time one
     // position out.
     let mut unparsed = 0usize;
-    loop {
-        line.clear();
-        if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
-            break;
-        }
-        if line.trim().is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<Snapshot>(line.trim_end()) {
+    while let Some((_, line)) = reader.next()? {
+        match serde_json::from_slice::<Snapshot>(line) {
             Ok(snap) => {
                 for _ in 0..std::mem::take(&mut unparsed) {
                     scan.push(None);
@@ -1009,42 +1100,50 @@ impl ReplaySource {
     /// Every error names the file: "stream did not contain valid UTF-8" and
     /// "no frames in recording" did not, while the rest did.
     pub fn open(path: &Path) -> Result<ReplaySource, String> {
+        Self::open_with_limit(path, frame::DEFAULT_MAX_FRAME_BYTES)
+    }
+
+    pub fn open_with_limit(path: &Path, limit: usize) -> Result<ReplaySource, String> {
         let name = path.display().to_string();
-        ReplaySource::open_inner(path).map_err(|e| match e.starts_with(&name) {
+        ReplaySource::open_inner(path, limit).map_err(|e| match e.starts_with(&name) {
             true => e,
             false => format!("{name}: {e}"),
         })
     }
 
-    fn open_inner(path: &Path) -> Result<ReplaySource, String> {
+    fn open_inner(path: &Path, limit: usize) -> Result<ReplaySource, String> {
         let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
         let label = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
 
-        let frames = match size > INDEX_ABOVE_BYTES {
-            true => Frames::Indexed {
-                lines: index_lines(BufReader::new(
-                    File::open(path).map_err(|e| format!("{}: {e}", path.display()))?,
-                ))?,
-                file: std::cell::RefCell::new(BufReader::new(file)),
+        let mut reader = RecordingLines::new(BufReader::new(file), limit);
+        let frames = if size > INDEX_ABOVE_BYTES {
+            Frames::Indexed {
+                lines: index_lines(&mut reader)?,
+                file: std::cell::RefCell::new(reader.reader),
                 cached: std::cell::RefCell::new(None),
-            },
-            false => {
-                let mut content = String::new();
-                let mut reader = BufReader::new(file);
-                let mut line = String::new();
-                while reader.read_line(&mut line).map_err(|e| e.to_string())? > 0 {
-                    content.push_str(&line);
-                    line.clear();
-                }
-                Frames::Memory(parse_jsonl(&content)?)
             }
+        } else {
+            let mut frames = Vec::new();
+            let mut tail_error = None;
+            while let Some((offset, line)) = reader.next()? {
+                if let Some(error) = tail_error {
+                    return Err(error);
+                }
+                let text = std::str::from_utf8(line).map_err(|e| e.to_string())?;
+                match serde_json::from_str(text) {
+                    Ok(snap) => frames.push(snap),
+                    Err(e) => tail_error = Some(format!("at byte {offset}: {e}")),
+                }
+            }
+            if frames.is_empty() {
+                return Err(reader.empty_error());
+            }
+            Frames::Memory(frames)
         };
-        if frames.len() == 0 {
-            return Err("no frames in recording".into());
-        }
         Ok(ReplaySource {
             frames,
+            skipped_oversized: reader.skipped,
             position: 0,
             label,
             advancing: true,
@@ -1056,6 +1155,7 @@ impl ReplaySource {
     pub fn from_frames(frames: Vec<Snapshot>, label: impl Into<String>) -> ReplaySource {
         ReplaySource {
             frames: Frames::Memory(frames),
+            skipped_oversized: 0,
             position: 0,
             label: label.into(),
             advancing: true,
@@ -2055,5 +2155,34 @@ mod redaction_tests {
         assert!(!std::fs::read_to_string(path).unwrap().contains("hunt"));
         assert!(snap.procs[0].cmd.contains("hunter2"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::*;
+    #[test]
+    fn replay_index_diff_and_timeline_agree_after_an_oversized_line() {
+        let path =
+            std::env::temp_dir().join(format!("crabmon-bounds-{}.jsonl", std::process::id()));
+        for size in [512, INDEX_ABOVE_BYTES as usize + 10] {
+            let mut f = File::create(&path).unwrap();
+            writeln!(f, r#"{{"taken_at_unix":1}}"#).unwrap();
+            f.write_all(&vec![b'x'; size]).unwrap();
+            f.write_all(b"\r\n{\"taken_at_unix\":2}").unwrap();
+            drop(f);
+            let mut src = ReplaySource::open_with_limit(&path, 64).unwrap();
+            assert_eq!(src.is_indexed(), size > 1000);
+            assert_eq!((src.len(), src.skipped_oversized), (2, 1));
+            src.seek(1);
+            assert_eq!(src.peek().unwrap().taken_at_unix, 2);
+            assert_eq!(scan_timeline_with_limit(&path, vec![], 64).unwrap().at_unix, vec![1, 2]);
+            let (first, last, skipped) = read_ends(File::open(&path).unwrap(), 64).unwrap();
+            assert_eq!((first.taken_at_unix, last.taken_at_unix, skipped), (1, 2, 1));
+        }
+        assert_eq!(inspect_recording(&path, 2).unwrap(), (0, 3));
+        let err = ReplaySource::open_with_limit(&path, 2).err().unwrap();
+        assert!(err.contains("max_frame_bytes"));
+        std::fs::remove_file(path).unwrap();
     }
 }

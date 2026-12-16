@@ -5,7 +5,8 @@
 //! port and no protocol of its own. The refresh interval is bounded by the SSH
 //! round trip, not by the sampler.
 
-use std::io::{BufRead, BufReader};
+use crate::frame::{self, Line};
+use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
@@ -80,6 +81,8 @@ pub fn reconnect_delay(failures: u32) -> Duration {
 }
 
 pub struct RemoteSource {
+    max_frame_bytes: usize,
+    losses: crate::health::Losses,
     target: String,
     /// The command run on the far end; overridable for a non-standard path.
     remote_command: String,
@@ -109,16 +112,24 @@ pub struct RemoteSource {
 /// `Command::output()` waits forever, which is the wrong thing when the answer
 /// is being read into a full-screen interface.
 pub fn wait_with_timeout(
-    mut child: std::process::Child,
+    child: std::process::Child,
     timeout: Duration,
+) -> Result<std::process::Output, String> {
+    wait_limited(child, timeout, frame::DEFAULT_MAX_FRAME_BYTES)
+}
+
+fn wait_limited(
+    mut child: Child,
+    timeout: Duration,
+    limit: usize,
 ) -> Result<std::process::Output, String> {
     // Drain both pipes on threads: a child that fills one and blocks would
     // never exit, so polling `try_wait` alone could not tell the difference
     // between "slow" and "deadlocked on a full pipe".
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let out_reader = std::thread::spawn(move || read_all(stdout));
-    let err_reader = std::thread::spawn(move || read_all(stderr));
+    let out_reader = std::thread::spawn(move || read_prefix(stdout, limit + 3));
+    let err_reader = std::thread::spawn(move || read_prefix(stderr, 8192));
 
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
@@ -135,17 +146,20 @@ pub fn wait_with_timeout(
         std::thread::sleep(Duration::from_millis(20));
     };
 
-    Ok(std::process::Output {
-        status,
-        stdout: out_reader.join().unwrap_or_default(),
-        stderr: err_reader.join().unwrap_or_default(),
-    })
+    let stdout = out_reader.join().map_err(|_| "stdout reader stopped")?;
+    let payload =
+        stdout.strip_suffix(b"\r\n").or_else(|| stdout.strip_suffix(b"\n")).unwrap_or(&stdout);
+    if payload.len() > limit {
+        return Err(oversized(limit));
+    }
+    Ok(std::process::Output { status, stdout, stderr: err_reader.join().unwrap_or_default() })
 }
 
-fn read_all(pipe: Option<impl std::io::Read>) -> Vec<u8> {
+fn read_prefix(pipe: Option<impl Read>, limit: usize) -> Vec<u8> {
     let mut buf = Vec::new();
     if let Some(mut pipe) = pipe {
-        let _ = pipe.read_to_end(&mut buf);
+        let _ = pipe.by_ref().take(limit as u64).read_to_end(&mut buf);
+        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
     }
     buf
 }
@@ -202,15 +216,27 @@ fn frame_channel() -> (mpsc::SyncSender<Frame>, Receiver<Frame>) {
 
 // Backpressure keeps paused or slow consumers from accumulating entire snapshots
 // indefinitely. Dropping the receiver also releases a reader blocked in send.
-fn forward_frames(reader: impl BufRead, tx: mpsc::SyncSender<Result<Snapshot, String>>) {
-    for line in reader.lines().map_while(Result::ok) {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let frame =
-            serde_json::from_str::<Snapshot>(&line).map_err(|e| format!("unparseable frame: {e}"));
+const TOO_LARGE: &str = "frame exceeds max_frame_bytes";
+fn oversized(limit: usize) -> String {
+    format!("{TOO_LARGE} ({limit})")
+}
+
+fn forward_frames(mut reader: impl BufRead, tx: mpsc::SyncSender<Frame>, limit: usize) {
+    let mut buf = Vec::new();
+    loop {
+        let frame = match frame::read_line(&mut reader, &mut buf, limit) {
+            Ok(Line::End) => break,
+            Ok(Line::Oversized(_)) => Err(oversized(limit)),
+            Ok(Line::Data(_)) if buf.iter().all(u8::is_ascii_whitespace) => continue,
+            Ok(Line::Data(_)) => serde_json::from_slice::<Snapshot>(&buf)
+                .map_err(|e| format!("unparseable frame: {e}")),
+            Err(e) => {
+                let _ = tx.send(Err(format!("stream read: {e}")));
+                break;
+            }
+        };
         if tx.send(frame).is_err() {
-            return;
+            break;
         }
     }
 }
@@ -225,6 +251,8 @@ impl RemoteSource {
         let streams = remote_command.as_deref().is_some_and(command_streams);
         RemoteSource {
             target: target.to_string(),
+            max_frame_bytes: frame::DEFAULT_MAX_FRAME_BYTES,
+            losses: Default::default(),
             remote_command: remote_command.unwrap_or_else(|| ONE_SHOT_COMMAND.to_string()),
             stream_wanted: streams,
             may_fall_back: false,
@@ -249,6 +277,11 @@ impl RemoteSource {
         }
     }
 
+    pub fn with_frame_limit(mut self, limit: usize) -> Self {
+        self.max_frame_bytes = limit.clamp(1, frame::MAX_FRAME_BYTES);
+        self
+    }
+
     pub fn command(&self) -> &str {
         &self.remote_command
     }
@@ -271,20 +304,17 @@ impl RemoteSource {
         // block the far end mid-frame and stall the stream silently.
         let err_tx = tx.clone();
         std::thread::spawn(move || {
-            let Some(stderr) = stderr else { return };
-            let mut first: Option<String> = None;
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if first.is_none() && !line.trim().is_empty() {
-                    first = Some(line.trim().to_string());
-                }
-            }
-            if let Some(msg) = first {
-                let _ = err_tx.send(Err(msg));
+            let prefix = read_prefix(stderr, 8192);
+            if let Some(first) =
+                String::from_utf8_lossy(&prefix).lines().map(str::trim).find(|s| !s.is_empty())
+            {
+                let _ = err_tx.send(Err(first.to_owned()));
             }
         });
 
+        let limit = self.max_frame_bytes;
         std::thread::spawn(move || {
-            forward_frames(BufReader::new(stdout), tx);
+            forward_frames(BufReader::new(stdout), tx, limit);
         });
 
         self.stream = Some(Stream { child, frames: rx });
@@ -302,9 +332,18 @@ impl RemoteSource {
                 match stream.frames.try_recv() {
                     Ok(Ok(mut snap)) => {
                         if let Some(mut skipped) = newest.take() {
-                            snap.absorb_notes(&mut skipped);
+                            self.losses.skipped_frames += 1;
+                            self.losses.dropped_notes +=
+                                crate::sampler::carry_notes(&mut snap, &mut skipped);
                         }
                         newest = Some(snap);
+                    }
+                    Ok(Err(e)) if e.starts_with(TOO_LARGE) => {
+                        self.losses.skipped_frames += 1;
+                        self.last_error = Some(format!("{}: {e}", self.target));
+                        // Keep the session alive and give the caller a chance
+                        // to observe the diagnostic before the next good frame.
+                        break;
                     }
                     Ok(Err(e)) => {
                         // A stale crabmon on the far end: drop to one frame per
@@ -350,8 +389,8 @@ impl RemoteSource {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("ssh: {e}"))?;
-        let out =
-            wait_with_timeout(child, FETCH_TIMEOUT).map_err(|e| format!("{}: {e}", self.target))?;
+        let out = wait_limited(child, FETCH_TIMEOUT, self.max_frame_bytes)
+            .map_err(|e| format!("{}: {e}", self.target))?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             let first = err.lines().next().unwrap_or("ssh failed").trim();
@@ -378,6 +417,10 @@ pub fn parse_remote_output(stdout: &[u8]) -> Result<Snapshot, String> {
 }
 
 impl MetricSource for RemoteSource {
+    fn take_losses(&mut self) -> crate::health::Losses {
+        std::mem::take(&mut self.losses)
+    }
+
     fn snapshot(&mut self, _dt: Duration) -> Snapshot {
         if self.stream_wanted {
             if self.stream.is_none() {
@@ -426,6 +469,9 @@ impl MetricSource for RemoteSource {
                 snap
             }
             Err(e) => {
+                if e.contains(TOO_LARGE) {
+                    self.losses.skipped_frames += 1;
+                }
                 self.last_error = Some(e);
                 // Hold the last good frame so a transient network blip does not
                 // blank every panel.
@@ -727,6 +773,33 @@ mod tests {
     }
 
     #[test]
+    fn a_large_line_reports_loss_then_recovers_on_the_same_stream() {
+        let (tx, rx) = frame_channel();
+        let input = format!("{}\n{{\"taken_at_unix\":42}}\n", "x".repeat(500_000));
+        forward_frames(BufReader::with_capacity(128, input.as_bytes()), tx, 64);
+        let mut source = RemoteSource::streaming("host", 800, vec![]);
+        let child = Command::new("true").spawn().unwrap();
+        source.stream = Some(Stream { child, frames: rx });
+        assert!(source.drain_stream().is_none());
+        assert!(source.error().unwrap().contains("max_frame_bytes"));
+        assert_eq!(source.take_losses().skipped_frames, 1);
+        assert_eq!(source.take_losses().skipped_frames, 0);
+        assert_eq!(source.snapshot(Duration::ZERO).taken_at_unix, 42);
+        assert!(source.error().is_none());
+    }
+
+    #[test]
+    fn a_large_one_shot_is_rejected_after_draining_the_pipe() {
+        let child = Command::new("sh")
+            .args(["-c", "head -c 400000 /dev/zero"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let err = wait_limited(child, Duration::from_secs(5), 128).unwrap_err();
+        assert!(err.contains("max_frame_bytes"));
+    }
+
+    #[test]
     fn a_paused_stream_consumer_backpressures_the_reader_and_drop_releases_it() {
         use std::io::{Cursor, Read};
         use std::sync::{
@@ -756,7 +829,7 @@ mod tests {
         let (tx, rx) = frame_channel();
         let (done, finished) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            forward_frames(reader, tx);
+            forward_frames(reader, tx, frame::DEFAULT_MAX_FRAME_BYTES);
             done.send(()).unwrap();
         });
         // No consumer: an unbounded queue would read all 100 frames and finish.

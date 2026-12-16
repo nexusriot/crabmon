@@ -554,6 +554,9 @@ not finite, which makes the whole file invalid so the defaults are used, with
 a warning.
 .SS Top-level keys
 .TP
+.B max_frame_bytes
+Maximum bytes per incoming SSH or recording frame, default 33554432 (32 MiB). Oversized JSON Lines frames are skipped. A one-shot response exceeding the limit fails.
+.TP
 .B refresh_ms
 Refresh interval in milliseconds, clamped to 200\-10000. Default 800.
 .TP
@@ -795,6 +798,9 @@ connection. \fB\-\-ssh\-option\fR overrides them, and they override
 \fI~/.ssh/config\fR and the default \fBConnectTimeout=5\fR, but not
 \fBBatchMode=yes\fR. Default empty.
 .SS [serve]
+.B collector_metrics
+Export collector availability, duration, last successful Unix timestamp, skipped frames and dropped notes. Disabled by default.
+.TP
 .B top_procs
 per-process series are exported by \fB\-\-serve\fR, busiest first (default
 20; 0 disables them).

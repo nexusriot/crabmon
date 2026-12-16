@@ -100,7 +100,7 @@ fn run() -> Result<()> {
     // `--stream` and `--watch` with `--remote` or `--replay`, so those sample
     // this host; `--serve` may take `--remote` and exports a fleet.
     if let Some((a, b)) = &args.diff {
-        return print_diff(a, b.as_deref(), &args);
+        return print_diff(a, b.as_deref(), &args, cfg.max_frame_bytes);
     }
     if let Some(addr) = &args.serve {
         return serve_metrics(addr, &cfg, &args);
@@ -160,8 +160,14 @@ fn live_source(cfg: &Config) -> Result<SysinfoSource> {
 /// synchronously.
 fn build_source(cfg: &Config, args: &Args) -> Result<Box<dyn MetricSource>> {
     if let Some(path) = &args.replay {
-        let source =
-            ReplaySource::open(std::path::Path::new(path)).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let source = ReplaySource::open_with_limit(std::path::Path::new(path), cfg.max_frame_bytes)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if source.skipped_oversized > 0 {
+            eprintln!(
+                "crabmon: skipped {} frames exceeding max_frame_bytes ({})",
+                source.skipped_oversized, cfg.max_frame_bytes
+            );
+        }
         eprintln!("crabmon: replaying {} frames from {path}", source.len());
         return Ok(Box::new(source));
     }
@@ -175,7 +181,7 @@ fn build_source(cfg: &Config, args: &Args) -> Result<Box<dyn MetricSource>> {
                 (None, true) => RemoteSource::streaming(target, cfg.refresh_ms, ssh.clone()),
                 (None, false) => RemoteSource::new(target, None, ssh.clone()),
             };
-            Box::new(ThreadedSource::new(Box::new(remote)))
+            Box::new(ThreadedSource::new(Box::new(remote.with_frame_limit(cfg.max_frame_bytes))))
         };
         return match targets.len() {
             0 => Err(anyhow::anyhow!("--remote names no hosts")),
@@ -277,7 +283,10 @@ fn print_doctor(cfg: &Config, args: &Args) -> Result<()> {
     // The file this run actually loaded, which `--config` may have redirected:
     // a report naming a different file than the one in force is worse than one
     // that says nothing about config at all.
-    let report = crabmon::doctor::run(cfg, &config_path(args));
+    let mut report = crabmon::doctor::run(cfg, &config_path(args));
+    if let Some(path) = &args.replay {
+        report.check_recording(std::path::Path::new(path), cfg.max_frame_bytes);
+    }
     let text = match args.format {
         Some(export::ExportFormat::Json) => report.to_json(),
         _ => report.to_text(),
@@ -292,16 +301,21 @@ fn print_doctor(cfg: &Config, args: &Args) -> Result<()> {
 }
 
 /// `--diff`: compare two snapshots, or the two ends of one recording.
-fn print_diff(a: &str, b: Option<&str>, args: &Args) -> Result<()> {
-    let (before, after) = match b {
-        Some(b) => (
-            crabmon::diff::load(std::path::Path::new(a)).map_err(|e| anyhow::anyhow!("{e}"))?,
-            crabmon::diff::load(std::path::Path::new(b)).map_err(|e| anyhow::anyhow!("{e}"))?,
-        ),
-        // One path: the file's own first frame against its last.
-        None => {
-            crabmon::diff::load_ends(std::path::Path::new(a)).map_err(|e| anyhow::anyhow!("{e}"))?
+fn print_diff(a: &str, b: Option<&str>, args: &Args, limit: usize) -> Result<()> {
+    let load = |path: &str| -> Result<_> {
+        let (first, last, skipped) =
+            crabmon::diff::load_ends_with_limit(std::path::Path::new(path), limit)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if skipped > 0 {
+            eprintln!(
+                "crabmon: {path}: skipped {skipped} frames exceeding max_frame_bytes ({limit})"
+            );
         }
+        Ok((first, last))
+    };
+    let (before, after) = match b {
+        Some(b) => (load(a)?.1, load(b)?.1),
+        None => load(a)?,
     };
     let diff = crabmon::diff::compare(&before, &after);
     let text = match args.format {
@@ -452,6 +466,10 @@ fn serve_metrics(addr: &str, cfg: &Config, args: &Args) -> Result<()> {
     }
     let mut source = live_source(cfg)?;
     let interval = Duration::from_millis(cfg.refresh_ms);
+    let collector_metrics = cfg.serve.collector_metrics;
+    if collector_metrics {
+        source.enable_health();
+    }
     // Prime the counters so the first scrape carries real rates.
     source.snapshot(Duration::ZERO);
     std::thread::sleep(interval);
@@ -483,7 +501,11 @@ fn serve_metrics(addr: &str, cfg: &Config, args: &Args) -> Result<()> {
                 sup.alerts.states(&snap)
             }
         };
-        crabmon::serve::render_with_alerts(&snap, top, &states)
+        let mut body = crabmon::serve::render_with_alerts(&snap, top, &states);
+        if collector_metrics {
+            body.push_str(&crabmon::serve::render_collectors(source.collectors()));
+        }
+        body
     })?;
     Ok(())
 }
@@ -543,7 +565,7 @@ fn serve_fleet(addr: &str, cfg: &Config, args: &Args, spec: &str) -> Result<()> 
         hosts.push(Host {
             name: target.clone(),
             source: ThreadedSource::free_running(
-                Box::new(remote),
+                Box::new(remote.with_frame_limit(cfg.max_frame_bytes)),
                 Duration::from_millis(cfg.refresh_ms),
             ),
             sup: alerts.then(|| supervisor::Supervisor::new(cfg).for_host(target)),
@@ -553,6 +575,7 @@ fn serve_fleet(addr: &str, cfg: &Config, args: &Args, spec: &str) -> Result<()> 
     }
 
     let notify = cfg.notify.clone();
+    let collector_metrics = cfg.serve.collector_metrics;
     crabmon::serve::serve_rendered(addr, cfg.serve_token(), move |_| {
         let parts: Vec<(String, String)> = hosts
             .iter_mut()
@@ -594,6 +617,11 @@ fn serve_fleet(addr: &str, cfg: &Config, args: &Args, spec: &str) -> Result<()> 
                     Some(_) => crabmon::serve::render_host(snap, top, &states, reachable),
                 };
                 rendered.push_str(&crabmon::serve::render_freshness(age, reachable));
+                if collector_metrics {
+                    let mut health = view.health;
+                    health.available &= reachable;
+                    rendered.push_str(&crabmon::serve::render_collectors([("remote", health)]));
+                }
                 (host.name.clone(), rendered)
             })
             .collect();

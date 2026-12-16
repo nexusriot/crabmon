@@ -16,9 +16,12 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use crate::health::Collector;
 use crate::metrics::{MetricSource, Snapshot};
 
 struct Update {
+    health: Collector,
+    measured: bool,
     snap: Snapshot,
     label: Option<String>,
     /// Why the inner source could not sample, when it could not. Carried
@@ -37,12 +40,15 @@ struct Update {
 // Preserve only the information that cannot be recovered from the last frame.
 impl Update {
     fn replace(&mut self, mut newer: Update) -> Update {
+        newer.health.losses.add(self.health.losses);
         newer.gap = newer.gap.max(self.gap);
         newer.deliveries += self.deliveries;
         if newer.id.is_some() && newer.id == self.id {
+            newer.measured |= self.measured;
             newer.snap.notes = std::mem::take(&mut self.snap.notes);
         } else {
-            carry_notes(&mut newer.snap, &mut self.snap);
+            newer.health.losses.skipped_frames += u64::from(self.measured);
+            newer.health.losses.dropped_notes += carry_notes(&mut newer.snap, &mut self.snap);
         }
         // Return the old process table to be dropped outside the lock.
         std::mem::replace(self, newer)
@@ -52,16 +58,18 @@ impl Update {
 // A free-running exporter may go indefinitely without a scrape.
 const MAX_PENDING_NOTES: usize = 1024;
 
-fn carry_notes(newer: &mut Snapshot, older: &mut Snapshot) {
+pub(crate) fn carry_notes(newer: &mut Snapshot, older: &mut Snapshot) -> u64 {
     newer.absorb_notes(older);
     let excess = newer.notes.len().saturating_sub(MAX_PENDING_NOTES);
     if excess > 0 {
         newer.notes.drain(..excess);
     }
+    excess as u64
 }
 
 /// One consistent view for a remote scrape.
 pub struct SampleView<'a> {
+    pub health: Collector,
     pub snapshot: &'a Snapshot,
     pub id: Option<u64>,
     pub reachable: bool,
@@ -70,6 +78,7 @@ pub struct SampleView<'a> {
 }
 
 pub struct ThreadedSource {
+    health: Collector,
     requests: Sender<()>,
     updates: Arc<Mutex<Option<Update>>>,
     latest: Snapshot,
@@ -124,11 +133,17 @@ impl ThreadedSource {
     }
 
     fn start(mut inner: Box<dyn MetricSource + Send>, cadence: Option<Duration>) -> ThreadedSource {
+        let start = Instant::now();
         let first = inner.snapshot(Duration::ZERO);
         let label = inner.label();
         let error = inner.error();
         let inner_id = inner.frame_id();
         let local = inner.is_local();
+        let mut health = Collector::default();
+        health.observe(start.elapsed(), error.is_none() && inner_id != Some(0));
+        health.losses = inner.take_losses();
+        let mut observation = health;
+
         let received = Instant::now();
         let (req_tx, req_rx) = mpsc::channel::<()>();
         let updates = Arc::new(Mutex::new(None::<Update>));
@@ -159,15 +174,22 @@ impl ThreadedSource {
                 let error = inner.error();
                 let id = inner.frame_id();
                 let previous = received;
-                if id.is_none() || id != last_id {
+                let measured = id.is_none() || id != last_id;
+                observation.losses = inner.take_losses();
+                if measured {
+                    observation.observe(last.elapsed(), error.is_none());
                     received = Instant::now();
                 } else {
                     // This copy may be superseded before the consumer drains
                     // the slot. Never forward already delivered annotations.
+                    observation.duration = last.elapsed();
+                    observation.available = error.is_none() && observation.last_success.is_some();
                     snap.notes.clear();
                 }
                 last_id = id;
                 let update = Update {
+                    health: observation,
+                    measured,
                     snap,
                     label,
                     error,
@@ -188,6 +210,7 @@ impl ThreadedSource {
         });
 
         ThreadedSource {
+            health,
             requests: req_tx,
             updates,
             latest: first,
@@ -223,6 +246,8 @@ impl ThreadedSource {
         }
         let Some(mut update) = update else { return };
         self.pending = false;
+        update.health.losses.add(self.health.losses);
+        self.health = update.health;
         self.longest_gap = self.longest_gap.max(update.gap);
         self.label = update.label;
         self.error = update.error;
@@ -231,7 +256,8 @@ impl ThreadedSource {
             return;
         }
         if !self.handed_out {
-            carry_notes(&mut update.snap, &mut self.latest);
+            self.health.losses.skipped_frames += u64::from(self.inner_id != Some(0));
+            self.health.losses.dropped_notes += carry_notes(&mut update.snap, &mut self.latest);
         }
         self.handed_out = false;
         self.latest = update.snap;
@@ -245,6 +271,7 @@ impl ThreadedSource {
         self.drain();
         self.handed_out = true;
         SampleView {
+            health: self.health,
             longest_gap: self.take_longest_gap(),
             id: self.frame_id(),
             reachable: self.error.is_none() && !self.finished,
@@ -369,6 +396,8 @@ mod wrapper_tests {
     #[test]
     fn pending_updates_keep_gaps_and_only_recent_notes() {
         let frame = |id: u64, gap| Update {
+            health: Collector::default(),
+            measured: true,
             snap: Snapshot {
                 taken_at_unix: id,
                 notes: vec![crate::notes::Note { at_unix: id, text: id.to_string() }],
@@ -388,6 +417,8 @@ mod wrapper_tests {
         pending.replace(frame(1026, 0));
         assert_eq!(pending.gap, Duration::from_secs(30));
         assert_eq!(pending.deliveries, 1027);
+        assert_eq!(pending.health.losses.skipped_frames, 1025);
+        assert_eq!(pending.health.losses.dropped_notes, 2);
         assert_eq!(pending.snap.notes.len(), MAX_PENDING_NOTES);
         assert_eq!(pending.snap.notes[0].at_unix, 3);
         assert_eq!(pending.snap.notes.last().unwrap().at_unix, 1026);

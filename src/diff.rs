@@ -373,21 +373,17 @@ pub fn load(path: &std::path::Path) -> Result<Snapshot, String> {
 /// Both ends of a file: for a single-frame export they are the same snapshot,
 /// for a recording they are its first and last frames.
 pub fn load_ends(path: &std::path::Path) -> Result<(Snapshot, Snapshot), String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err(format!("{}: empty", path.display()));
-    }
-    // A single JSON document (what `--once` writes, pretty-printed over many
-    // lines) parses as a whole; anything else is treated as JSON Lines.
-    if let Ok(snap) = serde_json::from_str::<Snapshot>(trimmed) {
-        return Ok((snap.clone(), snap));
-    }
-    let frames =
-        crate::record::parse_jsonl(trimmed).map_err(|e| format!("{}: {e}", path.display()))?;
-    let first = frames.first().cloned().unwrap_or_default();
-    let last = frames.last().cloned().unwrap_or_default();
+    let (first, last, _) = load_ends_with_limit(path, crate::frame::DEFAULT_MAX_FRAME_BYTES)?;
     Ok((first, last))
+}
+
+/// The third value counts frames skipped for exceeding the input budget.
+pub fn load_ends_with_limit(
+    path: &std::path::Path,
+    limit: usize,
+) -> Result<(Snapshot, Snapshot, usize), String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    crate::record::read_ends(file, limit).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]

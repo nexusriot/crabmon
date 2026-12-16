@@ -1055,6 +1055,25 @@ scrapes, the next scrape uses the latest measurement and the longest gap
 between measurements. The worker carries forward up to 1,024 recent notes.
 Older notes can be dropped if a scraper stops for an extended period.
 
+Set `collector_metrics = true` under `[serve]` to expose collector health.
+The following series use a fixed `collector` label and the fleet's existing
+`host` label when applicable.
+
+| Series | Meaning |
+| --- | --- |
+| `crabmon_collector_available` | 1 when available, 0 otherwise |
+| `crabmon_collector_duration_seconds` | Time spent in the last collection attempt |
+| `crabmon_collector_last_success_timestamp_seconds` | Last successful Unix timestamp, absent until the first success |
+| `crabmon_collector_skipped_frames_total` | Superseded measurements and oversized frames rejected since startup |
+| `crabmon_collector_dropped_notes_total` | Notes lost to inbox or pending-note limits since startup |
+
+`--doctor --format json` includes timings and outcomes for its own checks.
+Use `crabmon --doctor --replay capture.jsonl` to check a recording's frame
+budget. The top-level `max_frame_bytes` defaults to 32 MiB and is clamped
+to 1 byte through 1 GiB. Oversized JSON Lines records are skipped in SSH
+streams, replay and diff. A one-shot SSH response must fit in full.
+See the [resource review and benchmark instructions](docs/PERFORMANCE.md).
+
 Each host gets its own alert engine, because a rule is about *a* machine: one
 engine fed three hosts' snapshots in turn would share a single "already
 fired" flag between them and page about whichever host sampled last. Flight
@@ -1122,6 +1141,7 @@ are clamped rather than rejected — except `[[notify]]` and `[[silence]]` entri
 that cannot work, which stop crabmon at start (and fail `--doctor`).
 
 ```toml
+max_frame_bytes = 33554432  # incoming SSH and recording frames (32 MiB)
 refresh_ms = 800            # clamped to 200..=10000
 sort_by = "cpu"             # pid|name|cpu|mem|virt|disk|time|user|state|threads|nice|fds|pss|growth|majflt|swap|net|wait|iowait
 sort_desc = true
@@ -1260,6 +1280,7 @@ rotate_dir = ""             # empty means flight_dir, then the working dir
 token = ""                  # require `Authorization: Bearer <token>` on
                             # /metrics. CRABMON_SERVE_TOKEN overrides this,
                             # which keeps the secret out of a file in git.
+collector_metrics = false   # include crabmon_collector_* health series
 top_procs = 20              # per-process series exported by --serve, busiest
                             # first; 0 disables
 

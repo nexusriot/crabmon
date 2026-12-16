@@ -71,6 +71,7 @@ fn parse_line(line: &str) -> Option<Note> {
 /// started, each line once.
 #[derive(Debug)]
 pub struct Inbox {
+    pub dropped: u64,
     path: PathBuf,
     offset: u64,
 }
@@ -80,7 +81,7 @@ impl Inbox {
     /// another session's, and are already in whatever it recorded.
     pub fn open(path: PathBuf) -> Inbox {
         let offset = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        Inbox { path, offset }
+        Inbox { path, offset, dropped: 0 }
     }
 
     /// Notes appended since the last call. A missing file is no notes; a
@@ -108,11 +109,11 @@ impl Inbox {
         }
         let Some(end) = buf.iter().rposition(|b| *b == b'\n') else { return Vec::new() };
         self.offset += end as u64 + 1;
-        String::from_utf8_lossy(&buf[..end])
-            .lines()
-            .filter_map(parse_line)
-            .take(MAX_PER_SAMPLE)
-            .collect()
+        let text = String::from_utf8_lossy(&buf[..end]);
+        let mut valid = text.lines().filter_map(parse_line);
+        let notes = valid.by_ref().take(MAX_PER_SAMPLE).collect();
+        self.dropped += valid.count() as u64;
+        notes
     }
 }
 
@@ -153,6 +154,13 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         append(&path, 5, "fresh").unwrap();
         assert_eq!(inbox.poll()[0].text, "fresh");
+        for i in 0..MAX_PER_SAMPLE + 3 {
+            append(&path, i as u64, "burst").unwrap();
+        }
+        assert_eq!(inbox.poll().len(), MAX_PER_SAMPLE);
+        assert_eq!(inbox.dropped, 3);
+        assert!(inbox.poll().is_empty());
+        assert_eq!(inbox.dropped, 3);
         assert!(append(&path, 6, "\n").is_err(), "an empty note is refused");
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -17,6 +17,8 @@ pub mod export;
 pub mod filter;
 pub mod fleet;
 pub mod format;
+pub mod frame;
+pub mod health;
 pub mod history;
 pub mod incident;
 pub mod keys;

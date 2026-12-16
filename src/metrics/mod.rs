@@ -617,6 +617,11 @@ impl Snapshot {
 /// the real host, `ReplaySource` for a recording, `RemoteSource` for another
 /// machine, and by fixtures in the test-suite.
 pub trait MetricSource {
+    /// Losses since the sampler's previous poll, before worker coalescing.
+    fn take_losses(&mut self) -> crate::health::Losses {
+        Default::default()
+    }
+
     fn snapshot(&mut self, dt: std::time::Duration) -> Snapshot;
 
     /// `(position, length)` for sources backed by a finite timeline. Live

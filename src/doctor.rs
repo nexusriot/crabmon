@@ -46,6 +46,7 @@ impl Status {
 /// One answer: what was asked, how it came out, and what to do about it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Check {
+    pub health: crate::health::Collector,
     /// A stable identifier, so a script can match on it.
     pub id: &'static str,
     pub status: Status,
@@ -59,7 +60,21 @@ pub struct Check {
 
 impl Check {
     fn new(id: &'static str, status: Status, detail: impl Into<String>) -> Check {
-        Check { id, status, detail: detail.into(), remedy: String::new(), required: false }
+        Check {
+            health: Default::default(),
+            id,
+            status,
+            detail: detail.into(),
+            remedy: String::new(),
+            required: false,
+        }
+    }
+
+    fn timed(probe: impl FnOnce() -> Self) -> Self {
+        let start = std::time::Instant::now();
+        let mut check = probe();
+        check.health.observe(start.elapsed(), check.status != Status::Unavailable);
+        check
     }
 
     fn with_remedy(mut self, remedy: impl Into<String>) -> Check {
@@ -80,6 +95,30 @@ pub struct Report {
 }
 
 impl Report {
+    /// Inspect input limits without starting playback or firing any hooks.
+    pub fn check_recording(&mut self, path: &Path, limit: usize) {
+        self.checks.push(Check::timed(|| match crate::record::inspect_recording(path, limit) {
+            Ok((frames, skipped)) => {
+                let status = if frames == 0 {
+                    Status::Unavailable
+                } else if skipped == 0 {
+                    Status::Ok
+                } else {
+                    Status::Limited
+                };
+                let mut check = Check::new(
+                    "recording",
+                    status,
+                    format!("{frames} frames, {skipped} skipped above max_frame_bytes ({limit})"),
+                )
+                .with_required(true);
+                check.health.losses.skipped_frames = skipped;
+                check
+            }
+            Err(e) => Check::new("recording", Status::Unavailable, e).with_required(true),
+        }));
+    }
+
     /// Whether anything crabmon was *asked* to do cannot be done here.
     ///
     /// This is the exit code's question. A missing GPU is not a problem; a
@@ -96,16 +135,25 @@ impl Report {
         for check in &self.checks {
             let _ = writeln!(
                 out,
-                "{} {:width$}  {}",
+                "{} {:width$}  {}  [{:.2} ms, last success {}]",
                 check.status.mark(),
                 check.id,
                 check.detail,
+                check.health.duration.as_secs_f64() * 1000.,
+                check.health.last_success.map_or_else(|| "unavailable".into(), |t| t.to_string()),
                 width = width
             );
             if !check.remedy.is_empty() {
                 let _ = writeln!(out, "  {:width$}  → {}", "", check.remedy, width = width);
             }
         }
+        let skipped = self.checks.iter().map(|c| c.health.losses.skipped_frames).sum::<u64>();
+        let dropped = self.checks.iter().map(|c| c.health.losses.dropped_notes).sum::<u64>();
+        let marker = if skipped == 0 && dropped == 0 { '+' } else { '~' };
+        let _ = writeln!(
+            out,
+            "{marker} diagnostic run skipped {skipped} frames and dropped {dropped} notes"
+        );
         out
     }
 
@@ -116,6 +164,10 @@ impl Report {
             .map(|c| {
                 serde_json::json!({
                     "id": c.id,
+                    "duration_seconds": c.health.duration.as_secs_f64(),
+                    "last_success_unix": c.health.last_success,
+                    "skipped_frames": c.health.losses.skipped_frames,
+                    "dropped_notes": c.health.losses.dropped_notes,
                     "status": c.status.key_name(),
                     "detail": c.detail,
                     "remedy": c.remedy,
@@ -147,26 +199,26 @@ pub fn run(cfg: &crate::config::Config, path: &Path) -> Report {
     // Ordered as somebody reads them: the machine, then what it lets us
     // read, then what the config made of that.
     let checks = vec![
-        platform(),
-        privileges(),
-        pressure(),
-        kernel_events(),
-        systemd_units(cfg),
-        user_units(cfg),
-        disk_health(cfg).with_required(cfg.smart.enabled),
-        package_power(),
-        cgroups(),
-        gpu(cfg),
-        descriptors(cfg).with_required(cfg.procs.fds),
-        proportional_memory(cfg),
-        process_network(cfg).with_required(cfg.procs.net),
-        board(),
-        backlight(),
-        process_io(),
-        config_file(cfg, path).with_required(true),
-        alert_rules(cfg).with_required(true),
-        notifications(cfg).with_required(!cfg.notify.is_empty()),
-        silences(cfg).with_required(!cfg.silences.is_empty()),
+        Check::timed(platform),
+        Check::timed(privileges),
+        Check::timed(pressure),
+        Check::timed(kernel_events),
+        Check::timed(|| systemd_units(cfg)),
+        Check::timed(|| user_units(cfg)),
+        Check::timed(|| disk_health(cfg).with_required(cfg.smart.enabled)),
+        Check::timed(package_power),
+        Check::timed(cgroups),
+        Check::timed(|| gpu(cfg)),
+        Check::timed(|| descriptors(cfg).with_required(cfg.procs.fds)),
+        Check::timed(|| proportional_memory(cfg)),
+        Check::timed(|| process_network(cfg).with_required(cfg.procs.net)),
+        Check::timed(board),
+        Check::timed(backlight),
+        Check::timed(process_io),
+        Check::timed(|| config_file(cfg, path).with_required(true)),
+        Check::timed(|| alert_rules(cfg).with_required(true)),
+        Check::timed(|| notifications(cfg).with_required(!cfg.notify.is_empty())),
+        Check::timed(|| silences(cfg).with_required(!cfg.silences.is_empty())),
     ];
     Report { checks }
 }
@@ -777,6 +829,10 @@ mod tests {
         assert_eq!(json["checks"].as_array().unwrap().len(), report.checks.len());
         assert!(json["crabmon_version"].is_string());
         assert!(json["problems"].is_boolean());
+        for check in json["checks"].as_array().unwrap() {
+            assert!(check["duration_seconds"].is_number());
+            assert_eq!(check["last_success_unix"].is_null(), check["status"] == "unavailable");
+        }
     }
 
     #[test]
