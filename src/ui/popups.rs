@@ -190,7 +190,7 @@ pub fn ioprio(f: &mut Frame<'_>, area: Rect, app: &App) {
 
 /// Fixed rows the detail pane draws before the socket list. `App` needs the
 /// count to know how far the pane can scroll.
-pub const DETAIL_FIELDS: usize = 28;
+pub const DETAIL_FIELDS: usize = 32;
 
 /// The "Open files" summary line: how many descriptors, and how many of them
 /// are real paths rather than pipes and anonymous inodes.
@@ -301,7 +301,8 @@ pub fn detail(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     let total = DETAIL_FIELDS
         + app.detail_sockets.len()
         + files.as_ref().map_or(0, Vec::len)
-        + app.detail_env.as_ref().map_or(0, Vec::len);
+        + app.detail_env.as_ref().map_or(0, Vec::len)
+        + app.detail_kwait.as_ref().map_or(0, |k| k.stack.frames().len());
     let title = format!(" {} (pid {}) ", truncate_fit(&p.name, 32), p.pid);
     let inner = scroll_frame(f, area, app, &title, total, (72, 70));
 
@@ -324,6 +325,9 @@ pub fn detail(f: &mut Frame<'_>, area: Rect, app: &mut App) {
             false => value,
         }
     };
+
+    let kwait = app.detail_kwait.as_ref();
+    let linux_only = || "Linux only".to_string();
 
     let listening: Vec<String> = app
         .detail_sockets
@@ -414,7 +418,37 @@ pub fn detail(f: &mut Frame<'_>, area: Rect, app: &mut App) {
         "IO trend",
         trend_text(&series.io, width, |v| format!("{} peak", human_bps(v as f64))),
     ));
+    // WAIT% says *that* it is blocked; these say on what. A `D`-state
+    // process is the classic incident question, and the answer was in
+    // `/proc` all along. Last among the fields so the ones above keep their
+    // place on an ordinary terminal, and directly above the stack frames
+    // they introduce.
+    rows.extend([
+        field("Wchan", elsewhere(kwait.map_or_else(linux_only, |k| k.wchan_text()))),
+        field(
+            "Syscall",
+            elsewhere(kwait.map_or_else(linux_only, |k| {
+                k.syscall_text(|fd| {
+                    let fd = u32::try_from(fd).ok()?;
+                    files.as_deref()?.iter().find(|f| f.fd == fd).map(|f| f.target.clone())
+                })
+            })),
+        ),
+        field(
+            "Thr waits",
+            elsewhere(kwait.map_or_else(linux_only, |k| {
+                k.threads_text(inner.width.saturating_sub(11) as usize)
+            })),
+        ),
+        field("Kstack", elsewhere(kwait.map_or_else(linux_only, |k| k.stack_text()))),
+    ]);
     debug_assert_eq!(rows.len(), DETAIL_FIELDS, "DETAIL_FIELDS must match what is drawn");
+
+    // The kernel stack first among the lists: when it is there, it is what
+    // the pane was opened for.
+    for frame in kwait.map_or(&[][..], |k| k.stack.frames()) {
+        rows.push(field("stack", frame.clone()));
+    }
 
     // The descriptors the process is holding, after the sockets, which are
     // listed with their addresses just below. Both scroll with the fields.

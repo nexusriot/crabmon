@@ -112,6 +112,15 @@ run on.
   allocating; per-process history no longer shifts its whole buffer every
   sample. On 3000 processes a view rebuild went from about 1.5 ms to 0.2 ms
   and a tick from about 5 ms to 1 ms (release build).
+- **Where a process is stuck.** The detail pane gains Wchan, Syscall, Thr
+  waits and Kstack: the kernel function a process is asleep in, the system
+  call it is blocked in with the file behind its descriptor (`read on fd 7 →
+  /mnt/nfs/data.db`), a count of what every thread is waiting in, and the
+  kernel stack, listed frame by frame. A thread in `D` state is preferred
+  over the main thread. Each line says what it lacks — "needs root", "not
+  readable (needs root, or kernel.yama.ptrace_scope=0)" — instead of a blank.
+  Read once when the pane opens, Linux only, and never for `--remote` or
+  `--replay`.
 
 ### Changed
 

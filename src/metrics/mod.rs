@@ -12,6 +12,7 @@ pub mod gpu;
 pub mod identity;
 pub mod ioprio;
 pub mod kmsg;
+pub mod kstack;
 pub mod kstat;
 pub mod meminfo;
 pub mod netclass;

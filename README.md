@@ -88,6 +88,17 @@ capture is written here:
   it was started with — with the values of variables that look like
   credentials withheld, because a monitor is a thing people screenshot into
   tickets and project onto a wall during an incident.
+  For a process that is stuck, the pane says **where in the kernel**: its
+  wait channel, the system call it is blocked in — with the file behind the
+  descriptor, `read on fd 7 → /mnt/nfs/data.db` — and the kernel stack under
+  it, plus a count of what every thread is waiting in (`38
+  futex_wait_queue · 2 ep_poll`). WAIT% says a process is blocked; this says
+  on what, which is the difference between "the disk is slow" and "the NFS
+  server is gone". When one thread is in `D` state it is the one shown, not
+  the main thread idling in `epoll_wait` beside it. The wait channel needs
+  only your own process; the syscall needs root where
+  `kernel.yama.ptrace_scope` is 1, and the stack needs root everywhere — the
+  pane says which, rather than showing a blank. Linux only.
   Threads are hidden by default (`H` shows them), so the list reflects processes
   rather than every kernel task, and `o` folds a subtree away — a browser with
   two hundred children otherwise buries everything else, which is the opposite
@@ -1798,8 +1809,8 @@ thing for something other than a person.
 - Process control acts on a local PID, so it is refused outright under
   `--remote` and `--replay`: the PIDs on screen belong to another machine or
   another time, and a local process holding the same number is a different
-  program. The detail pane's sockets, open files and listening ports say
-  "not on this host" there for the same reason.
+  program. The detail pane's sockets, open files, listening ports and kernel
+  wait say "not on this host" there for the same reason.
 - CPU affinity, IO priority (`ioprio_set`), per-disk IO rates and saturation (`/proc/diskstats`), GPU
   statistics (`/sys/class/drm`), cgroup limits and the file-descriptor count
   (`/proc/<pid>/fd`, `/proc/<pid>/limits`) are **Linux-only**. Those panels and

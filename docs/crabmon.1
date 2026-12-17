@@ -295,7 +295,11 @@ Move the selection.
 .TP
 .B Enter
 Open the process detail pane, or \(em in the grouped view \(em open the selected
-group, filtering the process table down to the processes inside it.
+group, filtering the process table down to the processes inside it. On Linux
+the pane also says where a process is waiting in the kernel: its wait channel,
+the system call it is blocked in and the file behind that call's descriptor,
+and its kernel stack (which needs root), taken from a thread in \fBD\fR state
+when there is one.
 .TP
 .B W
 Show the fleet table, or go back to the dashboard from it. Only meaningful

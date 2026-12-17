@@ -954,6 +954,41 @@ fn the_detail_pane_says_how_a_process_stands_with_the_oom_killer() {
     assert!(screen.contains("nginx.service"), "{screen}");
 }
 
+/// WAIT% says a process is blocked; the pane has to say on what — the
+/// syscall, the file behind its descriptor, and the kernel stack under it.
+#[test]
+fn the_detail_pane_says_where_a_process_is_stuck_in_the_kernel() {
+    use crabmon::metrics::kstack::{KernelWait, Stack, Syscall};
+
+    let mut app = common::app();
+    app.mode = crabmon::Mode::Detail;
+    let pid = app.selected_row().expect("the fixture has processes").pid;
+    app.detail_files =
+        Some(vec![crabmon::metrics::fds::OpenFile { fd: 7, target: "/mnt/nfs/data.db".into() }]);
+    app.detail_kwait = Some(KernelWait {
+        readable: true,
+        tid: pid,
+        state: Some('D'),
+        wchan: Some("rpc_wait_bit_killable".into()),
+        syscall: Syscall::In { nr: 0, name: Some("read"), fd: Some(7) },
+        stack: Stack::Frames(vec!["rpc_wait_bit_killable [sunrpc]".into(), "nfs_read".into()]),
+        threads: vec![("rpc_wait_bit_killable".into(), 1)],
+        thread_total: 1,
+    });
+
+    let screen = screen(&mut app, 120, 80);
+    assert!(screen.contains("Wchan"), "{screen}");
+    assert!(screen.contains("read on fd 7 → /mnt/nfs/data.db"), "{screen}");
+    assert!(screen.contains("2 frames, listed below"), "{screen}");
+    assert!(screen.contains("rpc_wait_bit_killable [sunrpc]"), "{screen}");
+
+    // Without root the stack is withheld, and the pane says why.
+    app.detail_kwait = Some(KernelWait { stack: Stack::NeedsRoot, ..Default::default() });
+    let screen = crate::screen(&mut app, 120, 80);
+    assert!(screen.contains("needs root"), "{screen}");
+    assert!(screen.contains("not readable"), "{screen}");
+}
+
 /// A monitor is a thing people screenshot into tickets and project onto a
 /// wall during an incident.
 #[test]

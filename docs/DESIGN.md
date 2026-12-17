@@ -103,6 +103,7 @@ src/
     kmsg.rs          OOM kills, crashes and IO errors from /dev/kmsg
     ioprio.rs        IO scheduling class and level
     procdetail.rs    OOM score, cgroup path and environment, per process
+    kstack.rs        wait channel, blocked syscall and kernel stack, per process
     meminfo.rs       the buffers/cache breakdown
     procgroup.rs     per-process cgroup paths, and what they mean
     sockets.rs       /proc/net joined against a process's fd table

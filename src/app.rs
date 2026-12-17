@@ -325,6 +325,9 @@ pub struct App {
     pub detail_ioprio: Option<crate::metrics::ioprio::IoPriority>,
     pub detail_cgroup: Option<String>,
     pub detail_env: Option<Vec<crate::metrics::procdetail::EnvVar>>,
+    /// Where it is waiting in the kernel: wait channel, system call and
+    /// kernel stack. `None` off Linux and for processes on another host.
+    pub detail_kwait: Option<crate::metrics::kstack::KernelWait>,
     /// Where actions are logged. `None` disables the audit log.
     pub audit_path: Option<PathBuf>,
     /// Newest-first audit entries, loaded when the viewer opens.
@@ -432,6 +435,7 @@ impl App {
             detail_ioprio: None,
             detail_cgroup: None,
             detail_env: None,
+            detail_kwait: None,
             audit_path: None,
             audit_entries: Vec::new(),
             rows: Vec::new(),
@@ -1556,6 +1560,7 @@ impl App {
                     + self.detail_sockets.len()
                     + self.detail_files.as_ref().map_or(0, Vec::len)
                     + self.detail_env.as_ref().map_or(0, Vec::len)
+                    + self.detail_kwait.as_ref().map_or(0, |k| k.stack.frames().len())
             }
             _ => 0,
         }
@@ -1807,6 +1812,7 @@ impl App {
                         local.then(|| crate::metrics::procdetail::cgroup_path(pid)).flatten();
                     self.detail_env =
                         local.then(|| crate::metrics::procdetail::environment(pid)).flatten();
+                    self.detail_kwait = local.then(|| crate::metrics::kstack::read(pid)).flatten();
                     self.open_popup(Mode::Detail);
                 }
             }
