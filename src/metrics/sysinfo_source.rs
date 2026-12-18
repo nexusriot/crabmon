@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sysinfo::{
-    Components, CpuRefreshKind, Disks, MemoryRefreshKind, Networks, ProcessRefreshKind,
-    ProcessStatus, RefreshKind, System, UpdateKind, Users,
+    Components, CpuRefreshKind, Disks, MemoryRefreshKind, Networks, Pid, ProcessRefreshKind,
+    ProcessStatus, ProcessesToUpdate, RefreshKind, System, UpdateKind, Users,
 };
 
 use super::diskstats::{self, DeviceRates, DiskCounters, DiskStats};
@@ -121,6 +121,8 @@ pub struct SysinfoSource {
     kstat: kstat::KstatReader,
     /// `/proc/net/snmp` and friends, kept for the next sample's deltas.
     tcp: netstat::TcpReader,
+    /// `/proc/interrupts` and `/proc/softirqs`, kept for the next deltas.
+    irq: super::irq::IrqReader,
     /// Follows `/dev/kmsg`. Opened once and drained per sample: the device
     /// replays the whole ring on open, which is what makes an OOM kill from
     /// twenty minutes ago visible the moment crabmon starts.
@@ -128,6 +130,10 @@ pub struct SysinfoSource {
     /// Last `usage_usec` per cgroup, so its CPU reads as a rate rather than
     /// as a total since the container started.
     prev_cgroup_usage: HashMap<String, cgroup::CgroupCounters>,
+    /// Each cgroup's `memory.max` and `cpu.max`, read again at every relist
+    /// rather than every sample: two of the eight files read per group, for
+    /// settings that change when somebody runs `docker update`.
+    cgroup_limits: HashMap<String, cgroup::CgroupLimits>,
     /// Container id → name, from the runtimes' own files.
     container_names: containers::ContainerNames,
 
@@ -152,12 +158,30 @@ pub struct SysinfoSource {
     /// by can be the real one; see `effective_interval`.
     last_sampled: Option<Instant>,
     host: HostInfo,
-    sample_ticks: HashMap<u32, u64>,
+    /// Each task's start time as the previous sample read it. A row gets a
+    /// precise identity only if this sample reads the same: the same PID
+    /// with the same start time is one process, alive the whole time, so
+    /// nothing sysinfo read in between can belong to a replacement. This
+    /// used to be a separate read of every task's `stat` before the refresh,
+    /// which was a third read of the same file per task per sample.
+    prev_ticks: HashMap<u32, u64>,
+    /// Whether anything is showing thread rows: `H` in the interface, or a
+    /// stream whose reader might press it. Shared, so the interface can flip
+    /// it while sampling runs on another thread.
+    threads_wanted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the last refresh listed threads.
+    threads_listed: bool,
+    /// The processes and threads whose command line, executable, working
+    /// directory and user have been read, by PID and sysinfo's start time,
+    /// so a recycled PID is read again; see `read_new_identities`.
+    identities_read: HashMap<u32, u64>,
     /// Each process's major-fault counter at the last sample, with the start
     /// time it belonged to, so a recycled PID starts a fresh rate.
     prev_majflt: HashMap<u32, (u64, u64)>,
     /// Read each task's run-queue wait from `schedstat`; see `[procs] wait`.
     read_wait: bool,
+    /// Every exit, from the kernel; see `exits`. Off until `with_exits`.
+    exits: super::exits::ExitReader,
     /// Whether the kernel's block-IO delay accounting is on, checked again
     /// at every relist so `sysctl kernel.task_delayacct=1` takes effect.
     delayacct: bool,
@@ -182,30 +206,47 @@ fn is_container_overlay(mount: &str, fs: &str) -> bool {
     fs == "overlay" && mount != "/"
 }
 
-fn process_refresh_kind() -> ProcessRefreshKind {
-    // `OnlyIfNotSet` keeps the per-tick cost near the old cpu+memory-only refresh
-    // while still populating the columns the detail pane needs for new processes.
-    ProcessRefreshKind::nothing()
-        .with_cpu()
-        .with_memory()
-        .with_disk_usage()
-        // Refreshing the task list became opt-in in sysinfo 0.33; without it
-        // `Process::tasks()` goes stale, which is not just a wrong THR
-        // column — `threads_are_distinguishable` decides from it whether
-        // this platform can tell a thread from a process at all, and so
-        // whether `H` has anything to hide.
-        .with_tasks()
+fn process_refresh_kind(threads: bool) -> ProcessRefreshKind {
+    // The per-sample refresh reads only what changes: CPU and IO counters.
+    // A process's command line, executable, working directory and user are
+    // read once, when it is first seen; see `identity_refresh_kind`. Asked for
+    // here as `OnlyIfNotSet`, sysinfo tried again on every sample wherever
+    // the first try came back empty: every kernel thread (no executable, no
+    // command line) and, run unprivileged, every other user's process
+    // (`EACCES`), two or three failed reads each, a few thousand a second.
+    // Asking for users also read every thread's `status` on every sample.
+    let kind = ProcessRefreshKind::nothing().with_cpu().with_memory().with_disk_usage();
+    // With tasks, sysinfo lists every thread as a process of its own and
+    // reads its `stat`, `statm` and `io` on every sample: on a machine with two
+    // threads per process, two thirds of the sampling cost, for rows nothing
+    // shows until `H` is pressed. So they are listed only while something
+    // wants them; see `SysinfoSource::threads_wanted`. `nothing()` turns
+    // tasks *on* (sysinfo counts them as processes by default), so off has to
+    // be said explicitly.
+    with_tasks(kind, threads)
+}
+
+/// What is read once per process (or thread), the sample it first appears in.
+/// Tasks are asked for exactly as the sample's own refresh did, because a
+/// refresh of a process sets its task list to whatever this one found.
+fn identity_refresh_kind(threads: bool) -> ProcessRefreshKind {
+    let kind = ProcessRefreshKind::nothing()
         .with_user(UpdateKind::OnlyIfNotSet)
         .with_cmd(UpdateKind::OnlyIfNotSet)
         .with_exe(UpdateKind::OnlyIfNotSet)
-        .with_cwd(UpdateKind::OnlyIfNotSet)
+        .with_cwd(UpdateKind::OnlyIfNotSet);
+    with_tasks(kind, threads)
 }
 
-fn refresh_kind() -> RefreshKind {
+fn with_tasks(kind: ProcessRefreshKind, threads: bool) -> ProcessRefreshKind {
+    if threads { kind.with_tasks() } else { kind.without_tasks() }
+}
+
+fn refresh_kind(threads: bool) -> RefreshKind {
     RefreshKind::nothing()
         .with_cpu(CpuRefreshKind::nothing().with_usage().with_frequency())
         .with_memory(MemoryRefreshKind::nothing().with_ram().with_swap())
-        .with_processes(process_refresh_kind())
+        .with_processes(process_refresh_kind(threads))
 }
 
 /// The numeric user id, where the platform has one.
@@ -278,8 +319,21 @@ impl SysinfoSource {
         use anyhow::Context;
         let unsupported = "this platform cannot be monitored";
         let _quiet = super::bsd::MuteStderr::new();
-        let mut sys = System::new_with_specifics(refresh_kind()).context(unsupported)?;
-        sys.refresh_specifics(refresh_kind());
+        // Without threads: whether they are wanted is only known once the
+        // caller has said (`with_threads`), and the first sample lists them
+        // if so. Listing them here cost two full passes over every thread
+        // at every start, which a `--once` or `--watch-rule` pays in full.
+        let mut sys = System::new_with_specifics(refresh_kind(false)).context(unsupported)?;
+        sys.refresh_specifics(refresh_kind(false));
+        // The start time each task had at construction, so the first sample
+        // can already vouch for an identity; see `prev_ticks`.
+        let prev_ticks = sys
+            .processes()
+            .keys()
+            .filter_map(|pid| {
+                super::control::start_ticks(pid.as_u32()).map(|ticks| (pid.as_u32(), ticks))
+            })
+            .collect();
 
         // The device lists are optional extras: a platform without networks
         // or sensors (sysinfo marks iOS networks unsupported, for one) still
@@ -356,8 +410,10 @@ impl SysinfoSource {
             prev_rapl_uj: None,
             kstat: kstat::KstatReader::new(),
             tcp: netstat::TcpReader::new(),
+            irq: super::irq::IrqReader::new(),
             kmsg: kmsg::KmsgReader::open(),
             prev_cgroup_usage: HashMap::new(),
+            cgroup_limits: HashMap::new(),
             container_names: containers::ContainerNames::default(),
             virtual_prefixes,
             nvidia_smi: use_nvidia_smi.then(gpu::NvidiaSmi::spawn),
@@ -371,15 +427,34 @@ impl SysinfoSource {
             net: procnet::NetTracker::default(),
             last_sampled: None,
             host,
-            sample_ticks: HashMap::new(),
+            prev_ticks,
+            threads_wanted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            threads_listed: false,
+            identities_read: HashMap::new(),
             prev_majflt: HashMap::new(),
             read_wait: false,
+            exits: super::exits::ExitReader::off("[procs] exits is off"),
             delayacct: super::waits::delayacct_on(),
             clock_ticks: super::waits::clock_ticks(),
             waits: super::waits::WaitTracker::default(),
             churn: super::waits::ChurnTracker::default(),
             notes: None,
         })
+    }
+
+    /// Whether thread rows are sampled. On by default; the interface turns it
+    /// off while `H` hides them, and `--serve` never exports them. WAIT% and
+    /// IOWAIT are sums over threads, so those keep threads listed whatever
+    /// this says.
+    pub fn with_threads(self, wanted: bool) -> SysinfoSource {
+        self.threads_wanted.store(wanted, std::sync::atomic::Ordering::Relaxed);
+        self
+    }
+
+    fn threads_needed(&self) -> bool {
+        self.threads_wanted.load(std::sync::atomic::Ordering::Relaxed)
+            || self.read_wait
+            || self.delayacct
     }
 
     /// Watch systemd units for failures and restart loops. Linux only: there
@@ -412,6 +487,14 @@ impl SysinfoSource {
     /// wait`. Linux only.
     pub fn with_wait(mut self, read_wait: bool) -> SysinfoSource {
         self.read_wait = read_wait && cfg!(target_os = "linux");
+        self
+    }
+
+    /// Hear about every process that exits; see `[procs] exits`.
+    pub fn with_exits(mut self, on: bool) -> SysinfoSource {
+        if on {
+            self.exits = super::exits::ExitReader::start();
+        }
         self
     }
 
@@ -478,10 +561,40 @@ impl SysinfoSource {
             u.refresh();
         }
         self.dev_key_cache.clear();
+        self.cgroup_limits.clear();
         // Picks up nice values changed by anything other than crabmon.
         self.nice_cache.clear();
         self.delayacct = super::waits::delayacct_on();
         true
+    }
+
+    /// Read the command line, executable, working directory and user of the
+    /// processes (and threads) this sample saw for the first time, in one
+    /// refresh of just those. Once per process: a read that fails (a kernel
+    /// thread has no executable; another user's is not ours to read) is not
+    /// tried again on every sample. A process that execs is caught by
+    /// `ExecCache`, from the `stat` the sample reads anyway.
+    fn read_new_identities(&mut self) {
+        let procs = self.sys.processes();
+        let fresh: Vec<Pid> = procs
+            .iter()
+            .filter(|(pid, p)| self.identities_read.get(&pid.as_u32()) != Some(&p.start_time()))
+            .map(|(pid, _)| *pid)
+            .collect();
+        self.identities_read.retain(|pid, _| procs.contains_key(&Pid::from_u32(*pid)));
+        if fresh.is_empty() {
+            return;
+        }
+        self.sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&fresh),
+            false,
+            identity_refresh_kind(self.threads_listed),
+        );
+        for pid in fresh {
+            if let Some(p) = self.sys.process(pid) {
+                self.identities_read.insert(pid.as_u32(), p.start_time());
+            }
+        }
     }
 
     fn device_key(&mut self, device: &str, stats: &DiskStats) -> Option<String> {
@@ -500,6 +613,7 @@ impl SysinfoSource {
         // those are summed over.
         let mut task_counters: HashMap<u32, super::waits::TaskCounters> = HashMap::new();
         let mut tasks_of: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut next_ticks: HashMap<u32, u64> = HashMap::with_capacity(self.prev_ticks.len());
 
         // One `ss` run for the whole table, before the loop. `None` where it
         // cannot be run, which leaves every row's figure unmeasured rather
@@ -528,7 +642,9 @@ impl SysinfoSource {
                 .map(|u| u.name().to_string())
                 .map(|n| super::bsd::user_name(uid_of(p), n));
 
-            let is_process = p.tasks().is_some();
+            // Without tasks listed, sysinfo knows no threads at all, and every
+            // entry is a process (with `tasks()` empty, not a thread's).
+            let is_process = !self.threads_listed || p.tasks().is_some();
             let netns = match self.netns_of.get(&pid_u) {
                 Some((seen, ns)) if *seen == start_time => *ns,
                 _ => {
@@ -548,6 +664,9 @@ impl SysinfoSource {
             let task = stat.as_deref().and_then(super::control::parse_task_stat);
             let now_stat = task.map(|(counters, _)| counters);
             let ticks = now_stat.map(|c| c.start_ticks);
+            if let Some(t) = ticks {
+                next_ticks.insert(pid_u, t);
+            }
             // setrlimit can change the denominator without changing the PID
             // or the number of open files. Keep count and limit together.
             let descriptors = self.fd_sweep.sample(pid_u, ticks, || {
@@ -655,7 +774,7 @@ impl SysinfoSource {
                 // the whole refresh. A replacement during collection must not
                 // acquire the old row's name and a new process's control token.
                 start_time_ticks: self
-                    .sample_ticks
+                    .prev_ticks
                     .get(&pid_u)
                     .copied()
                     .filter(|ticks| now_stat.map(|c| c.start_ticks) == Some(*ticks)),
@@ -668,7 +787,14 @@ impl SysinfoSource {
                 // this the column reads 0 for a live process, which is not a
                 // number any process can have. (sysinfo 0.30 included the
                 // main task; 0.33 onwards does not.)
-                threads: p.tasks().map(|t| t.len() + 1),
+                threads: match self.threads_listed {
+                    true => p.tasks().map(|t| t.len() + 1),
+                    // The kernel's own count, from the `stat` already read.
+                    // Every entry is a process here, so one whose `stat` is
+                    // gone (it exited mid-sample) still gets a count: `None`
+                    // is what marks a thread row, and would hide it as one.
+                    false => Some(now_stat.and_then(|c| c.threads).map_or(1, |n| n as usize)),
+                },
                 read_bps,
                 write_bps,
                 nice,
@@ -684,6 +810,7 @@ impl SysinfoSource {
             });
         }
 
+        self.prev_ticks = next_ticks;
         // Drop bookkeeping for processes that have exited so the map does not
         // grow without bound on a long-running session.
         self.prev_proc_io.retain(|pid, _| seen.contains(pid));
@@ -745,7 +872,17 @@ impl SysinfoSource {
             d.refresh(relist);
         }
         if let Some(c) = &mut self.components {
-            c.refresh(relist);
+            if relist {
+                c.refresh(true);
+            } else {
+                // `Components::refresh` walks every sensor directory again
+                // and re-reads each sensor's `name` and `device/model`, two
+                // opens per sensor per sample for text that never changes;
+                // a component's own refresh reads just its temperature.
+                for sensor in c.iter_mut() {
+                    sensor.refresh();
+                }
+            }
         }
     }
 
@@ -886,9 +1023,14 @@ impl SysinfoSource {
         let mut out = Vec::with_capacity(paths.len());
         let mut usage: HashMap<String, cgroup::CgroupCounters> =
             HashMap::with_capacity(paths.len());
+        let mut limits_now = HashMap::with_capacity(paths.len());
         for path in paths {
             let prev = self.prev_cgroup_usage.get(&path).copied();
-            let Some((stat, now)) = cgroup::read_stat(&path, prev, secs) else { continue };
+            let known = self.cgroup_limits.get(&path).copied();
+            let Some((stat, now, limits)) = cgroup::read_stat(&path, prev, secs, known) else {
+                continue;
+            };
+            limits_now.insert(path.clone(), limits);
             usage.insert(path.clone(), now);
             if stat.is_interesting() {
                 out.push(stat);
@@ -897,6 +1039,7 @@ impl SysinfoSource {
         // Dropped groups take their previous usage with them, so a container
         // id reused later starts a fresh rate rather than a huge delta.
         self.prev_cgroup_usage = usage;
+        self.cgroup_limits = limits_now;
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }
@@ -948,21 +1091,19 @@ pub fn effective_interval(last: Option<Instant>, now: Instant, dt: Duration) -> 
 }
 
 impl MetricSource for SysinfoSource {
+    fn threads_switch(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.threads_wanted.clone())
+    }
+
     fn snapshot(&mut self, dt: Duration) -> Snapshot {
         let total = self.start_timer();
         let relist = self.relist_if_due();
         self.kmsg.drain();
 
-        self.sample_ticks = self
-            .sys
-            .processes()
-            .keys()
-            .filter_map(|pid| {
-                super::control::start_ticks(pid.as_u32()).map(|ticks| (pid.as_u32(), ticks))
-            })
-            .collect();
         let quiet = super::bsd::MuteStderr::new();
-        self.sys.refresh_specifics(refresh_kind());
+        self.threads_listed = self.threads_needed();
+        self.sys.refresh_specifics(refresh_kind(self.threads_listed));
+        self.read_new_identities();
         drop(quiet);
         self.refresh_lists(relist);
         self.observe("refresh", total, !self.sys.cpus().is_empty());
@@ -1012,6 +1153,9 @@ impl MetricSource for SysinfoSource {
         let tcp = self.tcp.sample(secs);
         self.observe("tcp", start, tcp.is_some());
         let start = self.start_timer();
+        let irq = self.irq.sample();
+        self.observe("irq", start, irq.is_some());
+        let start = self.start_timer();
         self.fd_sweep.begin(started, self.count_fds);
         if self.fd_sweep.age_ms == Some(0) {
             self.fd_limits.clear();
@@ -1020,6 +1164,16 @@ impl MetricSource for SysinfoSource {
         let mut procs = self.collect_procs(secs);
         self.observe("processes", start, !procs.is_empty());
         let churn = self.churn.update(&procs);
+        let start = self.start_timer();
+        let names: HashMap<u32, &str> = procs
+            .iter()
+            .filter(|r| r.threads.is_some())
+            .map(|r| (r.pid, r.name.as_str()))
+            .collect();
+        let (exits, exits_unavailable) =
+            self.exits.sample(secs, &|pid| names.get(&pid).map(|n| n.to_string()));
+        drop(names);
+        self.observe("exits", start, exits.is_some());
         let notes = self.notes.as_mut().map(|n| n.poll()).unwrap_or_default();
         let start = self.start_timer();
         let netns = self.collect_netns(&procs, secs);
@@ -1082,11 +1236,14 @@ impl MetricSource for SysinfoSource {
             cpu_time,
             vm,
             tcp,
+            irq,
             storage,
             smart_unreadable,
             units: units_now.0,
             units_unreadable: units_now.1,
             churn,
+            exits,
+            exits_unavailable,
             notes,
             taken_at_unix: now_unix(),
         };
@@ -1308,6 +1465,93 @@ mod tests {
             }
         }
         assert!(checked > 0, "no process could be cross-checked against /proc");
+    }
+
+    /// Found measuring on a real host: with threads listed, sysinfo read four
+    /// files for every thread on every sample, two thirds of the sampling
+    /// cost on a box with two threads per process, for rows `H` hides.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn threads_are_sampled_only_while_wanted_and_counted_either_way() {
+        use crate::metrics::MetricSource;
+        // This test binary runs its tests on threads of its own, so it has
+        // thread rows to lose.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let helper = std::thread::spawn(move || {
+            let tid = std::fs::read_link("/proc/thread-self").unwrap();
+            tx.send(tid.file_name().unwrap().to_string_lossy().parse::<u32>().unwrap()).unwrap();
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        let helper_tid = rx.recv().unwrap();
+        let me = std::process::id();
+        let mut source = SysinfoSource::new(Vec::new(), false).unwrap().with_threads(false);
+        let snap = source.snapshot(Duration::from_millis(1));
+        let mine: Vec<_> = snap.procs.iter().filter(|r| r.pid == me).collect();
+        assert_eq!(mine.len(), 1, "this process is listed once");
+        assert!(snap.procs.iter().all(|r| r.threads.is_some()), "a thread row was sampled");
+        // Not merely unmarked: absent. Found on a real host, where sysinfo
+        // went on listing every thread, which then passed for a process.
+        assert!(
+            !snap.procs.iter().any(|r| r.pid == helper_tid),
+            "a thread was listed as a process"
+        );
+        // The other tests start and stop threads of their own meanwhile, so
+        // the count is only known to include this one's helper.
+        assert!(mine[0].threads.unwrap() >= 2, "{:?}", mine[0].threads);
+        assert!(mine[0].start_time_ticks.is_some(), "the first sample vouches for identity");
+
+        // Pressing H: the next sample lists them.
+        source.threads_switch().unwrap().store(true, std::sync::atomic::Ordering::Relaxed);
+        let snap = source.snapshot(Duration::from_millis(1));
+        assert!(snap.procs.iter().any(|r| r.threads.is_none()), "no thread rows once wanted");
+        let thread = snap.procs.iter().find(|r| r.pid == helper_tid).expect("thread row");
+        assert!(thread.threads.is_none(), "a thread row is marked as one");
+        // Read once, when the thread was first listed, like a process.
+        assert!(thread.user.is_some() && !thread.exe.is_empty(), "{thread:?}");
+        assert_eq!(snap.procs.iter().filter(|r| r.pid == me && r.threads.is_some()).count(), 1);
+        // And hiding them again drops them.
+        source.threads_switch().unwrap().store(false, std::sync::atomic::Ordering::Relaxed);
+        let snap = source.snapshot(Duration::from_millis(1));
+        let odd: Vec<_> = snap
+            .procs
+            .iter()
+            .filter(|r| r.threads.is_none())
+            .map(|r| (r.pid, r.name.clone(), r.state))
+            .collect();
+        assert!(odd.is_empty(), "{odd:?}");
+        assert!(!snap.procs.iter().any(|r| r.pid == helper_tid), "hiding left the thread behind");
+        assert!(
+            snap.procs.iter().find(|r| r.pid == me).unwrap().start_time_ticks.is_some(),
+            "identity survives the switch"
+        );
+        helper.join().unwrap();
+    }
+
+    /// The command line, executable, working directory and user are read once,
+    /// in a refresh of just the processes new to the sample. That refresh
+    /// must neither miss a process nor, with threads listed, turn it into a
+    /// thread (sysinfo sets a refreshed process's task list to what that
+    /// refresh found); and what it read must outlast later samples, which
+    /// no longer ask for it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_started_mid_run_is_identified_once_and_stays_a_process() {
+        use crate::metrics::MetricSource;
+        let mut source = SysinfoSource::new(Vec::new(), false).unwrap().with_threads(true);
+        source.snapshot(Duration::from_millis(1));
+        let mut child = std::process::Command::new("sleep").arg("4.321").spawn().unwrap();
+        let pid = child.id();
+        for round in 0..3 {
+            let snap = source.snapshot(Duration::from_millis(1));
+            let row = snap.procs.iter().find(|r| r.pid == pid).expect("the child is listed");
+            assert_eq!(row.threads, Some(1), "round {round}: {row:?}");
+            assert!(row.cmd.contains("4.321"), "round {round}: {row:?}");
+            assert!(row.exe.ends_with("sleep"), "round {round}: {row:?}");
+            assert!(!row.cwd.is_empty() && row.user.is_some(), "round {round}: {row:?}");
+            assert!(row.mem > 0 && row.virt >= row.mem, "round {round}: {row:?}");
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]

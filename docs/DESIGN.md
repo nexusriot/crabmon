@@ -27,6 +27,7 @@ completions/         bash, zsh and fish
 scripts/build.sh     the build driver; build-deb.sh is an alias CI still uses
 scripts/embed-snapshot.py  puts a captured frame into README.md
 scripts/e2e-ssh.py   opt-in checks against a real SSH host
+scripts/cost-probe.sh  system calls, CPU and frame size per sample, for comparing builds
 src/                 the library, plus a thin binary
 tests/               eight integration suites, including local and container E2E
 ```
@@ -64,6 +65,7 @@ src/
   remote.rs          monitoring another host over SSH
   sampler.rs         sampling on a worker thread
   diff.rs            comparing two snapshots
+  report.rs          a recording as one self-contained HTML page, `--report`
   doctor.rs          what this host lets crabmon measure, for `--doctor`
   events.rs          the `E` timeline, derived from consecutive snapshots
   watch.rs           the headless wait-for-a-condition mode
@@ -84,6 +86,8 @@ src/
     gpu.rs           /sys/class/drm and nvidia-smi
     cgroup.rs        cgroup v1/v2 limits
     psi.rs           /proc/pressure stall information
+    irq.rs           /proc/interrupts and /proc/softirqs as per-CPU rates, busiest sources
+    exits.rs         every process exit from taskstats (netlink), summed by command over a minute
     kstat.rs         CPU time by mode from /proc/stat, paging from /proc/vmstat
     netstat.rs       TCP health from /proc/net/snmp, netstat and sockstat
     containers.rs    container names from the runtimes' own files
@@ -103,6 +107,7 @@ src/
     kmsg.rs          OOM kills, crashes and IO errors from /dev/kmsg
     ioprio.rs        IO scheduling class and level
     procdetail.rs    OOM score, cgroup path and environment, per process
+    procfs.rs        reading kernel pseudo-files without a size probe per file
     kstack.rs        wait channel, blocked syscall and kernel stack, per process
     meminfo.rs       the buffers/cache breakdown
     procgroup.rs     per-process cgroup paths, and what they mean
@@ -118,6 +123,7 @@ src/
     mem.rs           memory, swap and cgroup gauges
     procs.rs         the process table and the grouped view
     psi.rs           pressure gauges
+    irq.rs           where interrupts land, under the CPU layout's cores
     kernel.rs        what the kernel has complained about
     power.rs         battery and package power
     net.rs           interface table and RX/TX chart
@@ -126,7 +132,7 @@ src/
     gpu.rs           GPU rows
     fleet.rs         one row per host, when several are being watched
     popups.rs        signal, confirm, renice, affinity, ionice, seek, unit,
-                     silence, detail, help, alerts, audit log, events
+                     silence, detail, help, alerts, audit log, events, exits
 ```
 
 ## The metric boundary
@@ -270,12 +276,29 @@ counters produces a gap rather than an absurd spike.
 - **Device lists** — `Networks::refresh(false)` and friends only update entries
   already in the list. `refresh(true)` is what discovers hot-plugged disks, new
   containers and fresh VPN interfaces, so the source re-lists every 5 seconds.
+  Sensors are the exception: `Components::refresh` walks every hwmon
+  directory and re-reads each sensor's name, so between relists each
+  component reads only its own temperature. A cgroup's `memory.max` and
+  `cpu.max` are settings, not measurements, and are read at the relist too.
   (Before sysinfo 0.33 these were `refresh()` and `refresh_list()`.)
 - **Task lists** — `Process::tasks()` is the set of *sub*tasks and excludes the
   main thread, so the thread count is `len() + 1`. sysinfo 0.30 included the
   main task; 0.33 onwards does not, and refreshing the list is opt-in
   (`ProcessRefreshKind::with_tasks`). A live cross-check against
-  `/proc/<pid>/task` is what caught both.
+  `/proc/<pid>/task` is what caught both. Tasks are listed only while
+  something wants them — `H`, WAIT%, delay accounting, or a `--stream`
+  reader who might press `H` — because every listed thread costs its own
+  `stat`, `statm` and `io` reads each sample; otherwise THR comes from
+  `num_threads` in the `stat` already read. `ProcessRefreshKind::nothing()`
+  turns tasks *on*, so off is `without_tasks()`, said explicitly; a test
+  checks a helper thread is absent, not merely unmarked.
+- **Identity fields** — a process's command line, executable, working
+  directory and user are read once, by a second refresh of only the PIDs new
+  to a sample. Asked for as `UpdateKind::OnlyIfNotSet` on every sample,
+  sysinfo retried them forever wherever the answer was empty: every kernel
+  thread, and every other user's process when unprivileged (thousands of
+  failed `readlink` calls a second). An exec is caught by `ExecCache` from
+  the `stat` read anyway.
 - **CPU modes** — `sysinfo` reports one busy figure per core, so the mode
   breakdown reads the aggregate `cpu` line of `/proc/stat` itself. `guest` and
   `guest_nice` are left out of the total because the kernel already counts
@@ -383,6 +406,19 @@ counters produces a gap rather than an absurd spike.
   The same trick applies to `getpriority` for the nice column, refreshed on the
   five-second relist cadence rather than every tick; together they cost about a
   tenth of a percent of a core.
+- **Exits** — a sampled table cannot see a process that lives 30 ms, so
+  `metrics::exits` registers for taskstats over generic netlink (all
+  possible CPUs) and reads one record per exiting task on a thread of its
+  own. Since taskstats 12 a record carries its process and an `AGROUP` flag
+  for the process's last task, so threads' CPU is held by process and a
+  process is counted once; older kernels count every record. Records are
+  summed by command between samples and kept as one bucket per sample for a
+  60-second window; distinct names per interval are capped, the rest summed
+  as `(others)`. A parent's name is read when its first child exits, since a
+  loop's shell is usually gone by the next sample. Registering needs
+  `CAP_NET_ADMIN` in the host's user and PID namespaces; anywhere else the
+  reason travels in the snapshot (`exits_unavailable`) instead of a zero.
+  `ENOBUFS` counts as an overflow, so an undercount says so.
 - **Sockets** — `/proc/net/{tcp,tcp6,udp,udp6}` keyed by inode, joined against
   the `socket:[inode]` symlinks in a process's fd table. Only ever done for the
   one process whose detail pane is open.
@@ -748,6 +784,11 @@ terminal or a runaway process:
   watchdog thread covers the same wedge for SIGTERM: once the stop flag is set
   it gives the loop a short grace period, then calls `_exit`, which is the only
   exit that cannot deadlock on a stdout lock the wedged main thread is holding.
+  Under `runuser`, `su` or `strace` the hangup goes to the wrapper, not to
+  crabmon, so the same watchdog also checks the terminal itself every half
+  second: `tcgetattr` failing with `EIO` means it has been hung up, and it
+  stops crabmon the same way. `tests/e2e_local.rs` closes a pty under a
+  process that ignores SIGHUP to prove it.
 
 ## Testing
 
@@ -818,7 +859,10 @@ the running machine, and `e2e_docker`, which builds and runs a container:
   the target) adds transient systemd units — one failing, one crash-looping —
   and checks detection, the exit status, `unit` alert messages naming the
   unit, and recovery on `reset-failed`; the units are stopped and reset
-  afterwards. Run with
+  afterwards. `--features` (tmux on the target) adds the kernel-wait pane,
+  interrupts, conntrack, `--report`, the newer `--doctor` checks and
+  thread rows on demand; every interface it starts runs under `timeout`, and
+  any left running from its binaries is killed by executable path. Run with
   `python3 scripts/e2e-ssh.py --target user@host --binary target/release/crabmon`.
 - **`tests/build_script.rs`** — the build tooling against itself: that every
   `make` target has a command behind it, that every command is reachable through
@@ -1081,6 +1125,14 @@ reads as a quiet machine.
   no" when silenced), machine state, kernel events, units in trouble, the top
   eight processes, a `diff::compare` of the dump's first frame against the
   tripping one, and the command that replays it.
+- **Reports (`report.rs`)** — one pass over the recording through
+  `record::for_each_frame`, the same frame positions `ReplaySource` and the
+  timeline scan use, so a marker lands on the frame a replay shows it on.
+  Per frame it keeps a few numbers per chart and a peak per process name,
+  never the frames themselves. Lines are downsampled to `MAX_POINTS` by
+  bucket maximum. Output is inline SVG and CSS with no script; every string
+  from the recording goes through `escape`, and `cmd`, `exe`, `cwd` and the
+  environment are never read.
 - **Diffs (`diff.rs`)** — processes are matched by PID *and* start time, so a
   recycled PID is a start and an exit rather than growth. A process has moved
   if its memory changed or its CPU moved by more than half a point; lists sort

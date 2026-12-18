@@ -10,8 +10,6 @@
 //! 800 MB of pages nobody has touched since boot is fine, and one moving
 //! 50 MB/s in and out of swap is thrashing, at exactly the same gauge reading.
 
-use std::fs;
-
 use serde::{Deserialize, Serialize};
 
 /// The aggregate `cpu` line of `/proc/stat`, in clock ticks since boot.
@@ -300,7 +298,7 @@ fn read_cpu() -> (Option<CpuTimes>, Option<u64>) {
     if !cfg!(target_os = "linux") {
         return (None, None);
     }
-    match fs::read_to_string("/proc/stat") {
+    match super::procfs::read("/proc/stat") {
         Ok(stat) => (parse_cpu_times(&stat), parse_forks(&stat)),
         Err(_) => (None, None),
     }
@@ -310,7 +308,7 @@ fn read_vm() -> Option<VmCounters> {
     if !cfg!(target_os = "linux") {
         return None;
     }
-    parse_vmstat(&fs::read_to_string("/proc/vmstat").ok()?)
+    parse_vmstat(&super::procfs::read("/proc/vmstat").ok()?)
 }
 
 /// `pswpin`/`pswpout` count pages, and a page is 64 KiB on some arm64 and

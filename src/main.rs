@@ -102,6 +102,19 @@ fn run() -> Result<()> {
     if let Some((a, b)) = &args.diff {
         return print_diff(a, b.as_deref(), &args, cfg.max_frame_bytes);
     }
+    if let Some(path) = &args.report {
+        // Today's rules, run over the recording on its own clock — the same
+        // markers a replay's timeline shows.
+        let html = crabmon::report::from_file(
+            std::path::Path::new(path),
+            cfg.alerts.clone(),
+            cfg.max_frame_bytes,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        print!("{html}");
+        io::stdout().flush()?;
+        return Ok(());
+    }
     if let Some(addr) = &args.serve {
         return serve_metrics(addr, &cfg, &args);
     }
@@ -149,6 +162,7 @@ fn live_source(cfg: &Config) -> Result<SysinfoSource> {
     .with_scan_intervals(cfg.procs.fds_interval_ms, cfg.procs.pss_interval_ms)
     .with_net(cfg.procs.net)
     .with_wait(cfg.procs.wait)
+    .with_exits(cfg.procs.exits)
     .with_notes(Some(crabmon::notes::default_path()))
     .with_units(cfg.units.settings())
     .with_smart(cfg.smart.settings()))
@@ -196,7 +210,9 @@ fn build_source(cfg: &Config, args: &Args) -> Result<Box<dyn MetricSource>> {
             }
         };
     }
-    Ok(Box::new(ThreadedSource::new(Box::new(live_source(cfg)?))))
+    // Threads are listed only while `H` shows them; the interface flips the
+    // switch when it is pressed.
+    Ok(Box::new(ThreadedSource::new(Box::new(live_source(cfg)?.with_threads(cfg.show_threads)))))
 }
 
 /// Open whatever `--record`, `--record-rotate` and `[record]` between them
@@ -465,7 +481,9 @@ fn serve_metrics(addr: &str, cfg: &Config, args: &Args) -> Result<()> {
     if let Some(spec) = &args.remote {
         return serve_fleet(addr, cfg, args, spec);
     }
-    let mut source = live_source(cfg)?;
+    // The exporter's per-process series are processes; a thread row is never
+    // exported, so none is sampled.
+    let mut source = live_source(cfg)?.with_threads(false);
     let interval = Duration::from_millis(cfg.refresh_ms);
     let collector_metrics = cfg.serve.collector_metrics;
     if collector_metrics {
@@ -1005,15 +1023,30 @@ const SHUTDOWN_GRACE: Duration = Duration::from_millis(750);
 ///
 /// A watchdog covers the same wedge for SIGTERM: if the loop is stuck inside
 /// crossterm, the process still dies instead of ignoring the signal.
+///
+/// SIGHUP does not always arrive, though. The kernel sends it to the
+/// session leader and the terminal's foreground group; under `runuser`, `su`
+/// and the like the session leader is the wrapper, which ignores it, and
+/// crabmon was left spinning on a dead terminal at a third of a core, for
+/// good. Found on a real host, where four of them had piled up. So the
+/// watchdog also asks the terminal itself: once it has hung up, every
+/// `ioctl` on it fails with `EIO`, and that is treated as SIGTERM.
 #[cfg(unix)]
 fn install_signal_handler() -> StopFlag {
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, flag.clone());
 
     let watch = flag.clone();
+    // Only a terminal that was there to begin with can be lost.
+    let tty = (0..=2).find(|&fd| terminal_state(fd) == Some(true));
     std::thread::spawn(move || {
+        let mut ticks = 0u32;
         while !watch.load(std::sync::atomic::Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(50));
+            ticks += 1;
+            if ticks.is_multiple_of(10) && tty.is_some_and(|fd| terminal_state(fd) == Some(false)) {
+                watch.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         std::thread::sleep(SHUTDOWN_GRACE);
         // Still here: the event loop is wedged, which means writing to the
@@ -1027,6 +1060,21 @@ fn install_signal_handler() -> StopFlag {
     });
 
     StopFlag(flag)
+}
+
+/// `Some(true)` for a live terminal, `Some(false)` for one that has hung up,
+/// `None` for a descriptor that is not a terminal at all.
+#[cfg(unix)]
+fn terminal_state(fd: i32) -> Option<bool> {
+    // SAFETY: `termios` is plain data, and `tcgetattr` only writes into it.
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &mut t) } == 0 {
+        return Some(true);
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::EIO) => Some(false),
+        _ => None,
+    }
 }
 
 #[cfg(not(unix))]

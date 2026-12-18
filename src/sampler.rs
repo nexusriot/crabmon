@@ -113,6 +113,9 @@ pub struct ThreadedSource {
     free_running: bool,
     /// The longest wait between two new frames since `take_longest_gap`.
     longest_gap: Duration,
+    /// The wrapped source's thread switch, taken before it moved to the
+    /// worker, so the interface can still reach it.
+    threads: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl ThreadedSource {
@@ -141,6 +144,7 @@ impl ThreadedSource {
         let error = inner.error();
         let inner_id = inner.frame_id();
         let local = inner.is_local();
+        let threads = inner.threads_switch();
         let mut health = Collector::default();
         health.observe(start.elapsed(), error.is_none() && inner_id != Some(0));
         health.losses = inner.take_losses();
@@ -226,6 +230,7 @@ impl ThreadedSource {
             received,
             free_running: cadence.is_some(),
             longest_gap: Duration::ZERO,
+            threads,
         }
     }
 
@@ -294,6 +299,10 @@ impl ThreadedSource {
 }
 
 impl MetricSource for ThreadedSource {
+    fn threads_switch(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        self.threads.clone()
+    }
+
     fn snapshot(&mut self, dt: Duration) -> Snapshot {
         self.shared_snapshot(dt).into_owned()
     }

@@ -9,7 +9,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Every long flag the parser accepts. The docs tests check this against the
 /// README, the man page and the shell completions.
-pub const LONG_FLAGS: [&str; 35] = [
+pub const LONG_FLAGS: [&str; 36] = [
     "--refresh",
     "--sort",
     "--ascending",
@@ -36,6 +36,7 @@ pub const LONG_FLAGS: [&str; 35] = [
     "--stream",
     "--alerts",
     "--diff",
+    "--report",
     "--doctor",
     "--annotate",
     "--watch",
@@ -82,6 +83,8 @@ pub struct Args {
     pub alerts: bool,
     /// Compare two snapshots, or the ends of one recording.
     pub diff: Option<(String, Option<String>)>,
+    /// Write a recording as a self-contained HTML report to stdout.
+    pub report: Option<String>,
     /// Report what this machine will and will not let crabmon see.
     pub doctor: bool,
     /// Leave a note for every crabmon sampling this machine, and exit.
@@ -148,6 +151,8 @@ OPTIONS:
         --stream             Print a JSON snapshot per line forever
         --alerts             With --serve/--stream: run alert rules headlessly
         --diff <A> [B]       Compare two snapshots, or one recording end to end
+        --report <PATH>      Write a recording as one self-contained HTML page
+                             to stdout: charts, alerts, kernel events, notes
         --doctor             Report what this host lets crabmon measure, and exit
         --annotate <TEXT>    Note TEXT on the timeline and in the recordings of
                              every crabmon sampling this host, and exit
@@ -320,6 +325,7 @@ where
                 out.annotate = Some(v);
             }
             "--alerts" => out.alerts = true,
+            "--report" => out.report = Some(take_value(&mut i, &args, inline, &flag)?),
             "--diff" => {
                 let a = take_value(&mut i, &args, inline, &flag)?;
                 // A second path may follow; one on its own means "this
@@ -405,7 +411,20 @@ where
             return Err(format!("{name} samples this host; it cannot be combined with --replay"));
         }
     }
+    // A report reads the recording it names. A second source would be
+    // ignored, and a flag that silently does nothing is worse than an error.
+    if out.report.is_some() {
+        if out.remote.is_some() || out.replay.is_some() {
+            return Err("--report reads the recording it names; it cannot be combined with \
+                        --remote or --replay"
+                .into());
+        }
+        if out.record.is_some() || out.record_rotate.is_some() {
+            return Err("--report reads a recording; it does not sample anything to record".into());
+        }
+    }
     let headless = [
+        out.report.is_some(),
         out.once,
         out.serve.is_some(),
         out.stream,
@@ -415,8 +434,8 @@ where
         out.annotate.is_some(),
     ];
     if headless.iter().filter(|s| **s).count() > 1 {
-        return Err("--once, --serve, --stream, --watch, --diff, --doctor and --annotate are \
-                    mutually exclusive"
+        return Err("--once, --serve, --stream, --watch, --diff, --report, --doctor and \
+                    --annotate are mutually exclusive"
             .into());
     }
     if out.watch.is_some() && out.watch_rule.is_some() {
@@ -455,6 +474,25 @@ mod tests {
             Parsed::Run(a) => *a,
             other => panic!("expected Run, got {other:?}"),
         }
+    }
+
+    /// A report reads the recording it names; anything that would supply or
+    /// record other frames beside it would be silently ignored.
+    #[test]
+    fn a_report_takes_a_path_and_refuses_a_second_source() {
+        assert_eq!(run(&["--report", "rec.jsonl"]).report.as_deref(), Some("rec.jsonl"));
+        for other in [
+            vec!["--replay", "r.jsonl"],
+            vec!["--remote", "box"],
+            vec!["--record", "x.jsonl"],
+            vec!["--once"],
+            vec!["--diff", "a.json"],
+        ] {
+            let mut argv = vec!["--report", "rec.jsonl"];
+            argv.extend(other.iter());
+            assert!(parse(argv.clone()).is_err(), "{argv:?} was accepted");
+        }
+        assert!(parse(["--report"]).is_err(), "--report needs a path");
     }
 
     /// A query that cannot be parsed makes a rule that can never fire, so the

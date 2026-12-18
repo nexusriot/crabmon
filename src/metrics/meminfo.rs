@@ -98,7 +98,7 @@ fn sysctl_u64(name: &str) -> Option<u64> {
 pub fn read() -> MemDetail {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(content) = fs::read_to_string("/proc/meminfo") {
+        if let Ok(content) = super::procfs::read("/proc/meminfo") {
             return parse(&content);
         }
     }

@@ -13,6 +13,19 @@ run on.
 
 ### Added
 
+- **Short-lived processes (`X`).** Every process that exited in the last
+  minute, counted, and the fifteen commands that exited most: how many, how many lived under a second, how many
+  failed and how (`exit 1`, `SIGSEGV`), their CPU time and lifetime, and the
+  parent that started most of them. A loop that runs `git` 3,000 times a
+  minute uses a core and never appears in a table sampled once a second; the
+  header's `spawning 820/s` now names it, `(git from make, X)`. Read from the
+  kernel's per-exit accounting (taskstats over netlink) on a thread of its own,
+  so every exit is counted exactly and threads are folded into their process.
+  Linux, root, outside containers, `[procs] exits` (on by default); elsewhere
+  `X` and `--doctor`'s `process-exits` check say why. `kind = "exits"` alerts
+  on all, short-lived or failed exits per second (`exits:failed>1`), the report
+  charts them, and `crabmon_process_exits_total{kind}` and
+  `crabmon_process_exit_cpu_seconds_total` export them.
 - **`make all`.** Every binary and package for every platform in one go:
   this machine's binary, deb, rpm and tarball; the same four for `arm64`,
   `armhf`, `riscv64` and `static`; FreeBSD's binary and pkg. Binaries go to
@@ -112,6 +125,26 @@ run on.
   allocating; per-process history no longer shifts its whole buffer every
   sample. On 3000 processes a view rebuild went from about 1.5 ms to 0.2 ms
   and a tick from about 5 ms to 1 ms (release build).
+- **`--report`.** A recording becomes one self-contained HTML page on
+  standard output: a timeline of the alerts today's rules would have fired,
+  kernel events and notes; charts of CPU, memory, load, pressure, network,
+  disk IO, TCP retransmits and conntrack fill, and interrupts with each
+  timeline entry marked; the processes that peaked; and the services that
+  failed. No scripts, nothing loaded, light and dark, everything escaped, and
+  no command lines or environments, so it can go straight into a ticket.
+  Long recordings keep each stretch's peak.
+- **Where interrupts land.** The CPU layout gains an Interrupts panel under
+  the cores: a strip per CPU for hardware and soft interrupts, and the
+  busiest sources with the CPU that takes most of each, coloured when one
+  core takes 80% of a source above 1000/s — the NIC pinned to one core that
+  a machine-wide `si` share cannot show. Exported as
+  `crabmon_interrupts_per_second{cpu,kind}`. A `/proc/interrupts` over 256 KiB
+  is read at most every five seconds.
+- **Conntrack table fill.** The TCP health line ends with `ct 12%` where
+  `nf_conntrack` is loaded, coloured and moved forward from 80%; `tcp` rules
+  take a `conntrack` target; `crabmon_conntrack_entries` and
+  `crabmon_conntrack_max` are exported. A full table drops new flows of every
+  protocol while established ones look healthy.
 - **Where a process is stuck.** The detail pane gains Wchan, Syscall, Thr
   waits and Kstack: the kernel function a process is asleep in, the system
   call it is blocked in with the file behind its descriptor (`read on fd 7 →
@@ -124,6 +157,33 @@ run on.
 
 ### Changed
 
+- **The interface makes 72% fewer system calls per sample and uses half
+  the CPU; `--stream` 35% fewer and 10% less CPU.** Measured on a 1-CPU host
+  with ~190 processes and ~390 threads, over steady samples
+  (`scripts/cost-probe.sh` runs the same measurement anywhere). Threads are listed only while `H` shows
+  them, or while WAIT% or delay accounting need their counters: before, each
+  thread's `stat`, `statm`, `io` and `status` were read every sample to fill
+  rows the table hid. THR now comes from the kernel's own count in `stat`.
+  `--serve` never lists them, since a thread is never exported. Every task's
+  `stat` was also read a third time, before each refresh, only to check that
+  a PID still named the same process; that check now uses the start time the
+  previous sample read. Kernel pseudo-files are read without the size and
+  position probes `read_to_string` makes on every file, which buy nothing
+  for a file that reports a size of zero.
+- **Then another 9–19% fewer system calls and 9% less CPU per sample**,
+  interface and `--stream` alike. A process's command line, executable,
+  working directory and user are read once, the sample it first appears
+  in. Asked for on every sample "only if not yet known", they were tried
+  again forever wherever the answer was empty: every kernel thread, and,
+  run unprivileged, every other user's process (2,800 failed `readlink`
+  calls a second on a desktop). Asking for users on every sample also read
+  every thread's `status`. Temperature sensors are read without walking
+  every sensor directory again for names that never change. A cgroup's
+  `memory.max` and `cpu.max` are read every 5 seconds rather than every
+  sample, and a ZFS host no longer tries a pool `state` file inside each
+  of its statistics files.
+- **`--doctor` checks interrupts, conntrack and kernel stacks**, and calls a
+  `tcp:conntrack` rule inert when `nf_conntrack` is not loaded.
 - **Dependencies at their newest releases.** Every requirement in
   `Cargo.toml` already admits the newest release, so this is `cargo update`
   for the lockfile: `sysinfo` 0.40.3 → 0.40.5, `regex` 1.13.1 → 1.13.2,
@@ -132,6 +192,20 @@ run on.
 
 ### Fixed
 
+- **The interface could outlive its terminal, spinning at a third of a
+  core.** Found on a real host, where four had piled up. It relied on the
+  kernel's SIGHUP, which goes to the session leader and the foreground
+  group: under `runuser`, `su` and similar wrappers the wrapper takes it and
+  crabmon never hears. It now also notices the terminal itself hanging up
+  and exits within a second.
+- **Kernel threads read as unreadable and "read on fd 0".** Found on a real
+  host. Access was probed by opening `environ`, which a kernel thread refuses
+  even to root because it has no memory map; it is now probed by listing
+  `fd/`. A kernel thread's `syscall` file is all zeros, which decoded as
+  `read` on fd 0; it now says the thread makes no system calls.
+- **A zombie read as "not readable" and "not in a syscall (page fault?)".**
+  Both are now "exited", since a zombie has nothing left to wait in.
+- **`--doctor`'s user-units line had a run of spaces in the middle.**
 - **The armhf and riscv64 RPMs were marked for machines that do not exist.**
   `cargo-generate-rpm` took the architecture from the Rust target, so they
   came out as `armv7` and `riscv64gc`, which rpm, dnf and zypper do not

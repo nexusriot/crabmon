@@ -13,6 +13,13 @@
 //!   below, and which no throughput chart will ever show.
 //! - `/proc/net/sockstat`: sockets in TIME_WAIT and orphaned, for free.
 //!
+//! - `/proc/sys/net/netfilter/nf_conntrack_{count,max}`: how full the
+//!   connection-tracking table is. Not TCP alone — every tracked flow, UDP
+//!   and ICMP included — but it lives here because it fails the same way: a
+//!   full table drops *new* connections, logs one line to the kernel ring,
+//!   and leaves every established flow and every throughput chart looking
+//!   perfectly healthy.
+//!
 //! CLOSE_WAIT is not counted anywhere, so it is the one figure that reads the
 //! socket tables themselves, and only while there are few enough sockets for
 //! that to be cheap.
@@ -21,7 +28,6 @@
 //! when it runs on the host, a container's when it runs inside one.
 
 use std::collections::HashMap;
-use std::fs;
 
 use serde::{Deserialize, Serialize};
 
@@ -67,11 +73,21 @@ pub struct TcpHealth {
     pub listen_drops_ps: Option<f64>,
     /// Segments received in error, per second.
     pub in_errs_ps: f64,
+    /// Entries in the netfilter connection-tracking table, and its size.
+    /// `None` where `nf_conntrack` is not loaded, which on a machine with no
+    /// stateful firewall is the normal case and not a fault.
+    pub conntrack: Option<u64>,
+    pub conntrack_max: Option<u64>,
 }
 
 /// The names a `tcp` rule's target may use. An empty target is `retrans`.
-pub const TCP_SERIES: [&str; 7] =
-    ["retrans", "listendrops", "resets", "failed", "closewait", "timewait", "estab"];
+pub const TCP_SERIES: [&str; 8] =
+    ["retrans", "listendrops", "resets", "failed", "closewait", "timewait", "estab", "conntrack"];
+
+/// The conntrack fill, in percent, at which the network panel colours it.
+/// The kernel starts dropping at 100%, and a table that fills under a burst
+/// gets there from 80% in seconds.
+pub const CONNTRACK_WARN_PERCENT: f64 = 80.0;
 
 impl TcpHealth {
     /// The figure a `tcp` rule's target names, with its unit.
@@ -84,6 +100,16 @@ impl TcpHealth {
             "closewait" => self.close_wait.map(|v| (v as f64, "")),
             "timewait" => self.time_wait.map(|v| (v as f64, "")),
             "estab" => Some((self.established as f64, "")),
+            "conntrack" => self.conntrack_percent().map(|v| (v, "%")),
+            _ => None,
+        }
+    }
+
+    /// How full the connection-tracking table is, in percent. `None` when
+    /// either figure is missing or the table has no size.
+    pub fn conntrack_percent(&self) -> Option<f64> {
+        match (self.conntrack, self.conntrack_max) {
+            (Some(n), Some(max)) if max > 0 => Some(n as f64 * 100.0 / max as f64),
             _ => None,
         }
     }
@@ -119,6 +145,8 @@ impl TcpHealth {
             attempt_fails_ps: r(prev.attempt_fails, cur.attempt_fails),
             listen_drops_ps,
             in_errs_ps: r(prev.in_errs, cur.in_errs),
+            conntrack: None,
+            conntrack_max: None,
         })
     }
 }
@@ -205,7 +233,10 @@ impl TcpReader {
         let out = match (&self.prev, &cur) {
             (Some(p), Some(c)) => {
                 let sockstat = read_sockstat();
-                TcpHealth::between(p, c, secs, sockstat, read_close_wait(sockstat))
+                TcpHealth::between(p, c, secs, sockstat, read_close_wait(sockstat)).map(|mut t| {
+                    (t.conntrack, t.conntrack_max) = read_conntrack();
+                    t
+                })
             }
             _ => None,
         };
@@ -220,16 +251,16 @@ fn read_counters() -> Option<TcpCounters> {
     if !cfg!(target_os = "linux") {
         return None;
     }
-    let snmp = fs::read_to_string("/proc/net/snmp").ok()?;
-    let netstat = fs::read_to_string("/proc/net/netstat").ok();
+    let snmp = super::procfs::read("/proc/net/snmp").ok()?;
+    let netstat = super::procfs::read("/proc/net/netstat").ok();
     parse_counters(&snmp, netstat.as_deref())
 }
 
 fn read_sockstat() -> Sockstat {
     let mut s =
-        fs::read_to_string("/proc/net/sockstat").map(|c| parse_sockstat(&c)).unwrap_or_default();
+        super::procfs::read("/proc/net/sockstat").map(|c| parse_sockstat(&c)).unwrap_or_default();
     // IPv6 sockets are counted separately; TIME_WAIT is shared and already in.
-    if let (Some(v4), Ok(c)) = (s.in_use, fs::read_to_string("/proc/net/sockstat6")) {
+    if let (Some(v4), Ok(c)) = (s.in_use, super::procfs::read("/proc/net/sockstat6")) {
         let v6 = c
             .lines()
             .find(|l| l.starts_with("TCP6:"))
@@ -241,6 +272,14 @@ fn read_sockstat() -> Sockstat {
     s
 }
 
+/// Two one-line files; both absent when `nf_conntrack` is not loaded.
+pub fn read_conntrack() -> (Option<u64>, Option<u64>) {
+    let read = |name: &str| {
+        super::procfs::read(format!("/proc/sys/net/netfilter/{name}")).ok()?.trim().parse().ok()
+    };
+    (read("nf_conntrack_count"), read("nf_conntrack_max"))
+}
+
 fn read_close_wait(sockstat: Sockstat) -> Option<u64> {
     // Without a socket count there is no knowing what the read would cost.
     if sockstat.in_use? + sockstat.time_wait.unwrap_or(0) > MAX_SOCKETS_SCANNED {
@@ -248,7 +287,7 @@ fn read_close_wait(sockstat: Sockstat) -> Option<u64> {
     }
     let mut n = 0;
     for file in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        if let Ok(t) = fs::read_to_string(file) {
+        if let Ok(t) = super::procfs::read(file) {
             n += count_close_wait(&t);
         }
     }
@@ -273,6 +312,23 @@ TcpExt: 0 12 15 99
 IpExt: InNoRoutes
 IpExt: 0
 ";
+
+    #[test]
+    fn conntrack_fill_is_a_percentage_only_when_both_figures_are_known() {
+        let t = TcpHealth {
+            conntrack: Some(52_428),
+            conntrack_max: Some(262_144),
+            ..Default::default()
+        };
+        assert!((t.conntrack_percent().unwrap() - 20.0).abs() < 0.01);
+        assert_eq!(t.get("conntrack"), Some((t.conntrack_percent().unwrap(), "%")));
+        assert_eq!(
+            TcpHealth { conntrack: Some(5), ..Default::default() }.conntrack_percent(),
+            None
+        );
+        let zero = TcpHealth { conntrack: Some(5), conntrack_max: Some(0), ..Default::default() };
+        assert_eq!(zero.conntrack_percent(), None, "a table with no size is not infinitely full");
+    }
 
     #[test]
     fn the_mib_is_read_by_name_not_by_position() {
@@ -336,6 +392,8 @@ IpExt: 0
             listen_drops_ps: Some(0.0),
             close_wait: Some(0),
             time_wait: Some(0),
+            conntrack: Some(0),
+            conntrack_max: Some(1),
             ..Default::default()
         };
         for t in TCP_SERIES {

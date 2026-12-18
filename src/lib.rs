@@ -27,6 +27,7 @@ pub mod notes;
 pub mod notify;
 pub mod record;
 pub mod remote;
+pub mod report;
 pub mod sampler;
 pub mod serve;
 pub mod silence;

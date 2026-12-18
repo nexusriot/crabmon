@@ -52,7 +52,7 @@ pub fn parse_schedstat(text: &str) -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 pub fn read_schedstat(tid: u32) -> Option<u64> {
-    parse_schedstat(&std::fs::read_to_string(format!("/proc/{tid}/schedstat")).ok()?)
+    parse_schedstat(&super::procfs::read(format!("/proc/{tid}/schedstat")).ok()?)
 }
 
 #[cfg(not(target_os = "linux"))]

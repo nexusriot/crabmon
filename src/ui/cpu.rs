@@ -204,8 +204,23 @@ pub fn draw_detail(f: &mut Frame<'_>, area: Rect, app: &App) {
         f.render_widget(Paragraph::new(lines), *col_area);
     }
 
-    if slots[1].height > 0 {
-        draw_avg_chart(f, slots[1], app);
+    // Where the interrupts land shares what is left with the average chart,
+    // once there is room for both to say something: a chart squeezed below
+    // five rows is a smear, and an interrupt table without its sources is
+    // two strips with no names.
+    let rest = slots[1];
+    match app.snap.irq.as_ref().filter(|_| rest.height >= 10) {
+        Some(irq) => {
+            let h = crate::ui::irq::wanted_height(irq).min(rest.height - 5);
+            let parts = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(5), Constraint::Length(h)])
+                .split(rest);
+            draw_avg_chart(f, parts[0], app);
+            crate::ui::irq::draw(f, parts[1], app, irq);
+        }
+        None if rest.height > 0 => draw_avg_chart(f, rest, app),
+        None => {}
     }
 }
 

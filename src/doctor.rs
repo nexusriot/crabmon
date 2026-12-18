@@ -215,6 +215,10 @@ pub fn run(cfg: &crate::config::Config, path: &Path) -> Report {
         Check::timed(board),
         Check::timed(backlight),
         Check::timed(process_io),
+        Check::timed(interrupts),
+        Check::timed(conntrack),
+        Check::timed(kernel_stacks),
+        Check::timed(|| process_exits(cfg)),
         Check::timed(|| config_file(cfg, path).with_required(true)),
         Check::timed(|| alert_rules(cfg).with_required(true)),
         Check::timed(|| notifications(cfg).with_required(!cfg.notify.is_empty())),
@@ -347,7 +351,8 @@ fn user_units(cfg: &crate::config::Config) -> Check {
             "user-units",
             Status::Ok,
             format!(
-                "systemctl --user answers for {n} loaded services; they are reported beside                  the system's, marked (user)"
+                "systemctl --user answers for {n} loaded services; they are reported beside \
+                 the system's, marked (user)"
             ),
         ),
         Err(_) => Check::new(
@@ -696,6 +701,104 @@ fn process_io() -> Check {
     }
 }
 
+fn interrupts() -> Check {
+    if !cfg!(target_os = "linux") {
+        return Check::new("interrupts", Status::Unavailable, "/proc/interrupts needs Linux");
+    }
+    match (readable("/proc/interrupts"), readable("/proc/softirqs")) {
+        (true, true) => Check::new(
+            "interrupts",
+            Status::Ok,
+            "/proc/interrupts and /proc/softirqs are readable; the CPU layout shows where they land",
+        ),
+        (true, false) => Check::new(
+            "interrupts",
+            Status::Limited,
+            "/proc/softirqs is not readable; only hardware interrupts are shown",
+        ),
+        _ => Check::new(
+            "interrupts",
+            Status::Unavailable,
+            "/proc/interrupts is not readable; the interrupts panel is hidden",
+        ),
+    }
+}
+
+fn conntrack() -> Check {
+    if !cfg!(target_os = "linux") {
+        return Check::new("conntrack", Status::Unavailable, "connection tracking needs Linux");
+    }
+    let (count, max) = crate::metrics::netstat::read_conntrack();
+    match (count, max) {
+        (Some(n), Some(m)) if m > 0 => Check::new(
+            "conntrack",
+            Status::Ok,
+            format!(
+                "{n} of {m} tracked connections ({:.0}%); tcp:conntrack rules can watch it",
+                n as f64 * 100.0 / m as f64
+            ),
+        ),
+        // Not a fault: nothing loaded nf_conntrack, so no table can fill.
+        _ => Check::new(
+            "conntrack",
+            Status::Unavailable,
+            "nf_conntrack is not loaded (or this network namespace has none); there is no table to fill",
+        ),
+    }
+}
+
+/// `X` and `exits` rules: the kernel's record of every exit, which only root
+/// on the host may hear.
+fn process_exits(cfg: &crate::config::Config) -> Check {
+    if !cfg.procs.exits {
+        return Check::new("process-exits", Status::Unavailable, "[procs] exits is off");
+    }
+    match crate::metrics::exits::ExitReader::probe() {
+        Ok(()) => Check::new(
+            "process-exits",
+            Status::Ok,
+            "every process exit is counted, the short-lived ones included; X lists them",
+        ),
+        Err(why) => {
+            let check = Check::new(
+                "process-exits",
+                Status::Unavailable,
+                format!("{why}; the header's fork rate is all there is"),
+            );
+            if why.starts_with("needs root") {
+                check.with_remedy("run as root to see which short-lived processes are spawned")
+            } else {
+                check
+            }
+        }
+    }
+}
+
+fn kernel_stacks() -> Check {
+    if !cfg!(target_os = "linux") {
+        return Check::new(
+            "kernel-stacks",
+            Status::Unavailable,
+            "wchan and kernel stacks need Linux",
+        );
+    }
+    // Our own stack needs CAP_SYS_ADMIN like anyone's: a read of it is the
+    // honest test, where a uid check would miss a capability-less root.
+    if std::fs::read_to_string("/proc/self/stack").is_ok() {
+        return Check::new(
+            "kernel-stacks",
+            Status::Ok,
+            "wchan, system calls and kernel stacks are readable in the detail pane",
+        );
+    }
+    Check::new(
+        "kernel-stacks",
+        Status::Limited,
+        "wchan and system calls are shown for your own processes; kernel stacks need root",
+    )
+    .with_remedy("run as root (CAP_SYS_ADMIN) to see where a stuck process sits in the kernel")
+}
+
 fn config_file(cfg: &crate::config::Config, path: &Path) -> Check {
     if !path.exists() {
         return Check::new(
@@ -753,6 +856,16 @@ fn alert_rules(cfg: &crate::config::Config) -> Check {
             AlertKind::Cputime if !readable("/proc/stat") => Some("/proc/stat is unreadable"),
             AlertKind::Vm if !readable("/proc/vmstat") => Some("/proc/vmstat is unreadable"),
             AlertKind::Tcp if !readable("/proc/net/snmp") => Some("/proc/net/snmp is unreadable"),
+            AlertKind::Exits if !cfg.procs.exits => Some("[procs] exits is off"),
+            AlertKind::Exits if crate::metrics::exits::ExitReader::probe().is_err() => {
+                Some("exits cannot be counted here (see process-exits)")
+            }
+            AlertKind::Tcp
+                if rule.target == "conntrack"
+                    && crate::metrics::netstat::read_conntrack().1.is_none() =>
+            {
+                Some("nf_conntrack is not loaded")
+            }
             AlertKind::Storage
                 if crate::metrics::storage::read().is_empty() && !cfg.smart.enabled =>
             {
@@ -813,6 +926,20 @@ mod tests {
 
     use super::*;
     use crate::config::Config;
+
+    /// Found on a real host: a string continuation without its backslash left
+    /// eighteen spaces in the middle of a sentence.
+    #[test]
+    fn no_check_text_carries_a_run_of_spaces() {
+        let report = run(&Config::default(), &crate::config::config_path());
+        for c in &report.checks {
+            assert!(!c.detail.contains("   "), "{}: {:?}", c.id, c.detail);
+        }
+        let names: Vec<_> = report.checks.iter().map(|c| c.id).collect();
+        for wanted in ["interrupts", "conntrack", "kernel-stacks"] {
+            assert!(names.contains(&wanted), "{names:?}");
+        }
+    }
 
     #[test]
     fn a_report_covers_every_check_and_renders_both_ways() {

@@ -526,7 +526,7 @@ fn fd_field(p: &crate::metrics::ProcRow) -> String {
 }
 
 /// Every binding, in one place, so the help and the README cannot drift.
-pub const KEYS: [(&str, &str); 52] = [
+pub const KEYS: [(&str, &str); 53] = [
     ("q / Ctrl-C", "quit"),
     ("↑ ↓ / k j", "move selection"),
     ("PgUp PgDn", "move a page"),
@@ -555,6 +555,7 @@ pub const KEYS: [(&str, &str); 52] = [
     ("0", "clear the filter"),
     ("y", "copy the command line to the clipboard"),
     ("L", "action log"),
+    ("X", "processes that exited in the last minute, by command"),
     ("Tab / S-Tab", "next / previous layout"),
     ("M", "maximise one panel, then the next; back to the layout"),
     ("%", "CPU% of one core, or of the whole machine"),
@@ -998,6 +999,121 @@ pub fn audit_log(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     let header = Row::new(["When", "Action", "PID", "Name", "Result"])
         .style(Style::default().add_modifier(Modifier::BOLD).fg(app.theme.title));
     f.render_widget(Table::new(rows, widths).header(header), inner);
+}
+
+/// `X`: what exited over the last minute, by command. The rows a sampled
+/// table never has: a process that lived 30 ms between two samples.
+pub fn exits(f: &mut Frame<'_>, area: Rect, app: &mut App) {
+    let total = app.snap.exits.as_ref().map_or(0, |e| e.groups.len());
+    let title = match &app.snap.exits {
+        Some(e) => format!(" Exited processes, last {:.0}s ", e.window_secs),
+        None => " Exited processes ".to_string(),
+    };
+    let inner = scroll_frame(f, area, app, &title, total, (90, 70));
+    let Some(e) = app.snap.exits.clone() else {
+        let why = app
+            .snap
+            .exits_unavailable
+            .clone()
+            .unwrap_or_else(|| "not reported by this source".to_string());
+        let msg = format!(
+            "exits are not being counted: {why}\n\nthe header's spawning rate, when shown, is the kernel's fork count"
+        );
+        f.render_widget(
+            Paragraph::new(msg).alignment(Alignment::Center).wrap(Wrap { trim: true }),
+            inner,
+        );
+        return;
+    };
+    let [summary, table] =
+        ratatui::layout::Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(inner);
+    let mut line = vec![
+        Span::styled(format!("{} exited", e.exited), Style::default().fg(app.theme.text)),
+        Span::styled(format!(" ({:.1}/s now)", e.exited_ps), Style::default().fg(app.theme.dim)),
+        Span::styled(
+            format!(", {} lived under 1s", e.short_lived),
+            Style::default().fg(app.theme.text),
+        ),
+        Span::styled(
+            format!(", {} failed", e.failed),
+            Style::default().fg(if e.failed > 0 { app.theme.warn } else { app.theme.text }),
+        ),
+        Span::styled(
+            format!(", {} CPU", cpu_text(e.cpu_secs)),
+            Style::default().fg(app.theme.text),
+        ),
+    ];
+    if e.overflows > 0 {
+        line.push(Span::styled(
+            format!("  undercounted: {} bursts too fast to read", e.overflows),
+            Style::default().fg(app.theme.warn),
+        ));
+    }
+    f.render_widget(Paragraph::new(Line::from(line)), summary);
+    // The table area is one row shorter than the frame's, for the summary.
+    app.popup_height = table.height.saturating_sub(1).max(1) as usize;
+    if e.groups.is_empty() {
+        f.render_widget(Paragraph::new("nothing has exited").alignment(Alignment::Center), table);
+        return;
+    }
+    let rows = e.groups.iter().skip(app.popup_scroll).take(table.height as usize).map(|g| {
+        let parent = match (g.parent_pid, g.parent_name.is_empty()) {
+            (Some(pid), false) => format!("{} ({pid})", g.parent_name),
+            (Some(pid), true) => format!("{pid}, gone"),
+            (None, _) => String::new(),
+        };
+        let failed = match g.last_failure {
+            Some(status) if g.failed > 0 => {
+                format!("{} ({})", g.failed, crate::metrics::exits::status_text(status))
+            }
+            _ => "0".to_string(),
+        };
+        Row::new(vec![
+            Cell::from(Span::styled(
+                truncate_fit(&g.name, 18),
+                Style::default().fg(app.theme.accent),
+            )),
+            Cell::from(g.exited.to_string()),
+            Cell::from(g.short_lived.to_string()),
+            Cell::from(Span::styled(
+                failed,
+                Style::default().fg(if g.failed > 0 { app.theme.warn } else { app.theme.text }),
+            )),
+            Cell::from(cpu_text(g.cpu_secs)),
+            Cell::from(life_text(g.mean_life_secs)),
+            Cell::from(Span::styled(truncate_fit(&parent, 28), Style::default().fg(app.theme.dim))),
+        ])
+    });
+    let widths = [
+        Constraint::Length(18),
+        Constraint::Length(7),
+        Constraint::Length(6),
+        Constraint::Length(16),
+        Constraint::Length(8),
+        Constraint::Length(9),
+        Constraint::Min(10),
+    ];
+    let header = Row::new(["Command", "Exits", "<1s", "Failed", "CPU", "Avg life", "Started by"])
+        .style(Style::default().add_modifier(Modifier::BOLD).fg(app.theme.title));
+    f.render_widget(Table::new(rows, widths).header(header), table);
+}
+
+/// `41.2s`, `850ms`, `12m`: CPU time at a precision worth reading.
+pub fn cpu_text(secs: f64) -> String {
+    match secs {
+        s if s < 1.0 => format!("{:.0}ms", s * 1000.0),
+        s if s < 600.0 => format!("{s:.1}s"),
+        s => human_duration(s as u64),
+    }
+}
+
+/// `12ms`, `3.4s`, `2h 5m`: how long a process lived.
+pub fn life_text(secs: f64) -> String {
+    match secs {
+        s if s < 1.0 => format!("{:.0}ms", s * 1000.0),
+        s if s < 60.0 => format!("{s:.1}s"),
+        s => human_duration(s as u64),
+    }
 }
 
 /// "3m ago" from a unix timestamp string; the raw value if it will not parse.

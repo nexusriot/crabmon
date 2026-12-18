@@ -53,8 +53,17 @@ pub const CHURN_CRIT: f64 = 2000.0;
 
 /// `spawning 320/s (make)`: how fast tasks are being created, and the parent
 /// of most of the new processes this sample caught, when that is notable.
+/// Where every exit is counted it names what is being run, which a sample
+/// rarely catches: `spawning 320/s (git from make, X)`.
 pub fn churn_text(snap: &crate::metrics::Snapshot) -> Option<(String, f64)> {
     let rate = snap.vm.and_then(|v| v.forks_ps).filter(|r| *r >= CHURN_NOTE)?;
+    if let Some(top) = snap.exits.as_ref().and_then(|e| e.groups.first()) {
+        let from = match top.parent_name.as_str() {
+            "" => String::new(),
+            parent => format!(" from {parent}"),
+        };
+        return Some((format!("spawning {rate:.0}/s ({}{from}, X)", top.name), rate));
+    }
     let by = snap
         .churn
         .as_ref()

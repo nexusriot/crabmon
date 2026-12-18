@@ -6,7 +6,6 @@
 //! that are new since the last sample.
 
 use std::collections::HashMap;
-use std::fs;
 
 use serde::{Deserialize, Serialize};
 
@@ -140,7 +139,7 @@ impl CgroupPaths {
 fn read_proc_cgroup(pid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
-        let content = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+        let content = super::procfs::read(format!("/proc/{pid}/cgroup")).ok()?;
         super::cgroup::parse_proc_cgroup(&content)
     }
     #[cfg(not(target_os = "linux"))]

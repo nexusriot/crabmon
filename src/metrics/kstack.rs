@@ -54,6 +54,10 @@ pub struct KernelWait {
     pub threads: Vec<(String, usize)>,
     /// Threads in the process, which may exceed what was inspected.
     pub thread_total: usize,
+    /// A kernel thread (`PF_KTHREAD`): it has no user space, so it is never
+    /// in a system call, and its `syscall` file is a row of zeros that would
+    /// otherwise read as `read` on fd 0.
+    pub kernel_thread: bool,
 }
 
 /// The system call a thread is in, from `/proc/<pid>/task/<tid>/syscall`.
@@ -97,6 +101,11 @@ impl Stack {
 impl KernelWait {
     /// The "Wchan" line.
     pub fn wchan_text(&self) -> String {
+        // A zombie has nothing left to wait in: it has exited, and only its
+        // entry in the process table remains until its parent reaps it.
+        if self.is_zombie() {
+            return "- (exited; waiting for its parent to reap it)".into();
+        }
         if !self.readable {
             return "not readable".into();
         }
@@ -111,6 +120,12 @@ impl KernelWait {
     /// at, from the open-files list the pane already read.
     pub fn syscall_text(&self, fd_target: impl Fn(u64) -> Option<String>) -> String {
         let tid = self.tid_note();
+        if self.is_zombie() {
+            return "- (exited)".into();
+        }
+        if self.kernel_thread {
+            return "- (kernel thread: no system calls)".into();
+        }
         match &self.syscall {
             Syscall::Unknown if self.readable => {
                 "not readable (needs root, or kernel.yama.ptrace_scope=0)".into()
@@ -172,6 +187,10 @@ impl KernelWait {
         }
     }
 
+    fn is_zombie(&self) -> bool {
+        matches!(self.state, Some('Z' | 'X'))
+    }
+
     fn tid_note(&self) -> String {
         match self.state {
             // Which thread, only when it is not the obvious one.
@@ -200,10 +219,16 @@ pub fn read(pid: u32) -> Option<KernelWait> {
 /// [`read`] against any `/proc`-shaped tree, so tests can build one.
 pub fn read_at(proc_root: &Path, pid: u32) -> KernelWait {
     let base = proc_root.join(pid.to_string());
-    // `environ` takes the same ptrace read check as `wchan`, and unlike
+    // Listing `fd/` takes the same ptrace read check as `wchan`, and unlike
     // `wchan` it fails rather than printing a plausible `0` when refused.
-    // Opening is enough; a kernel thread's is empty but still opens.
-    let readable = std::fs::File::open(base.join("environ")).is_ok();
+    // Opening it is enough. `environ` was used first and is wrong: a kernel
+    // thread has no memory map, so its `environ` refuses even root, and
+    // every kernel thread read as unreadable.
+    let readable = std::fs::read_dir(base.join("fd")).is_ok();
+    let kernel_thread = std::fs::read_to_string(base.join("stat"))
+        .ok()
+        .and_then(|s| parse_flags(&s))
+        .is_some_and(|f| f & PF_KTHREAD != 0);
 
     let mut tids: Vec<u32> = std::fs::read_dir(base.join("task"))
         .map(|d| d.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).collect())
@@ -264,7 +289,16 @@ pub fn read_at(proc_root: &Path, pid: u32) -> KernelWait {
         stack,
         threads,
         thread_total,
+        kernel_thread,
     }
+}
+
+/// `PF_KTHREAD` in a task's `stat` flags.
+pub const PF_KTHREAD: u64 = 0x0020_0000;
+
+/// The flags word from a `stat` line: the seventh field after the command.
+pub fn parse_flags(stat: &str) -> Option<u64> {
+    stat.get(stat.rfind(')')? + 1..)?.split_whitespace().nth(6)?.parse().ok()
 }
 
 /// The main thread's files are the process's own; any other thread's live
@@ -516,7 +550,7 @@ mod tests {
         thread(101, 'S', "futex_wait_queue", "202 0x0 0x0 0x0 0x0 0x0 0x0 0x0 0x0");
         thread(102, 'D', "rpc_wait_bit_killable", "0 0x9 0x0 0x0 0x0 0x0 0x0 0x0 0x0");
         thread(103, 'S', "futex_wait_queue", "202 0x0 0x0 0x0 0x0 0x0 0x0 0x0 0x0");
-        std::fs::write(base.join("environ"), "").unwrap();
+        std::fs::create_dir_all(base.join("fd")).unwrap();
         std::fs::write(
             base.join("task/102/stack"),
             "[<0>] rpc_wait_bit_killable+0x1e/0xa0 [sunrpc]\n",
@@ -536,6 +570,43 @@ mod tests {
             assert_eq!(w.syscall, Syscall::In { nr: 0, name: Some("read"), fd: Some(9) });
         }
         assert!(w.wchan_text().contains("tid 102"), "{}", w.wchan_text());
+    }
+
+    /// Found on a real host: kthreadd read as "not readable" with syscall
+    /// "read on fd 0", from a probe that refuses kernel threads and a
+    /// `syscall` file of zeros.
+    #[test]
+    fn a_kernel_thread_is_readable_and_never_in_a_system_call() {
+        let stat = "2 (kthreadd) S 0 0 0 0 -1 2129984 0 0 0 0 0 100 0 0 20 0 1 0 13";
+        assert_eq!(parse_flags(stat), Some(2_129_984));
+        assert!(parse_flags(stat).unwrap() & PF_KTHREAD != 0);
+        assert!(parse_flags("1 (systemd) S 0 1 1 0 -1 4194560 0").unwrap() & PF_KTHREAD == 0);
+        let w = KernelWait {
+            readable: true,
+            state: Some('S'),
+            wchan: Some("kthreadd".into()),
+            syscall: parse_syscall("0 0x0 0x0 0x0 0x0 0x0 0x0 0x0 0x0", "x86_64"),
+            kernel_thread: true,
+            thread_total: 1,
+            ..Default::default()
+        };
+        assert_eq!(w.wchan_text(), "kthreadd");
+        assert!(w.syscall_text(|_| None).contains("kernel thread"), "{}", w.syscall_text(|_| None));
+    }
+
+    /// Also found on a real host: a zombie read as "not readable" and "not
+    /// in a syscall (page fault?)", both wrong for a process that has exited.
+    #[test]
+    fn a_zombie_says_it_has_exited() {
+        let w = KernelWait {
+            readable: false,
+            state: Some('Z'),
+            syscall: Syscall::NotInSyscall,
+            thread_total: 1,
+            ..Default::default()
+        };
+        assert!(w.wchan_text().contains("exited"), "{}", w.wchan_text());
+        assert!(!w.syscall_text(|_| None).contains("page fault"));
     }
 
     /// Reading our own process must not panic, whatever the platform does.

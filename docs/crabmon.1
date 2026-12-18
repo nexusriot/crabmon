@@ -213,6 +213,17 @@ its last. \fB\-\-format json\fR emits the report as JSON.
 Processes are matched on PID \fIand\fR start time, so a recycled PID reads as
 one process exiting and another starting rather than as enormous growth.
 .TP
+.BI \-\-report " PATH"
+Write the recording at \fIPATH\fR to standard output as one self-contained
+HTML page: a timeline of the alerts that would have fired under today's
+rules, the kernel events and the notes; charts of CPU, memory, load, pressure
+stall, network, disk IO, TCP retransmits and conntrack fill, and interrupts
+over the whole capture, with each of those events marked on them; the
+processes that peaked in CPU and memory; and the services that failed or
+restarted. The page runs no scripts and loads nothing, so it opens offline,
+and it leaves out command lines and environments, so it can be attached to a
+ticket. Long recordings keep each stretch's peak rather than its average.
+.TP
 .BI \-\-annotate " TEXT"
 Leave a note for every crabmon sampling this machine, and exit. It is
 appended to \fI$XDG_STATE_HOME/crabmon/notes\fR, which a running crabmon
@@ -372,6 +383,13 @@ which works through SSH and tmux.
 .TP
 .B L
 Show the local log of actions crabmon has taken.
+.TP
+.B X
+List the commands whose processes exited most in the last minute (the
+fifteen most frequent): how many, how many lived under a second, how many failed and how, their CPU time, lifetime
+and parent. From the kernel's per-exit accounting, so the processes that start
+and exit between two samples are counted too. Linux, as root, outside
+containers; elsewhere the popup says why.
 .TP
 .BR j ", " k ", " PgUp ", " PgDn " (in a popup)"
 Scroll it. The key list, the alert log and the action log are all longer than a
@@ -742,6 +760,11 @@ reads every thread's run-queue wait from \fI/proc/<tid>/schedstat\fR for the
 threads. One small read per thread per sample, so off by default. The
 \fBIOW%\fR column, time blocked on disk, needs no option but the kernel's
 delay accounting (\fBsysctl kernel.task_delayacct=1\fR).
+.B exits
+hears every process exit from the kernel's per-exit accounting (taskstats),
+for the \fBX\fR popup, \fBexits\fR alert rules and the exporter's
+\fBcrabmon_process_exits_total\fR. On by default; it needs root on Linux,
+outside containers, and costs about 25 microseconds an exit.
 .B pin_marker
 draws the leading marker column (\fB\(bu\fR tagged, pinned).
 .B cpu_scale
@@ -900,7 +923,12 @@ is one of
 .IR cpu ", " mem ", " swap ", " load ", " disk ", " temp ", " gpu ", " psi ", "
 .IR io ", " net ", " fd ", " proc ", " trend ", " fillin ", " cgroup ", "
 .IR kernel ", " cputime ", " vm ", " throttle ", " oomkill ", " tcp ", " storage ", "
-.IR unit ", " battery ", " soc " or " anomaly .
+.IR unit ", " battery ", " soc ", " anomaly " or " exits .
+.I exits
+is processes exiting per second over the last minute: \fItarget\fR is
+\fBall\fR (the default), \fBshort\fR (lived under a second) or \fBfailed\fR
+(exited non-zero or on a signal). It needs \fB[procs] exits\fR and root on
+Linux, and is quiet where exits cannot be counted.
 .I battery
 reads the lowest charge by default (use \fBbelow\fR), or \fBhealth\fR,
 \fBremaining\fR (seconds, for batteries that are running down),
@@ -944,8 +972,9 @@ being failed with \fBResult=oom-kill\fR.
 .I tcp
 reads the figure its target names: \fBretrans\fR (percent of segments
 sent, the default), \fBlistendrops\fR, \fBresets\fR or \fBfailed\fR
-(per second), or \fBclosewait\fR, \fBtimewait\fR or \fBestab\fR
-(counts).
+(per second), \fBclosewait\fR, \fBtimewait\fR or \fBestab\fR
+(counts), or \fBconntrack\fR (percent of the netfilter connection-tracking
+table in use, all protocols).
 .I cputime
 is the share of CPU time spent in the mode
 .I target

@@ -4,7 +4,7 @@ use std::io;
 
 #[cfg(target_os = "linux")]
 pub fn start_ticks(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let stat = super::procfs::read(format!("/proc/{pid}/stat")).ok()?;
     // comm is parenthesised and may itself contain spaces or parentheses.
     stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
 }
@@ -26,6 +26,8 @@ pub struct StatCounters {
     /// for everything while the kernel's delay accounting is off; `None` on
     /// kernels too old to have the field.
     pub blkio_ticks: Option<u64>,
+    /// `num_threads`: the threads in the task's process, main one included.
+    pub threads: Option<u64>,
 }
 
 pub fn parse_stat_counters(stat: &str) -> Option<StatCounters> {
@@ -41,12 +43,15 @@ pub(super) fn parse_task_stat(stat: &str) -> Option<(StatCounters, Option<i32>)>
     let major_faults = fields.nth(9)?.parse().ok()?;
     // Field 19 is the task's nice value, including negative priorities.
     let nice = fields.nth(6)?.parse().ok();
-    let start_ticks = fields.nth(2)?.parse().ok()?;
+    // Field 20, num_threads, follows it.
+    let threads = fields.next().and_then(|v| v.parse().ok());
+    let start_ticks = fields.nth(1)?.parse().ok()?;
     Some((
         StatCounters {
             start_ticks,
             major_faults,
             blkio_ticks: fields.nth(19).and_then(|v| v.parse().ok()),
+            threads,
         },
         nice,
     ))
@@ -60,7 +65,7 @@ pub(super) fn stat_name(stat: &str) -> Option<&str> {
 pub(super) fn read_stat(pid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
-        std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()
+        super::procfs::read(format!("/proc/{pid}/stat")).ok()
     }
     #[cfg(not(target_os = "linux"))]
     {

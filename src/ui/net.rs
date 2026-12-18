@@ -101,6 +101,15 @@ pub fn tcp_summary(t: &crate::metrics::TcpHealth) -> Vec<(String, bool)> {
     if t.resets_ps >= 0.05 {
         parts.push((format!("rst {}/s", rate_text(t.resets_ps)), false));
     }
+    // Always shown where the table exists, so a creeping fill is seen before
+    // it is a page; coloured from the point a burst can finish it off, and
+    // then moved up beside the counts, because the end of this line is the
+    // part a narrow panel cuts.
+    if let Some(pct) = t.conntrack_percent() {
+        let warn = pct >= crate::metrics::netstat::CONNTRACK_WARN_PERCENT;
+        let at = if warn { 1 } else { parts.len() };
+        parts.insert(at, (format!("ct {pct:.0}%"), warn));
+    }
     parts
 }
 

@@ -93,7 +93,8 @@ pub enum AlertKind {
     OomKill,
     /// TCP health. `target` names the figure: `retrans` (percent of
     /// segments sent; the default), `listendrops`, `resets` or `failed` (per
-    /// second), or `closewait`, `timewait` or `estab` (counts).
+    /// second), `closewait`, `timewait` or `estab` (counts), or `conntrack`
+    /// (percent of the connection-tracking table in use, all protocols).
     Tcp,
     /// How many md arrays, ZFS pools or btrfs filesystems are degraded,
     /// rebuilding or failed. `target` names one; empty counts them all.
@@ -142,12 +143,20 @@ pub enum AlertKind {
     /// threshold tuned per host. `threshold` is the z-score; a drop below
     /// normal is `threshold = -3` with `below = true`.
     Anomaly,
+    /// Processes exiting per second, averaged over the last minute, from
+    /// the kernel's per-exit accounting (`[procs] exits`, root, Linux).
+    ///
+    /// `target` is `all` (the default), `short` for those that lived under
+    /// a second, or `failed` for those that exited non-zero or on a signal:
+    /// `exits:failed>1` is a crash loop outside systemd, which no unit
+    /// rule sees and no sampled table shows.
+    Exits,
 }
 
 /// Every kind a rule can be, so the docs can be checked against the code
 /// rather than against a hand-maintained list — the same reason `ALL_SORTS`
 /// and `ALL_GROUPINGS` exist.
-pub const ALL_ALERT_KINDS: [AlertKind; 26] = [
+pub const ALL_ALERT_KINDS: [AlertKind; 27] = [
     AlertKind::Cpu,
     AlertKind::Mem,
     AlertKind::Swap,
@@ -174,6 +183,7 @@ pub const ALL_ALERT_KINDS: [AlertKind; 26] = [
     AlertKind::Battery,
     AlertKind::Soc,
     AlertKind::Anomaly,
+    AlertKind::Exits,
 ];
 
 impl AlertKind {
@@ -206,6 +216,7 @@ impl AlertKind {
             AlertKind::Battery => "battery",
             AlertKind::Soc => "soc",
             AlertKind::Anomaly => "anomaly",
+            AlertKind::Exits => "exits",
         }
     }
 }
@@ -1552,6 +1563,9 @@ fn measure(
         AlertKind::Cputime => return snap.cpu_time?.get(&rule.target).map(|v| (v, "%")),
         AlertKind::Vm => return snap.vm?.get(&rule.target),
         AlertKind::Tcp => return snap.tcp?.get(&rule.target),
+        // `None` where exits are not counted: "nothing is crash-looping"
+        // about a machine nobody could hear would be a reading of nothing.
+        AlertKind::Exits => return snap.exits.as_ref()?.get(rule.target.trim()),
         AlertKind::Storage => {
             let n = crate::metrics::storage::unhealthy_count(&snap.storage, rule.target.trim());
             return Some((n as f64, ""));

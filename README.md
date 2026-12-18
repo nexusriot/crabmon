@@ -61,6 +61,16 @@ capture is written here:
   a third of its time to the hypervisor (*steal*), or that a machine feeling
   frozen with an idle CPU graph is waiting on its disks (*iowait*). Modes that
   are idle are left out, so the one that is not stands out.
+  Under the cores, the CPU layout shows **where interrupts land**: one strip
+  each for hardware and soft interrupts, a character per CPU scaled to the
+  busiest, and the busiest sources with the CPU that takes most of each —
+  `NET_RX (soft)  30k  cpu3 94%`. A machine-wide `si` of 6% can be one core
+  at 100% with fifteen idle, which caps a NIC's throughput and shows on no
+  average; a source over 1000/s with 80% or more on one CPU is coloured, as
+  one that wants `irqbalance`, RPS or an `smp_affinity` mask. From
+  `/proc/interrupts` and `/proc/softirqs` (Linux), read at most every five
+  seconds where the file is over 256 KiB, and exported as
+  `crabmon_interrupts_per_second{cpu,kind}`.
 - **Memory & swap** — usage gauges colour-coded green → yellow → red, with the
   reclaimable buffers/cache share spelled out so a scary "used" figure has its
   context. Per process, `[procs] pss` adds **PSS** — the process's private
@@ -100,9 +110,10 @@ capture is written here:
   `kernel.yama.ptrace_scope` is 1, and the stack needs root everywhere — the
   pane says which, rather than showing a blank. Linux only.
   Threads are hidden by default (`H` shows them), so the list reflects processes
-  rather than every kernel task, and `o` folds a subtree away — a browser with
-  two hundred children otherwise buries everything else, which is the opposite
-  of what a tree view is for. Tag several with `Space` to signal, renice or
+  rather than every kernel task. While hidden they are not read at all, which
+  on a machine with many threads is most of what a sample costs. `o` folds a
+  subtree away — a browser with two hundred children otherwise buries
+  everything else, which is the opposite of what a tree view is for. Tag several with `Space` to signal, renice or
   pin them at once, and `f` keeps one process at the top of the table however the
   rest churns. The column set can be fixed in the config instead of fitting the
   terminal width.
@@ -123,6 +134,12 @@ capture is written here:
   dropped at a full accept queue, and resets. Throughput cannot show any of
   them, and a listener dropping connections looks, on a bandwidth chart,
   exactly like a quiet afternoon. Rates appear once they are non-zero.
+  Where `nf_conntrack` is loaded the line ends with the **conntrack table
+  fill**, `ct 12%`: a full table drops new connections of every protocol and
+  logs one kernel line, while established flows and every chart look fine.
+  From 80% it is coloured and moved up beside the counts, so a narrow panel
+  cuts something else. A `tcp` rule's `conntrack` target alerts on it, and
+  `crabmon_conntrack_entries` and `crabmon_conntrack_max` are exported.
   Per-interface packet drops sit beside errors in the IO layout.
 - **Per-container accounting** — each container's and unit's own cgroup is
   read directly (`memory.current`, `memory.max`, `cpu.stat`, `cpu.max`)
@@ -344,6 +361,11 @@ capture is written here:
   someone thought to start recording first.
 - **Diff** — `--diff before.json after.json` reduces two snapshots to what
   actually changed: what started, what exited, what grew.
+- **HTML report** — `--report rec.jsonl > incident.html` turns a recording
+  into one page to attach to a ticket: a timeline of alerts, kernel events
+  and notes, charts over the whole capture with each marked on them, the
+  processes that peaked and the services that failed. See
+  [Reporting on a recording](#reporting-on-a-recording).
 - **Watch** — `--watch 'state:D'` blocks until processes match and exits
   non-zero, so a shell script can wait on a condition; `--watch-rule 'cpu>=90'`
   waits on any measurement an alert can, including `proc:nginx<1` for "it has
@@ -396,6 +418,20 @@ capture is written here:
   the table. Over 100/s the header says so, with the parent of most of the new
   processes it caught: `spawning 820/s (make)`. A `vm` rule's `forks` series
   alerts on it, and `crabmon_forks_per_second` exports it.
+- **Short-lived processes** — `X` counts every process that exited in the last
+  minute and lists the fifteen commands that exited most: how many, how many
+  lived under a second, how many failed
+  and how (`exit 1`, `SIGSEGV`), the CPU they used between them, how long they
+  lived, and the parent that started most of them. A shell loop running `git`
+  3,000 times a minute uses a core and never appears in a table sampled once a
+  second; this is where it shows, and the header then names it:
+  `spawning 820/s (git from make, X)`. From the kernel's own per-exit
+  accounting (taskstats), so every exit is counted exactly, threads folded into
+  their process. Linux, as root, outside containers (`[procs] exits`); elsewhere
+  `X` says why. `kind = "exits"` alerts on exits, short-lived exits or failures
+  per second (`exits:failed>1` is a crash loop outside systemd), and
+  `crabmon_process_exits_total{kind}` and
+  `crabmon_process_exit_cpu_seconds_total` export them.
 - **Notes** — `N`, or `crabmon --annotate TEXT` from a deploy script, pins a
   line of text to the moment, on the timeline and in the recording.
 - **Self-check** — `crabmon --doctor` says what this machine will and will not
@@ -618,6 +654,7 @@ run of stuck workers.
 | `0` | Clear the filter |
 | `y` | Copy the command line to the clipboard |
 | `L` | Action log |
+| `X` | Processes that exited in the last minute, by command *(Linux, root)* |
 | `Tab`, `Shift-Tab` | Next / previous layout |
 | `M` | Maximise one panel over the whole layout; again for the next panel, and after the last, the layout back |
 | `%` | Process CPU% as a share of one core (the default) or of the whole machine |
@@ -922,6 +959,37 @@ Processes are matched on PID *and* start time, so a recycled PID reads as one
 process exiting and another starting rather than as a process that grew by
 four gigabytes.
 
+## Reporting on a recording
+
+```sh
+crabmon --report /var/lib/crabmon/flight/2026-12-17T14-05-12-high-load.jsonl > incident.html
+```
+
+A recording needs crabmon and a terminal to read, and someone willing to
+scrub through it; a ticket needs something anybody can open. `--report`
+reads the recording once and writes one HTML page to standard output:
+
+- **Timeline** — the alerts today's `[[alert]]` rules would have fired, run
+  over the recording on its own clock exactly as a replay's `(`/`)` markers
+  are, the kernel events that appeared during it, and the notes taken.
+- **Charts** — CPU (busy, iowait, steal), memory and swap, load, pressure
+  stall, network, disk IO, TCP retransmits and conntrack fill, and
+  interrupts, each with every timeline entry drawn as a dashed line you can
+  hover. A chart the recording has no data for is left out. A long
+  recording is drawn at up to 720 points a line, each keeping the *peak* of
+  the stretch it covers, because averaging is how a spike disappears.
+- **Processes that peaked** — the ten highest CPU and RSS any single process
+  of each name reached, and when.
+- **Services in trouble** and **kernel events** — every unit seen failed or
+  restarting, and every kernel event in the recording, including those
+  already in the ring when it began, at the kernel's own time.
+
+The page runs no scripts and loads nothing, so it opens offline and keeps
+working after crabmon has gone from the machine. It follows the browser's
+light or dark setting. Everything taken from the recording is escaped, and
+command lines and environments are left out entirely, because a report is
+made to be passed around and those are where credentials live.
+
 ## Waiting for something
 
 ```sh
@@ -952,7 +1020,7 @@ crabmon --watch-rule 'proc:nginx<1' --watch-timeout 0 && echo 'nginx came back'
 `EXPR` is `kind[:target]op value`, where `kind` is any alert kind — `cpu`,
 `mem`, `swap`, `load`, `disk`, `temp`, `gpu`, `psi`, `io`, `net`, `fd`, `proc`,
 `trend`, `fillin`, `cgroup`, `kernel`, `cputime`, `vm`, `throttle`, `oomkill`,
-`tcp`, `storage`, `unit`, `battery`, `soc`, `anomaly`.
+`tcp`, `storage`, `unit`, `battery`, `soc`, `anomaly`, `exits`.
 `>` and `>=` both mean at-or-over and `<` means strictly under, matching the
 way an `[[alert]]` compares; `<=` is refused rather than quietly read as `<`.
 The operator is taken from the right, so a `proc` query may contain one of its
@@ -1235,6 +1303,10 @@ wait = false                # read every thread's run-queue wait from
                             # `wait>` and `-s wait`. One small read per thread
                             # per sample, so opt-in like fds. IOW% needs no
                             # option, only `sysctl kernel.task_delayacct=1`.
+exits = true                # hear every process exit from the kernel, for X,
+                            # `kind = "exits"` and the exporter. Linux, root,
+                            # outside containers. About 25 µs an exit: 2% of
+                            # a core while 750 a second exit, nothing idle.
 cpu_scale = "core"          # process CPU% of one core, as top shows it, or
                             # "machine": of every core together, so the
                             # column adds up to the CPU gauge. `%` toggles it.
@@ -1343,7 +1415,7 @@ crit = "#ff5555"
 
 [[alert]]
 name = "cpu-saturated"
-kind = "cpu"                # cpu mem swap load disk temp gpu psi io net fd proc trend fillin cgroup kernel cputime vm throttle oomkill tcp storage unit battery soc anomaly
+kind = "cpu"                # cpu mem swap load disk temp gpu psi io net fd proc trend fillin cgroup kernel cputime vm throttle oomkill tcp storage unit battery soc anomaly exits
 threshold = 90.0            # % for most kinds; °C for temp, B/s for net and
                             # vm (faults/s for vm:majfault), a count for proc,
                             # kernel, oomkill, storage and unit; seconds for
@@ -1363,11 +1435,12 @@ target = ""                 # mount point, sensor prefix, GPU or interface
                             # container (id or name) or unit for cgroup,
                             # throttle and oomkill, a tcp figure (retrans|
                             # listendrops|resets|failed|closewait|timewait|
-                            # estab), an array or pool for storage, a
+                            # estab|conntrack), an array or pool for storage, a
                             # battery figure (percent|health|remaining|draw|
                             # cycles|temp), a board figure for soc (throttled|
                             # undervoltage|sinceboot|clock), a series for
                             # anomaly (cpu|mem|swap|load|io|net|temp), a
+                            # series for exits (all|short|failed), a
                             # process name for fd rules, or — for a trend
                             # rule with a query — which series of those
                             # processes to follow: rss (default)|cpu|io
@@ -1434,6 +1507,14 @@ at three in the morning and an incident at noon. A drop is `below = true` with
 a negative threshold. There is no verdict until the window has half filled
 and twenty samples are in, so a restart does not page on noise, and a spread
 floor keeps a perfectly flat series from reading every wobble as infinite.
+
+`kind = "exits"` is processes exiting per second, averaged over the last
+minute: `all` (the default), `short` for those that lived under a second, or
+`failed` for those that exited non-zero or on a signal. `exits:failed>1` is a
+program crash-looping under a supervisor that is not systemd, or a cron job
+failing every minute, which no `unit` rule sees and no sampled table shows.
+It needs `[procs] exits` and root on Linux, and is quiet where exits cannot be
+counted (`--doctor` names such a rule as inert).
 
 `kind = "throttle"`, `kind = "oomkill"` and `kind = "tcp"` are the
 container and network questions: a service stalled by its own CPU quota, a
@@ -1904,7 +1985,20 @@ uploads into a private remote `/tmp` directory, starts temporary workloads,
 checks exports, changing FD limits, independent FD and PSS scans, SMART fixtures,
 hysteresis hooks, recording/rotation/flight evidence, then
 checks collector sample age, stalls, failures and recovery. It cleans up its
-test processes and files; it does not install a system binary.
+test processes and files; it does not install a system binary. `--features`
+adds the kernel-wait detail pane (blocked, stopped, zombie, kernel thread and
+an unprivileged view), interrupts, conntrack in a fresh network namespace,
+`--report` on good, hostile, truncated and long recordings, the new
+`--doctor` checks, thread rows appearing only once `H` is pressed, and, as
+root, exits counted exactly (failures, parents, a threaded process counted
+once, the `X` popup, and the reason given to an unprivileged user); it needs
+tmux on the target.
+
+To see what a sample costs on a host, run `scripts/cost-probe.sh BINARY
+[SAMPLES] [REFRESH_MS]` there as root: it prints system calls by kind, process
+spawns, CPU time per sample and frame size as one JSON object, measured over a
+steady window after start-up, so two builds can be compared by running it
+twice. `MODE=tui` measures the interactive interface instead of `--stream`.
 
 ```sh
 make test         # unit, behaviour, rendering, CLI and doc tests

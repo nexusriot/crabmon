@@ -7,10 +7,12 @@ pub mod cgroup;
 pub mod containers;
 pub mod control;
 pub mod diskstats;
+pub mod exits;
 pub mod fds;
 pub mod gpu;
 pub mod identity;
 pub mod ioprio;
+pub mod irq;
 pub mod kmsg;
 pub mod kstack;
 pub mod kstat;
@@ -20,6 +22,7 @@ pub mod netns;
 pub mod netstat;
 pub mod power;
 pub mod procdetail;
+pub mod procfs;
 pub mod procgroup;
 pub mod procnet;
 pub mod psi;
@@ -499,6 +502,11 @@ pub struct Snapshot {
     /// Retransmits, listen-queue drops, resets and connection states for
     /// crabmon's own network namespace — what throughput cannot show.
     pub tcp: Option<TcpHealth>,
+    /// Hardware and soft interrupts per second, per CPU, and the busiest
+    /// sources with the CPU each lands on. `None` off Linux, on a first
+    /// sample, and in recordings that predate it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub irq: Option<irq::IrqSample>,
     /// md arrays, ZFS pools and btrfs filesystems, worst first. Empty on a
     /// machine with none, which is most of them.
     pub storage: Vec<storage::StorageArray>,
@@ -520,6 +528,15 @@ pub struct Snapshot {
     /// on a first sample and from sources that predate it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub churn: Option<waits::Churn>,
+    /// Every process that exited over the last minute, by command, from the
+    /// kernel's per-exit accounting: the short-lived ones no sample sees.
+    /// `None` where that cannot be read, which `exits_unavailable` says why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exits: Option<exits::ExitSample>,
+    /// Why there are no exits: not root, a container, not Linux, or switched
+    /// off. `None` with `exits` also `None` is a source that predates them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exits_unavailable: Option<String>,
     /// Notes taken in this sample — from `N`, or `--annotate` on this
     /// machine. Each note is in one frame only.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -552,11 +569,14 @@ impl Snapshot {
             cpu_time: self.cpu_time,
             vm: self.vm,
             tcp: self.tcp,
+            irq: self.irq.clone(),
             storage: self.storage.clone(),
             smart_unreadable: self.smart_unreadable.clone(),
             units: self.units.clone(),
             units_unreadable: self.units_unreadable.clone(),
             churn: self.churn.clone(),
+            exits: self.exits.clone(),
+            exits_unavailable: self.exits_unavailable.clone(),
             notes: self.notes.clone(),
             taken_at_unix: self.taken_at_unix,
         }
@@ -686,6 +706,13 @@ pub trait MetricSource {
 
     /// A one-line description for the status bar, e.g. the recording's path.
     fn label(&self) -> Option<String> {
+        None
+    }
+
+    /// The switch that says whether thread rows are wanted, for sources that
+    /// can skip sampling them. `None` for every source but this host's: a
+    /// recording has what it has, and another host decides for itself.
+    fn threads_switch(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         None
     }
 

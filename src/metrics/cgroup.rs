@@ -204,23 +204,49 @@ pub fn throttled_ratio(prev: &CgroupCounters, cur: &CgroupCounters) -> Option<f6
 /// otherwise turn a panel into a few hundred file reads every refresh.
 pub const MAX_CGROUPS: usize = 128;
 
+/// A cgroup's configured ceilings: `memory.max` and `cpu.max`. Settings
+/// rather than measurements, so a sampler can read them less often than the
+/// counters; see `read_stat`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CgroupLimits {
+    pub mem_max: Option<u64>,
+    pub cpu_quota_cores: Option<f64>,
+}
+
+fn read_limits(base: &Path) -> CgroupLimits {
+    let read = |name: &str| super::procfs::read(base.join(name)).ok();
+    CgroupLimits {
+        mem_max: read("memory.max").and_then(|s| parse_mem_max(&s)),
+        cpu_quota_cores: read("cpu.max").and_then(|s| parse_cpu_max(&s)),
+    }
+}
+
 /// Read one cgroup's files. `prev_usage` carries the last `usage_usec` so a
-/// CPU figure can be a rate rather than a total since boot.
+/// CPU figure can be a rate rather than a total since boot. `limits` are the
+/// group's ceilings as last read, if the caller still trusts them; `None`
+/// reads them again. They are returned either way, for the next call.
 pub fn read_stat(
     path: &str,
     prev: Option<CgroupCounters>,
     secs: f64,
-) -> Option<(CgroupStat, CgroupCounters)> {
+    limits: Option<CgroupLimits>,
+) -> Option<(CgroupStat, CgroupCounters, CgroupLimits)> {
     if !cfg!(target_os = "linux") {
         return None;
     }
     let base: PathBuf = ["/sys/fs/cgroup", path.trim_start_matches('/')].iter().collect();
-    if !base.exists() {
-        return None;
-    }
-    let read = |name: &str| fs::read_to_string(base.join(name)).ok();
+    let read = |name: &str| super::procfs::read(base.join(name)).ok();
 
-    let counters = read("cpu.stat").as_deref().map(parse_cpu_counters).unwrap_or_default();
+    // `cpu.stat` is a core file, in every cgroup v2 group whether or not the
+    // CPU controller is on, so failing to open it is the group being gone
+    // (or a v1 hierarchy, which has no such path): the same answer an
+    // existence check would give, without a `stat` of its own per group.
+    let cpu_stat = match super::procfs::read(base.join("cpu.stat")) {
+        Ok(s) => Some(s),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => None,
+    };
+    let counters = cpu_stat.as_deref().map(parse_cpu_counters).unwrap_or_default();
     let usage = counters.usage_usec;
     let cpu_cores = match (prev.and_then(|p| p.usage_usec), usage) {
         // Microseconds of CPU per second of wall clock is cores.
@@ -229,6 +255,7 @@ pub fn read_stat(
         }
         _ => None,
     };
+    let limits = limits.unwrap_or_else(|| read_limits(&base));
 
     let container = crate::metrics::procgroup::container_of(path);
     let name = container
@@ -241,9 +268,9 @@ pub fn read_stat(
         name,
         container: container.is_some(),
         mem_current: read("memory.current").and_then(|s| s.trim().parse().ok()),
-        mem_max: read("memory.max").and_then(|s| parse_mem_max(&s)),
+        mem_max: limits.mem_max,
         cpu_cores,
-        cpu_quota_cores: read("cpu.max").and_then(|s| parse_cpu_max(&s)),
+        cpu_quota_cores: limits.cpu_quota_cores,
         container_name: None,
         throttled_ratio: prev.and_then(|p| throttled_ratio(&p, &counters)),
         oom_kills: read("memory.events").and_then(|s| flat_key(&s, "oom_kill")),
@@ -253,7 +280,7 @@ pub fn read_stat(
             io: read("io.pressure").and_then(|s| crate::metrics::psi::parse_pressure(&s)),
         },
     };
-    Some((stat, counters))
+    Some((stat, counters, limits))
 }
 
 /// Read the calling process's cgroup. Linux only; `None` elsewhere.
@@ -265,7 +292,7 @@ pub fn read() -> Option<CgroupInfo> {
     let containerized = looks_containerized(&path, Path::new("/.dockerenv").exists());
 
     let base: PathBuf = ["/sys/fs/cgroup", path.trim_start_matches('/')].iter().collect();
-    let read_u64 = |p: PathBuf| fs::read_to_string(p).ok();
+    let read_u64 = |p: PathBuf| super::procfs::read(p).ok();
 
     let mem_current = read_u64(base.join("memory.current"))
         .and_then(|s| s.trim().parse::<u64>().ok())
@@ -419,5 +446,25 @@ throttled_usec 4567890
         let limited = CgroupInfo { mem_current: Some(512), mem_max: Some(2048), ..plain };
         assert!(limited.is_interesting());
         assert_eq!(limited.mem_ratio(), Some(0.25));
+    }
+
+    /// Limits are settings, read again only when the caller lets go of the
+    /// ones it has; a group that is gone is `None` without a separate check.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cgroup_reuses_the_limits_it_is_given_and_a_gone_one_is_none() {
+        let own = fs::read_to_string("/proc/self/cgroup").unwrap();
+        let Some(path) = parse_proc_cgroup(&own) else { return }; // cgroup v1 host
+        let (first, counters, limits) = read_stat(&path, None, 1.0, None).expect("own cgroup");
+        assert_eq!(
+            (first.mem_max, first.cpu_quota_cores),
+            (limits.mem_max, limits.cpu_quota_cores)
+        );
+        // Handed limits are used as they are, not read again.
+        let made_up = CgroupLimits { mem_max: Some(12345), cpu_quota_cores: Some(0.25) };
+        let (second, _, kept) = read_stat(&path, Some(counters), 1.0, Some(made_up)).unwrap();
+        assert_eq!((second.mem_max, second.cpu_quota_cores), (Some(12345), Some(0.25)));
+        assert_eq!(kept, made_up);
+        assert!(read_stat("/crabmon-no-such-group.scope", None, 1.0, None).is_none());
     }
 }

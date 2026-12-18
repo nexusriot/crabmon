@@ -802,6 +802,62 @@ pub fn render_host(
         .filter_map(|(k, v)| v.map(|v| (format!("state=\"{k}\""), v as f64)))
         .collect();
         metric(&mut out, "tcp_connections", "TCP sockets by state.", "gauge", &states);
+        let opt_u = |v: Option<u64>| v.map(|v| plain(v as f64)).unwrap_or_default();
+        metric(
+            &mut out,
+            "conntrack_entries",
+            "Entries in the netfilter connection-tracking table, all protocols.",
+            "gauge",
+            &opt_u(t.conntrack),
+        );
+        metric(
+            &mut out,
+            "conntrack_max",
+            "Size of the netfilter connection-tracking table; new flows are dropped when full.",
+            "gauge",
+            &opt_u(t.conntrack_max),
+        );
+    }
+    // Every exit, including the processes no sample ever saw.
+    if let Some(e) = &snap.exits {
+        let t = &e.totals;
+        metric(
+            &mut out,
+            "process_exits_total",
+            "Processes that exited since crabmon started counting; short_lived lived under a second, failed exited non-zero or on a signal.",
+            "counter",
+            &[
+                ("kind=\"all\"".to_string(), t.exited as f64),
+                ("kind=\"short_lived\"".to_string(), t.short_lived as f64),
+                ("kind=\"failed\"".to_string(), t.failed as f64),
+            ],
+        );
+        metric(
+            &mut out,
+            "process_exit_cpu_seconds_total",
+            "CPU time used by the processes that exited, since crabmon started counting.",
+            "counter",
+            &plain(t.cpu_secs),
+        );
+    }
+    // Interrupts per CPU: the imbalance a machine-wide `irq` share hides.
+    if let Some(irq) = &snap.irq {
+        let per_cpu = |values: &[f64], kind: &str| -> Vec<(String, f64)> {
+            irq.cpus
+                .iter()
+                .zip(values)
+                .map(|(cpu, v)| (format!("cpu=\"{cpu}\",kind=\"{kind}\""), *v))
+                .collect()
+        };
+        let mut samples = per_cpu(&irq.hard_ps, "hard");
+        samples.extend(per_cpu(&irq.soft_ps, "soft"));
+        metric(
+            &mut out,
+            "interrupts_per_second",
+            "Hardware and soft interrupts handled per second, per CPU.",
+            "gauge",
+            &samples,
+        );
     }
     metric(
         &mut out,
@@ -2157,10 +2213,22 @@ mod tests {
             close_wait: Some(3),
             retrans_percent: None,
             listen_drops_ps: Some(4.0),
+            conntrack: Some(1000),
+            conntrack_max: Some(262_144),
             ..Default::default()
+        });
+        s.irq = Some(crate::metrics::irq::IrqSample {
+            cpus: vec![0, 3],
+            hard_ps: vec![10.0, 2000.0],
+            soft_ps: vec![5.0, 9000.0],
+            sources: Vec::new(),
         });
         let text = render(&s, 0);
         for line in [
+            "crabmon_interrupts_per_second{cpu=\"3\",kind=\"soft\"} 9000",
+            "crabmon_interrupts_per_second{cpu=\"0\",kind=\"hard\"} 10",
+            "crabmon_conntrack_entries 1000",
+            "crabmon_conntrack_max 262144",
             "crabmon_cgroup_cpu_throttled_ratio{name=\"abc123000000\"} 0.25",
             "crabmon_cgroup_oom_kills_total{name=\"abc123000001\"} 1",
             "crabmon_cgroup_pressure_some_ratio{name=\"abc123000000\",resource=\"memory\"} 0.125",
@@ -2174,6 +2242,31 @@ mod tests {
         assert!(!text.contains("crabmon_tcp_retransmit_percent"), "nothing sent is not 0%");
         for family in ["cgroup_pressure_some_ratio", "container_info", "tcp_connections"] {
             assert_eq!(text.matches(&format!("# HELP crabmon_{family} ")).count(), 1, "{family}");
+        }
+    }
+
+    #[test]
+    fn exits_are_exported_as_counters_and_absent_where_not_counted() {
+        let mut s = snap();
+        assert!(!render(&s, 0).contains("process_exits"), "not counted is not zero");
+        s.exits = Some(crate::metrics::exits::ExitSample {
+            totals: crate::metrics::exits::ExitTotals {
+                exited: 5000,
+                short_lived: 4900,
+                failed: 12,
+                cpu_secs: 41.5,
+            },
+            ..Default::default()
+        });
+        let text = render(&s, 0);
+        for line in [
+            "# TYPE crabmon_process_exits_total counter",
+            "crabmon_process_exits_total{kind=\"all\"} 5000",
+            "crabmon_process_exits_total{kind=\"short_lived\"} 4900",
+            "crabmon_process_exits_total{kind=\"failed\"} 12",
+            "crabmon_process_exit_cpu_seconds_total 41.5",
+        ] {
+            assert!(text.contains(line), "{line} missing:\n{text}");
         }
     }
 

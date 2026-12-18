@@ -65,7 +65,7 @@ pub fn parse_rollup(content: &str) -> Option<Rollup> {
 pub fn read(pid: u32) -> Option<Rollup> {
     #[cfg(target_os = "linux")]
     {
-        parse_rollup(&std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?)
+        parse_rollup(&super::procfs::read(format!("/proc/{pid}/smaps_rollup")).ok()?)
     }
     #[cfg(not(target_os = "linux"))]
     {

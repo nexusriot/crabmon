@@ -342,6 +342,37 @@ fn the_cpu_layout_shows_each_core_s_clock_speed() {
     assert!(s.contains("800 MHz"), "the idle core's clock is missing:\n{s}");
 }
 
+/// A NIC whose queues all land on one core caps throughput with the rest
+/// idle, and a machine-wide `si` share cannot show it.
+#[test]
+fn the_cpu_layout_shows_which_core_takes_the_interrupts() {
+    use crabmon::metrics::irq::{IrqSample, IrqSource};
+    let mut app = common::app();
+    app.cfg.layout = crabmon::ui::Layout::Cpu;
+    let cpus = app.snap.cpu.per_core.len().max(1);
+    app.snap.irq = Some(IrqSample {
+        cpus: (0..cpus as u32).collect(),
+        hard_ps: vec![100.0; cpus],
+        soft_ps: (0..cpus).map(|i| if i == 0 { 30_000.0 } else { 10.0 }).collect(),
+        sources: vec![IrqSource {
+            name: "NET_RX".into(),
+            soft: true,
+            rate: 30_100.0,
+            busiest_cpu: 0,
+            busiest_share: 0.94,
+        }],
+    });
+    let screen = screen(&mut app, 120, 40);
+    assert!(screen.contains("Interrupts"), "{screen}");
+    assert!(screen.contains("NET_RX (soft)"), "{screen}");
+    assert!(screen.contains("cpu0 94%"), "{screen}");
+    assert!(screen.contains("30k"), "{screen}");
+
+    // A short terminal keeps the chart rather than squeezing both.
+    let short = crate::screen(&mut app, 120, 14);
+    assert!(!short.contains("MOSTLY ON"), "{short}");
+}
+
 #[test]
 fn the_cpu_layout_omits_the_clock_column_when_the_platform_has_no_frequencies() {
     let mut snap = snapshot();
@@ -533,7 +564,7 @@ fn the_network_panel_says_how_tcp_is_doing_not_just_how_much_moved() {
     a.tick();
     let s = screen(&mut a, 160, 48);
     assert!(
-        s.contains("tcp 87 est 40 tw 3 cw · retr 2.5% · drop 4.0/s · rst 0.5/s"),
+        s.contains("tcp 87 est 40 tw 3 cw · ct 88% · retr 2.5% · drop 4.0/s"),
         "no TCP health line:\n{s}"
     );
 }
@@ -974,6 +1005,7 @@ fn the_detail_pane_says_where_a_process_is_stuck_in_the_kernel() {
         stack: Stack::Frames(vec!["rpc_wait_bit_killable [sunrpc]".into(), "nfs_read".into()]),
         threads: vec![("rpc_wait_bit_killable".into(), 1)],
         thread_total: 1,
+        kernel_thread: false,
     });
 
     let screen = screen(&mut app, 120, 80);
@@ -1802,4 +1834,78 @@ fn the_header_says_when_something_is_spawning_processes_fast() {
     // The fixture's idle 12/s is not worth a word.
     let mut a = app();
     assert!(!screen(&mut a, 160, 40).contains("spawning"));
+}
+
+fn key_event(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
+    crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+}
+
+/// Where every exit is counted, the header names what is being run, and `X`
+/// lists it with its parent, failures and CPU.
+#[test]
+fn exits_name_what_is_spawned_and_x_lists_them() {
+    use crabmon::metrics::exits::{ExitGroup, ExitSample};
+    let mut snap = snapshot();
+    snap.vm.as_mut().unwrap().forks_ps = Some(820.0);
+    snap.exits = Some(ExitSample {
+        window_secs: 60.0,
+        exited_ps: 790.0,
+        exited: 47_400,
+        short_lived: 47_000,
+        failed: 120,
+        cpu_secs: 95.5,
+        groups: vec![
+            ExitGroup {
+                name: "git".into(),
+                exited: 47_000,
+                short_lived: 46_990,
+                cpu_secs: 90.25,
+                mean_life_secs: 0.012,
+                parent_pid: Some(50),
+                parent_name: "make".into(),
+                ..Default::default()
+            },
+            ExitGroup {
+                name: "flaky-check".into(),
+                exited: 120,
+                failed: 120,
+                cpu_secs: 5.0,
+                mean_life_secs: 2.5,
+                parent_pid: Some(1),
+                parent_name: "systemd".into(),
+                last_failure: Some(11),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    let mut a = crabmon::App::new(common::config(), Box::new(FakeSource::single(snap)));
+    let s = screen(&mut a, 180, 40);
+    assert!(s.contains("spawning 820/s (git from make, X)"), "{s}");
+
+    a.on_key(key_event(crossterm::event::KeyCode::Char('X')));
+    let s = screen(&mut a, 180, 40);
+    assert!(s.contains("Exited processes, last 60s"), "{s}");
+    assert!(
+        s.contains("47400 exited (790.0/s now), 47000 lived under 1s, 120 failed, 95.5s CPU"),
+        "{s}"
+    );
+    assert!(
+        s.contains("git") && s.contains("12ms") && s.contains("90.2s") && s.contains("make (50)"),
+        "{s}"
+    );
+    assert!(s.contains("120 (SIGSEGV)") && s.contains("systemd (1)"), "{s}");
+    a.on_key(key_event(crossterm::event::KeyCode::Esc));
+    assert!(!screen(&mut a, 180, 40).contains("Exited processes"));
+}
+
+#[test]
+fn x_says_why_exits_are_not_counted() {
+    let mut snap = snapshot();
+    snap.exits_unavailable = Some("needs root (CAP_NET_ADMIN) to hear about exits".into());
+    let mut a = crabmon::App::new(common::config(), Box::new(FakeSource::single(snap)));
+    screen(&mut a, 160, 40);
+    a.on_key(key_event(crossterm::event::KeyCode::Char('X')));
+    let s = screen(&mut a, 160, 40);
+    assert!(s.contains("needs root"), "{s}");
 }

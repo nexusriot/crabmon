@@ -242,6 +242,13 @@ pub struct ProcsConfig {
     /// the WAIT% column. One small read per thread per sample, so opt-in like
     /// `fds`. Linux only.
     pub wait: bool,
+    /// Hear about every process that exits, from the kernel's per-exit
+    /// accounting, for the `X` popup: the short-lived processes a sampled
+    /// table never shows. Linux, as root, outside containers; elsewhere the
+    /// popup says why. On by default: the kernel sends a record per exit, so
+    /// an idle machine costs nothing, and a spawn storm about 25 µs an exit
+    /// (2% of a core at 750 exits a second, measured on a 1-CPU VPS).
+    pub exits: bool,
     /// What a process's CPU% is a share of: one core, as `top` and `ps`
     /// count it (a busy eight-thread process reads 800%), or the whole
     /// machine (the same process reads 100% on an eight-core host). `%`
@@ -270,6 +277,7 @@ impl Default for ProcsConfig {
             net: false,
             pin_marker: true,
             wait: false,
+            exits: true,
             cpu_scale: CpuScale::Core,
         }
     }

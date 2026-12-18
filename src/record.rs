@@ -1002,9 +1002,21 @@ pub fn scan_timeline_with_limit(
     rules: Vec<crate::alerts::AlertRule>,
     limit: usize,
 ) -> Result<Timeline, String> {
+    let mut scan = TimelineScan::new(rules);
+    for_each_frame(path, limit, |snap| scan.push(snap))?;
+    Ok(scan.finish())
+}
+
+/// Every frame of a recording file in order, one in memory at a time, at the
+/// positions `ReplaySource` gives them: `None` for a line that does not
+/// parse but is followed by one that does, which still holds its place.
+pub fn for_each_frame(
+    path: &Path,
+    limit: usize,
+    mut each: impl FnMut(Option<&Snapshot>),
+) -> Result<(), String> {
     let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut reader = RecordingLines::new(BufReader::new(file), limit);
-    let mut scan = TimelineScan::new(rules);
     // A line that does not parse is held back until another follows it: the
     // last line of a recording killed mid-write is not a frame at all, and
     // `ReplaySource` drops it, so counting it would put every time one
@@ -1014,14 +1026,14 @@ pub fn scan_timeline_with_limit(
         match serde_json::from_slice::<Snapshot>(line) {
             Ok(snap) => {
                 for _ in 0..std::mem::take(&mut unparsed) {
-                    scan.push(None);
+                    each(None);
                 }
-                scan.push(Some(&snap));
+                each(Some(&snap));
             }
             Err(_) => unparsed += 1,
         }
     }
-    Ok(scan.finish())
+    Ok(())
 }
 
 /// Where `:` should take a replay, from what was typed and the frame it is

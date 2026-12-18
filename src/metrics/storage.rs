@@ -179,6 +179,10 @@ fn read_zfs(root: &Path) -> Vec<StorageArray> {
     let Ok(entries) = fs::read_dir(root) else { return Vec::new() };
     let mut out: Vec<StorageArray> = entries
         .flatten()
+        // Most entries are module-wide statistics files (`arcstats`,
+        // `dbufs`, ...); the directory listing already says so, without
+        // trying to open a `state` inside each one on every sample.
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|e| {
             // Pools are the directories with a `state` file; the rest of the
             // directory is module-wide statistics.

@@ -228,6 +228,15 @@ pub fn parse_rule(expr: &str, for_secs: u64) -> Result<AlertRule, String> {
             crate::metrics::netstat::TCP_SERIES.join(", ")
         ));
     }
+    if kind == AlertKind::Exits
+        && !target.is_empty()
+        && !crate::metrics::exits::EXIT_SERIES.contains(&target)
+    {
+        return Err(format!(
+            "unknown exits series: {target}\nknown series: {}",
+            crate::metrics::exits::EXIT_SERIES.join(", ")
+        ));
+    }
     if kind == AlertKind::Battery && !crate::alerts::battery_target_is_known(target) {
         return Err(format!(
             "unknown battery figure: {target}\nknown figures: {}",

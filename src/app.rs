@@ -89,6 +89,8 @@ pub enum Mode {
     Events,
     /// `N`: a note pinned to this moment.
     Note,
+    /// `X`: the processes that exited over the last minute, by command.
+    Exits,
 }
 
 /// What `run_app` must do after handling an event.
@@ -644,6 +646,14 @@ impl App {
         let series = self.proc_hist.get(&pid)?;
         (series.mem.len() >= MIN_GROWTH_SAMPLES)
             .then(|| self.refresh * (series.mem.len() as u32 - 1))
+    }
+
+    /// Tell this host's sampler whether thread rows are wanted. The rows
+    /// arrive with the next sample; until then the view shows what it has.
+    pub fn sync_thread_sampling(&self) {
+        if let Some(switch) = self.source.threads_switch() {
+            switch.store(self.cfg.show_threads, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Recompute the filtered, sorted (or tree-ordered) process view and keep
@@ -1272,7 +1282,12 @@ impl App {
                 self.on_note_key(key);
                 Action::None
             }
-            Mode::Detail | Mode::Help | Mode::Alerts | Mode::AuditLog | Mode::Events => {
+            Mode::Detail
+            | Mode::Help
+            | Mode::Alerts
+            | Mode::AuditLog
+            | Mode::Events
+            | Mode::Exits => {
                 self.on_popup_key(key);
                 Action::None
             }
@@ -1553,6 +1568,7 @@ impl App {
             Mode::Help => crate::ui::popups::help_lines(self).len(),
             Mode::Alerts => self.visible_alert_rows().len(),
             Mode::AuditLog => self.audit_entries.len(),
+            Mode::Exits => self.snap.exits.as_ref().map_or(0, |e| e.groups.len()),
             Mode::Events => self.visible_events().len(),
             Mode::Unit => crate::ui::popups::UNIT_FIELDS + self.unit_log.len(),
             Mode::Detail => {
@@ -1673,6 +1689,7 @@ impl App {
             }
             KeyCode::Char('H') => {
                 self.cfg.show_threads = !self.cfg.show_threads;
+                self.sync_thread_sampling();
                 self.set_status(if self.cfg.show_threads {
                     "showing threads"
                 } else {
@@ -1763,6 +1780,7 @@ impl App {
             }
             KeyCode::Char('y') => self.yank(),
             KeyCode::Char('L') => self.open_audit_log(),
+            KeyCode::Char('X') => self.open_popup(Mode::Exits),
 
             // Saved filters on the number keys.
             KeyCode::Char(c @ '1'..='9') => {

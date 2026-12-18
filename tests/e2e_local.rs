@@ -550,3 +550,66 @@ fn doctor_can_report_skips_in_a_recording() {
     assert_eq!(check["skipped_frames"], 1);
     assert_eq!(check["status"], "limited");
 }
+
+/// Found on a real host: an interface run under `runuser` outlived its
+/// terminal by hours, spinning at a third of a core. The hangup went to the
+/// wrapper, which ignores it; crabmon itself never got SIGHUP. Here SIGHUP is
+/// ignored outright, so only noticing the dead terminal can end it.
+#[test]
+fn the_interface_exits_when_its_terminal_hangs_up_without_a_sighup() {
+    let dir = Scratch::new("hangup");
+    let recording = dir.file("frames.jsonl");
+    let frame = "{\"taken_at_unix\":1000,\"cpu\":{\"per_core\":[5]}}\n";
+    fs::write(&recording, frame.repeat(10)).unwrap();
+    let (mut master, slave) = open_pty();
+    // `openpty` leaves both ends inheritable: without this the child holds a
+    // copy of the master, and closing ours would hang nothing up.
+    use std::os::fd::AsRawFd;
+    // SAFETY: setting a descriptor flag on a descriptor this test owns.
+    unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+    let input = slave.try_clone().unwrap();
+    let output = slave.try_clone().unwrap();
+    let mut command = Command::new(BIN);
+    command
+        .args(["--replay"])
+        .arg(&recording)
+        .arg("--no-mouse")
+        .env("TERM", "xterm-256color")
+        .env("XDG_CONFIG_HOME", &dir.0)
+        .env("XDG_STATE_HOME", &dir.0)
+        .stdin(Stdio::from(input))
+        .stdout(Stdio::from(output))
+        .stderr(Stdio::from(slave));
+    // SAFETY: async-signal-safe session setup, and a disposition that
+    // survives exec, between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut app = Workload(command.spawn().unwrap());
+    // Drop the command, and with it the parent's copies of the terminal, so
+    // closing the master really hangs it up.
+    drop(command);
+    let mut screen = Vec::new();
+    let mut buf = [0u8; 8192];
+    while screen.len() < 2000 {
+        let n = master.read(&mut buf).unwrap();
+        assert!(n > 0, "the interface never drew");
+        screen.extend_from_slice(&buf[..n]);
+    }
+    // Hung up mid-start-up, the first write fails and it exits on its own;
+    // the bug is in an interface that is up and waiting for keys.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(app.0.try_wait().unwrap().is_none(), "the interface exited before the hangup");
+    drop(master);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "still running ten seconds after its terminal hung up");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}

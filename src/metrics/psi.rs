@@ -5,8 +5,6 @@
 //! time with at least one task stalled; `full` is the share with *every* task
 //! stalled, i.e. the machine doing no useful work at all.
 
-use std::fs;
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -85,7 +83,7 @@ pub fn parse_pressure(content: &str) -> Option<Pressure> {
 }
 
 fn read_one(name: &str) -> Option<Pressure> {
-    parse_pressure(&fs::read_to_string(format!("/proc/pressure/{name}")).ok()?)
+    parse_pressure(&super::procfs::read(format!("/proc/pressure/{name}")).ok()?)
 }
 
 /// Linux 4.20+ with `CONFIG_PSI=y`. Everything else reports nothing.
