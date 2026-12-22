@@ -139,6 +139,9 @@ pub fn draw(f: &mut Frame<'_>, area: Rect, app: &App) {
         };
         right_spans.push(Span::styled(format!("{text}  "), Style::default().fg(color)));
     }
+    if app.snap.clock.as_ref().is_some_and(|c| !c.synchronized) {
+        right_spans.push(Span::styled("clock unsynced  ", Style::default().fg(app.theme.warn)));
+    }
     let mut right = Line::from(vec![
         Span::styled(format!("{cores}  "), Style::default().fg(app.theme.text)),
         Span::styled("load ", Style::default().fg(app.theme.dim)),

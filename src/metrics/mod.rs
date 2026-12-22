@@ -4,8 +4,10 @@
 pub mod backlight;
 pub mod bsd;
 pub mod cgroup;
+pub mod clock;
 pub mod containers;
 pub mod control;
+pub mod deleted;
 pub mod diskstats;
 pub mod exits;
 pub mod fds;
@@ -20,6 +22,7 @@ pub mod meminfo;
 pub mod netclass;
 pub mod netns;
 pub mod netstat;
+pub mod numa;
 pub mod power;
 pub mod procdetail;
 pub mod procfs;
@@ -537,6 +540,16 @@ pub struct Snapshot {
     /// off. `None` with `exits` also `None` is a source that predates them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exits_unavailable: Option<String>,
+    /// Space held by deleted files still in use, from the last scan. `None`
+    /// off Linux, where it is switched off, and until a first scan is done.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<deleted::DeletedSample>,
+    /// Whether the machine's clock is being kept, and by what.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock: Option<clock::ClockSample>,
+    /// Memory and CPU per NUMA node; empty on a machine with one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub numa: Vec<numa::NumaNode>,
     /// Notes taken in this sample — from `N`, or `--annotate` on this
     /// machine. Each note is in one frame only.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -577,6 +590,9 @@ impl Snapshot {
             churn: self.churn.clone(),
             exits: self.exits.clone(),
             exits_unavailable: self.exits_unavailable.clone(),
+            deleted: self.deleted.clone(),
+            clock: self.clock.clone(),
+            numa: self.numa.clone(),
             notes: self.notes.clone(),
             taken_at_unix: self.taken_at_unix,
         }

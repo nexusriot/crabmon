@@ -255,7 +255,10 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 /// The summary's filename for a dump at `dump_path`.
 pub fn path_for(dump_path: &std::path::Path) -> std::path::PathBuf {
-    dump_path.with_extension("md")
+    match crate::gzip::is_gzip_path(dump_path) {
+        true => dump_path.with_extension("").with_extension("md"),
+        false => dump_path.with_extension("md"),
+    }
 }
 
 #[cfg(test)]
@@ -394,6 +397,8 @@ mod tests {
     #[test]
     fn the_summary_sits_beside_its_dump() {
         let p = path_for(std::path::Path::new("/var/log/crabmon-hot-1700000000.jsonl"));
+        assert_eq!(p.to_str().unwrap(), "/var/log/crabmon-hot-1700000000.md");
+        let p = path_for(std::path::Path::new("/var/log/crabmon-hot-1700000000.jsonl.gz"));
         assert_eq!(p.to_str().unwrap(), "/var/log/crabmon-hot-1700000000.md");
     }
 

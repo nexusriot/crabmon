@@ -47,6 +47,7 @@ crabmon-*.txt
 # `deploy-db-2-2` where two targets collided or `host-1` where one had no
 # usable characters at all; `tests/docs.rs` checks those shapes too.
 *.jsonl
+*.jsonl.gz
 
 # The human-readable incident summary written beside every flight dump, by
 # `incident::path_for`. Unanchored, because it follows the dump wherever

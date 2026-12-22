@@ -1909,3 +1909,127 @@ fn x_says_why_exits_are_not_counted() {
     let s = screen(&mut a, 160, 40);
     assert!(s.contains("needs root"), "{s}");
 }
+
+/// `M` on the memory panel: the gauge says how much, the table says where.
+#[test]
+fn the_maximised_memory_panel_says_where_memory_is() {
+    let mut s = snapshot();
+    let total = s.mem.total;
+    s.mem.detail.free = total / 4;
+    s.mem.detail.anon = total / 4;
+    s.mem.detail.sunreclaim = total / 10;
+    let mut a = crabmon::App::new(common::config(), Box::new(FakeSource::single(s)));
+    a.tick();
+    a.maximized = Some("mem");
+    let out = screen(&mut a, 140, 40);
+    for part in ["Where it is", "slab unreclaimable", " 10.0%", "unaccounted", "page tables"] {
+        assert!(out.contains(part), "{part} missing:\n{out}");
+    }
+    // Too little room: the gauges stay and the table goes.
+    let _ = screen(&mut a, 40, 9);
+}
+
+#[test]
+fn a_profile_is_listed_with_what_it_could_not_see() {
+    use crabmon::app::{ProfileRun, ProfileState};
+    let mut a = app();
+    a.tick();
+    let functions = (0..60)
+        .map(|n| crabmon::profile::Function {
+            symbol: (n > 0).then(|| format!("func_{n}")),
+            module: "libapi.so".into(),
+            kernel: false,
+            percent: 1.5,
+            samples: 3,
+        })
+        .collect();
+    let profile = crabmon::profile::Profile {
+        samples: 180,
+        kernel_percent: 30.0,
+        functions,
+        ..Default::default()
+    };
+    a.profile = Some(ProfileRun { pid: 7, name: "api".into(), state: ProfileState::Done(profile) });
+    a.mode = Mode::Profile;
+    let out = screen(&mut a, 120, 40);
+    for part in ["CPU profile", "api (pid 7)", "libapi.so", "(no symbols)", "func_1", "needs root"]
+    {
+        assert!(out.contains(part), "{part} missing:\n{out}");
+    }
+    a.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::End));
+    let out = screen(&mut a, 120, 40);
+    assert!(out.contains("func_59"), "the end cannot be scrolled to:\n{out}");
+    for (w, h) in [(20, 5), (30, 8), (10, 3)] {
+        let _ = screen(&mut a, w, h);
+    }
+}
+
+fn numa_nodes() -> Vec<crabmon::metrics::numa::NumaNode> {
+    let node = |id, cpus: &str, cpu, used: u64| crabmon::metrics::numa::NumaNode {
+        id,
+        cpus: cpus.into(),
+        cpu_percent: cpu,
+        mem_total: 64u64 << 30,
+        mem_used: used << 30,
+        spill_bps: Some(if id == 0 { 5e6 } else { 0.0 }),
+    };
+    vec![node(0, "0-15", Some(97.0), 62), node(1, "16-31", Some(3.0), 8), node(2, "", None, 1)]
+}
+
+#[test]
+fn numa_nodes_are_shown_apart_in_the_cpu_and_memory_views() {
+    let mut s = snapshot();
+    s.numa = numa_nodes();
+    s.mem.detail.free = s.mem.total / 4;
+    s.mem.detail.anon = s.mem.total / 4;
+    let mut a = crabmon::App::new(common::config(), Box::new(FakeSource::single(s)));
+    a.tick();
+    a.maximized = Some("mem");
+    let out = screen(&mut a, 140, 45);
+    for part in ["NUMA nodes", "96.9%", "97.0%", "16-31", "none", "Where it is", "unaccounted"] {
+        assert!(out.contains(part), "{part} missing:\n{out}");
+    }
+    let out = screen(&mut a, 140, 26);
+    assert!(!out.contains("NUMA"), "no room for both:\n{out}");
+    a.maximized = Some("cpu");
+    let out = screen(&mut a, 140, 45);
+    assert!(out.contains("NUMA nodes") && out.contains("62.0 GiB / 64.0 GiB"), "{out}");
+    for (w, h) in [(10, 4), (30, 12), (80, 24)] {
+        let _ = screen(&mut a, w, h);
+    }
+}
+
+#[test]
+fn deleted_files_are_named_with_who_holds_them_and_the_header_doubts_the_clock() {
+    use crabmon::metrics::deleted::{DeletedFile, DeletedSample, MountTotal};
+    let mut s = snapshot();
+    let mount = s.disks[0].mount.clone();
+    let held = s.disks[0].total / 10;
+    s.deleted = Some(DeletedSample {
+        files: vec![DeletedFile {
+            path: "/var/log/app\u{1b}[31m.log".into(),
+            mount: mount.clone(),
+            bytes: held,
+            pid: 4321,
+            process: "java".into(),
+            holders: 3,
+            fd: Some(7),
+        }],
+        mounts: vec![MountTotal { mount, bytes: held, files: 1 }],
+        unreadable: 12,
+    });
+    s.clock = Some(Default::default());
+    let mut a = crabmon::App::new(common::config(), Box::new(FakeSource::single(s)));
+    a.tick();
+    let out = screen(&mut a, 180, 45);
+    assert!(out.contains("clock unsynced"), "{out}");
+    assert!(out.contains("deleted but open"), "{out}");
+    a.maximized = Some("disks");
+    let out = screen(&mut a, 180, 45);
+    for part in ["java (4321) +2", "/var/log/app?[31m.log", "12 processes not readable"] {
+        assert!(out.contains(part), "{part} missing:\n{out}");
+    }
+    for (w, h) in [(10, 4), (30, 8), (80, 12)] {
+        let _ = screen(&mut a, w, h);
+    }
+}

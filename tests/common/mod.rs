@@ -107,6 +107,7 @@ pub fn snapshot() -> Snapshot {
                 dirty: 1_425_408,
                 writeback: 0,
                 swap_cached: 0,
+                ..Default::default()
             },
         },
         cgroup: Some(CgroupInfo {
@@ -308,6 +309,9 @@ pub fn snapshot() -> Snapshot {
         units_unreadable: None,
         churn: None,
         exits: None,
+        deleted: None,
+        clock: None,
+        numa: Vec::new(),
         exits_unavailable: None,
         notes: Vec::new(),
         taken_at_unix: 1_788_297_407,

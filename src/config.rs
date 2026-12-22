@@ -105,6 +105,24 @@ impl Default for AuditConfig {
     }
 }
 
+/// Where the events timeline is kept between sessions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EventsConfig {
+    pub persist: bool,
+    /// Empty means `events.jsonl` in the platform state directory.
+    pub path: String,
+    /// Size at which the log is moved to `<path>.1` and started again;
+    /// 0 never rotates.
+    pub max_bytes: u64,
+}
+
+impl Default for EventsConfig {
+    fn default() -> Self {
+        Self { persist: true, path: String::new(), max_bytes: 1024 * 1024 }
+    }
+}
+
 /// Settings for `--record`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -121,6 +139,10 @@ pub struct RecordConfig {
     pub max_cmd_len: usize,
     /// Hide credential arguments before truncating or writing frames.
     pub redact_commands: bool,
+    /// Gzip rotating segments and flight dumps, about an eighth of the size.
+    /// On by default; off keeps them as plain `.jsonl`.
+    /// `--record` goes by the name it is given instead: `run.jsonl.gz`.
+    pub compress: bool,
     /// Frames of context the flight recorder keeps in memory, ready to be
     /// written out when an alert fires. 0 — the default — switches it off; a
     /// monitor that writes files unasked is not what anyone installed. At the
@@ -150,6 +172,7 @@ impl Default for RecordConfig {
             omit_paths: false,
             max_cmd_len: 200,
             redact_commands: true,
+            compress: true,
             flight: 0,
             flight_after: 30,
             flight_dir: String::new(),
@@ -167,6 +190,7 @@ impl RecordConfig {
             omit_paths: self.omit_paths,
             max_cmd_len: self.max_cmd_len,
             redact_commands: self.redact_commands,
+            compress: self.compress,
         }
     }
 }
@@ -369,6 +393,30 @@ impl Default for SmartConfig {
     }
 }
 
+/// Looking for deleted files that still hold disk space.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeletedConfig {
+    pub enabled: bool,
+    /// Seconds between scans, at least 5. Each reads every descriptor on the
+    /// machine, on a thread of its own.
+    pub interval_secs: u64,
+}
+
+impl Default for DeletedConfig {
+    fn default() -> Self {
+        Self { enabled: true, interval_secs: 60 }
+    }
+}
+
+impl DeletedConfig {
+    pub fn settings(&self) -> Option<crate::metrics::deleted::DeletedSettings> {
+        self.enabled.then(|| crate::metrics::deleted::DeletedSettings {
+            interval: std::time::Duration::from_secs(self.interval_secs.max(5)),
+        })
+    }
+}
+
 impl SmartConfig {
     pub fn settings(&self) -> Option<crate::metrics::smart::SmartSettings> {
         self.enabled.then(|| crate::metrics::smart::SmartSettings {
@@ -444,11 +492,13 @@ pub struct Config {
     pub procs: ProcsConfig,
     pub export: ExportConfig,
     pub audit: AuditConfig,
+    pub events: EventsConfig,
     pub serve: ServeConfig,
     pub record: RecordConfig,
     pub remote: RemoteConfig,
     pub units: UnitsConfig,
     pub smart: SmartConfig,
+    pub deleted: DeletedConfig,
     pub colors: BTreeMap<String, String>,
     /// Queries bound to the number keys, in order.
     #[serde(rename = "filter_preset")]
@@ -495,11 +545,13 @@ impl Default for Config {
             procs: ProcsConfig::default(),
             export: ExportConfig::default(),
             audit: AuditConfig::default(),
+            events: EventsConfig::default(),
             serve: ServeConfig::default(),
             record: RecordConfig::default(),
             remote: RemoteConfig::default(),
             units: UnitsConfig::default(),
             smart: SmartConfig::default(),
+            deleted: DeletedConfig::default(),
             colors: BTreeMap::new(),
             saved_filters: default_saved_filters(),
             alerts: crate::alerts::default_rules(),

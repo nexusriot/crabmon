@@ -480,8 +480,7 @@ fn a_watch_leaves_a_rotating_recording_of_the_run_up() {
 
     let frames: usize = segments
         .iter()
-        .map(|n| std::fs::read_to_string(dir.join(n)).expect("segment"))
-        .map(|body| crabmon::record::parse_jsonl(&body).expect("every line parses").len())
+        .map(|n| crabmon::record::ReplaySource::open(&dir.join(n)).expect("segment").len())
         .sum();
     // A heavily loaded host may spend the entire timeout on its first sample.
     // This checks persistence; cadence and multi-frame rotation have other tests.
@@ -656,4 +655,94 @@ fn a_watch_rules_text_report_rounds_its_numbers() {
         let decimals = number.split_once('.').map_or(0, |(_, d)| d.len());
         assert!(decimals <= 3, "{number} in {line:?}");
     }
+}
+
+/// What a headless crabmon saw is there to be read after it has gone.
+#[test]
+fn events_are_printed_from_the_log_and_since_narrows_them() {
+    let dir = clean_home().join("events");
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("events.jsonl");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let line = |at: u64, host: &str, text: &str| {
+        format!(
+            r#"{{"at_unix":{at},"source":"unit","level":"crit","host":"{host}","text":"{text}"}}"#
+        ) + "\n"
+    };
+    std::fs::write(
+        &log,
+        line(now - 90_000, "a", "yesterday") + &line(now - 60, "b", "just now") + "{torn",
+    )
+    .unwrap();
+    let config = dir.join("config.toml");
+    std::fs::write(&config, format!("[events]\npath = {:?}\n", log.display().to_string())).unwrap();
+    let run = |more: &[&str]| {
+        let mut args = vec!["--config", config.to_str().unwrap(), "--events"];
+        args.extend(more);
+        let out = crabmon(&args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let all = run(&[]);
+    assert_eq!(all.lines().count(), 2, "{all}");
+    assert!(all.lines().next().unwrap().ends_with("a  unit     crit  yesterday"), "{all}");
+    let recent = run(&["--since", "2h", "--format", "json"]);
+    assert_eq!(recent.lines().count(), 1, "{recent}");
+    let v: serde_json::Value = serde_json::from_str(recent.trim()).unwrap();
+    assert_eq!(v["text"], "just now");
+    assert!(run(&["--remote", "a"]).contains("yesterday"));
+    assert!(!run(&["--remote", "a"]).contains("just now"));
+
+    for bad in [
+        vec!["--since", "2h"],
+        vec!["--events", "--since", "soon"],
+        vec!["--events", "--once"],
+        vec!["--events", "--format", "csv"],
+        vec!["--profile", "0"],
+        vec!["--profile", "-1"],
+    ] {
+        assert!(!crabmon(&bad).status.success(), "{bad:?} was accepted");
+    }
+}
+
+#[test]
+fn a_headless_alerting_crabmon_logs_events() {
+    let dir = clean_home().join("events-headless");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("events.jsonl");
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[events]\npath = {:?}\n[[alert]]\nname = \"always\"\nkind = \"mem\"\nthreshold = 0.0\n",
+            log.display().to_string()
+        ),
+    )
+    .unwrap();
+    let config = config.to_str().unwrap();
+    let mut child = command()
+        .args(["--config", config, "--stream", "--alerts", "--refresh", "250"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    let logged = || std::fs::read_to_string(&log).unwrap_or_default().contains("always");
+    while !logged() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(logged(), "nothing was logged");
+    let out = crabmon(&["--config", config, "--events"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("always"));
+}
+
+#[test]
+fn profiling_a_process_that_is_not_there_says_so() {
+    let out = crabmon(&["--profile", "2147483647"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no such process") || err.contains("needs Linux"), "{err}");
 }

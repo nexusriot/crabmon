@@ -12,6 +12,7 @@ pub mod irq;
 pub mod kernel;
 pub mod mem;
 pub mod net;
+pub mod numa;
 pub mod popups;
 pub mod power;
 pub mod procs;
@@ -208,6 +209,7 @@ fn draw_popup(f: &mut Frame<'_>, size: Rect, app: &mut App) {
         Mode::Alerts => popups::alerts(f, size, app),
         Mode::AuditLog => popups::audit_log(f, size, app),
         Mode::Exits => popups::exits(f, size, app),
+        Mode::Profile => popups::profile(f, size, app),
         Mode::Events => popups::events(f, size, app),
         Mode::Seek => popups::seek(f, size, app),
         Mode::Unit => popups::unit(f, size, app),
@@ -418,12 +420,29 @@ fn draw_panel(f: &mut Frame<'_>, area: Rect, app: &mut App, name: &str) {
                 slots.push(Constraint::Length(4));
             }
             slots.push(Constraint::Min(0));
-            let slots = rows(area, slots);
+            let mut slots = rows(area, slots).to_vec();
+            // Below the breakdown where there is room for both; the CPU
+            // layout has the nodes too.
+            if let Some(last) = slots.last_mut()
+                && !app.snap.numa.is_empty()
+                && last.height >= mem::BREAKDOWN_HEIGHT + numa::height(app)
+            {
+                let split = rows(
+                    *last,
+                    vec![
+                        Constraint::Length(mem::BREAKDOWN_HEIGHT),
+                        Constraint::Length(numa::height(app)),
+                    ],
+                );
+                *last = split[0];
+                numa::draw(f, split[1], app);
+            }
             mem::draw_memory(f, slots[0], app);
             mem::draw_swap(f, slots[1], app);
             if app.snap.cgroup.is_some() {
                 mem::draw_cgroup(f, slots[2], app);
             }
+            mem::draw_breakdown(f, slots[slots.len() - 1], app);
         }
         "procs" => procs::draw(f, area, app),
         "net" => net::draw_detail(f, area, app),

@@ -60,6 +60,7 @@ src/
   app.rs             all state and input handling
   record.rs          JSONL recording, rotation, the replay source and
                      `Recordings`, which every mode records through
+  gzip.rs            gzip recordings, a member per frame, and seeking in them
   frame.rs           bounded JSON Lines reader for SSH and recording inputs
   health.rs          collection timings, last success and loss counters
   remote.rs          monitoring another host over SSH
@@ -68,6 +69,9 @@ src/
   report.rs          a recording as one self-contained HTML page, `--report`
   doctor.rs          what this host lets crabmon measure, for `--doctor`
   events.rs          the `E` timeline, derived from consecutive snapshots
+  eventlog.rs        that timeline on disk, across restarts, for `--events`
+  profile.rs         what a process spends CPU on, by sampling (perf_event_open)
+  symbols.rs         addresses to function names: ELF, kallsyms, JIT maps
   watch.rs           the headless wait-for-a-condition mode
   supervisor.rs      alert rules and the flight recorder, outside the TUI
   fleet.rs           several hosts behind one metric source, host groups, sorting
@@ -91,6 +95,9 @@ src/
     kstat.rs         CPU time by mode from /proc/stat, paging from /proc/vmstat
     netstat.rs       TCP health from /proc/net/snmp, netstat and sockstat
     containers.rs    container names from the runtimes' own files
+    deleted.rs       disk space held by deleted files still open or mapped
+    clock.rs         whether the clock is kept (adjtimex), and when it was set
+    numa.rs          memory, CPU and spilled allocations per NUMA node
     storage.rs       md RAID, ZFS pool and btrfs device health
     smart.rs         opt-in SMART disk health via `smartctl --json`
     units.rs         systemd failures and restart loops via `systemctl show`,
@@ -109,7 +116,7 @@ src/
     procdetail.rs    OOM score, cgroup path and environment, per process
     procfs.rs        reading kernel pseudo-files without a size probe per file
     kstack.rs        wait channel, blocked syscall and kernel stack, per process
-    meminfo.rs       the buffers/cache breakdown
+    meminfo.rs       where RAM is: cache, slab, page tables, huge pages, zram
     procgroup.rs     per-process cgroup paths, and what they mean
     sockets.rs       /proc/net joined against a process's fd table
     fds.rs           open descriptors, their limit, and what they point at
@@ -120,8 +127,9 @@ src/
     mod.rs           layout selection and the draw entry point
     header.rs        host banner and status line
     cpu.rs           average chart, per-core strip, per-core detail
-    mem.rs           memory, swap and cgroup gauges
+    mem.rs           memory, swap and cgroup gauges, and the breakdown
     procs.rs         the process table and the grouped view
+    numa.rs          the NUMA node table
     psi.rs           pressure gauges
     irq.rs           where interrupts land, under the CPU layout's cores
     kernel.rs        what the kernel has complained about
@@ -132,7 +140,8 @@ src/
     gpu.rs           GPU rows
     fleet.rs         one row per host, when several are being watched
     popups.rs        signal, confirm, renice, affinity, ionice, seek, unit,
-                     silence, detail, help, alerts, audit log, events, exits
+                     silence, detail, help, alerts, audit log, events, exits,
+                     profile
 ```
 
 ## The metric boundary
@@ -581,6 +590,16 @@ processes, argv truncated to 200 characters, and `skip_serializing_if` on empty
 strings and `None`s. Trimming ranks real processes above threads: ranking by CPU
 alone fills the budget with one busy application's threads, and since the UI
 hides threads by default the replay would then look almost empty.
+
+A compressed recording is the same text as gzip, one member per frame
+(`gzip.rs`). Per-frame members keep both properties above: each frame is
+complete when written, and the scan that finds line offsets also notes where
+members start, so a seek decompresses one frame. Bigger blocks would not help
+gzip, whose 32 KiB window is shorter than a frame. zstd over 32-frame blocks
+would: about 40x against gzip's 8x on a desktop's frames. It was not taken
+because it needs a C compiler for every cross target, and because `zcat` is on
+every machine a recording might be sent to. A write that fails part way is cut
+back to the last whole frame, or half a member would hide all that follow.
 
 Every snapshot type carries `#[serde(default)]`, so a recording made by an older
 crabmon still loads when fields are added.
@@ -1244,10 +1263,25 @@ reads as a quiet machine.
   plus the kernel's printk stamp, which drifts from wall time (17 s behind on
   a two-week-old VM), so backlog times are approximate. The Kernel panel's
   "ago" uses the same stamp and carries the same drift.
-- The events timeline lives in memory for the session: it is not written
-  anywhere, and a restart begins it again (with what is already wrong marked
-  "at start"). Recordings carry everything it is derived from, so a replay
-  rebuilds it.
+- The events timeline is what a running crabmon saw. What happened while none
+  was running is known only where it left a trace: kernel messages still in the
+  ring, and units and arrays whose state differs from the last one logged,
+  which are marked "at start" because the moment itself was missed. Two
+  crabmons logging one event within ten seconds count as one. A replay neither
+  reads nor writes the log: it rebuilds the timeline from the recording.
+- `--profile` gives time in each function itself, not in what it called: there
+  are no call stacks, which most programs are built without the frame pointers
+  for. An interpreted program shows the interpreter's functions unless its
+  runtime writes a `/tmp/perf-PID.map`. Only the 64 busiest threads are
+  sampled, and big-endian machines are not supported.
+- Deleted files are found through `/proc/<pid>/fd`, `exe` and `maps`. A file
+  that is only mapped needs root to be measured, and one held by nothing but a
+  loop device or swap is held by the kernel and not found. btrfs and ZFS may
+  share or compress blocks, so what comes back can be less than is shown.
+- `clock` believes the kernel, which believes the time daemon: a daemon
+  following a wrong server reports a synchronized clock.
+- "Unaccounted" memory is a remainder, so counters read at slightly different
+  moments make it wander by a few MiB.
 - `[[notify]]` needs `curl` on the machine running the rules; crabmon links
   no HTTP or TLS client. A missing `curl` is reported per post, not at start.
 - The replay timeline scan parses every frame once. On a 240 MiB hour that is

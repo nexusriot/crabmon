@@ -208,7 +208,16 @@ pub fn draw_detail(f: &mut Frame<'_>, area: Rect, app: &App) {
     // once there is room for both to say something: a chart squeezed below
     // five rows is a smear, and an interrupt table without its sources is
     // two strips with no names.
-    let rest = slots[1];
+    let mut rest = slots[1];
+    let nodes = crate::ui::numa::height(app);
+    if !app.snap.numa.is_empty() && rest.height >= nodes {
+        let parts = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(nodes), Constraint::Min(0)])
+            .split(rest);
+        crate::ui::numa::draw(f, parts[0], app);
+        rest = parts[1];
+    }
     match app.snap.irq.as_ref().filter(|_| rest.height >= 10) {
         Some(irq) => {
             let h = crate::ui::irq::wanted_height(irq).min(rest.height - 5);

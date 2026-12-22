@@ -144,7 +144,7 @@ fn read_proc_cgroup(pid: u32) -> Option<String> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (pid, fs::metadata("/proc"));
+        let _ = (pid, std::fs::metadata("/proc"));
         None
     }
 }

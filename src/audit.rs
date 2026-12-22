@@ -6,8 +6,9 @@
 //! never stop the action itself.
 
 use std::fmt;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,10 +75,23 @@ pub fn rotated_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Open a file to read, unless it is something other than a file. A FIFO or a
+/// device can be put where a log is expected, and opening or reading one could
+/// wait for ever.
+pub fn open_regular(path: &Path) -> Option<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
 /// Append one entry, first moving the log aside to `rotated_path` if it has
 /// reached `max_bytes` (0 never rotates). Errors are deliberately swallowed —
 /// the caller has already performed the action, and failing to log it must
-/// not look like a failure.
+/// not look like a failure. Nor must it hold anything up, so a FIFO that
+/// nobody is reading is an error and not a wait.
 pub fn append(path: &Path, line: &str, max_bytes: u64) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -85,7 +99,9 @@ pub fn append(path: &Path, line: &str, max_bytes: u64) {
     if max_bytes > 0 && std::fs::metadata(path).is_ok_and(|m| m.len() >= max_bytes) {
         let _ = std::fs::rename(path, rotated_path(path));
     }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+    let mut open = OpenOptions::new();
+    open.create(true).append(true).custom_flags(libc::O_NONBLOCK);
+    if let Ok(mut f) = open.open(path) {
         let _ = writeln!(f, "{line}");
     }
 }
@@ -105,7 +121,7 @@ pub fn tail(path: &Path, limit: usize) -> Vec<String> {
 /// end in growing chunks rather than reading the whole file.
 fn tail_of(path: &Path, limit: usize) -> Vec<String> {
     const CHUNK: u64 = 16 * 1024;
-    let Ok(mut f) = std::fs::File::open(path) else { return Vec::new() };
+    let Some(mut f) = open_regular(path) else { return Vec::new() };
     let Ok(len) = f.seek(SeekFrom::End(0)) else { return Vec::new() };
     if limit == 0 {
         return Vec::new();

@@ -189,6 +189,31 @@ capture is written here:
   `error_stats` and `missing`, none of which needs root. A routine check or
   scrub of a complete array is shown as progress, not trouble. Block-layer IO
   errors are in the kernel panel.
+- **Space held by deleted files** — the reason `df` says a disk is full and `du`
+  cannot find what is on it: a log was deleted while a process still had it
+  open, and its space comes back only when that process closes it or restarts.
+  The gauge says so — `/var 38 GiB / 40 GiB  21 GiB deleted but open` — and the
+  IO layout, or the Disks panel under `M`, lists the files with the process
+  holding each. Files that are only mapped count too, and one inside a container
+  is charged to the disk that has the container's files. `deleted:/var>5G`
+  alerts, and `crabmon_deleted_open_bytes{mount}` exports it. Scanned every
+  minute on a thread of its own (`[deleted]`). Linux; without root, only your
+  own processes can be looked at, and crabmon says how many it could not.
+- **Clock health** — a clock nobody is keeping breaks TLS, tokens and the order
+  of two machines' logs, and none of those errors mention it. The header says
+  `clock unsynced`, `clock>=1` alerts, `clock:error>0.5` alerts on how many
+  seconds wrong it could be, and the events timeline records synchronisation
+  being lost and found, and the clock being set while crabmon was watching
+  (`clock set by -01:00:00`). `crabmon_clock_synchronized`,
+  `crabmon_clock_max_error_seconds` and `crabmon_clock_offset_seconds` export
+  it. Any time daemon will do. Linux.
+- **NUMA nodes** — on a machine with more than one, the CPU layout and the
+  maximised memory panel give each node its own CPU and memory use, and how much
+  memory was wanted there but had to be allocated on another. The machine's
+  gauges average the nodes, so one can be full while the total looks fine.
+  `numa>90` alerts on the fullest, `numa:mem.1>90` on node 1, `numa:cpu` and
+  `numa:spill` likewise, and `crabmon_numa_memory_used_bytes{node}` and its
+  neighbours export them. Linux.
 - **Disk health (SMART)** — the earlier warning: a disk remapping sectors,
   with sectors pending a rewrite or uncorrectable, an NVMe with media errors,
   a critical warning, spare capacity under its threshold or its rated
@@ -432,6 +457,29 @@ capture is written here:
   per second (`exits:failed>1` is a crash loop outside systemd), and
   `crabmon_process_exits_total{kind}` and
   `crabmon_process_exit_cpu_seconds_total` export them.
+- **What a process is burning CPU on** — `p` in the detail pane samples the
+  process for five seconds and lists the functions its CPU time went to, native
+  and kernel, with C++ and Rust names readable; `crabmon --profile PID` does it
+  headlessly. Nothing is attached and the process is never stopped. Each figure
+  is time in the function itself, not in what it called. A stripped program
+  shows `(no symbols)` unless its debug package is installed. An interpreted one
+  shows its interpreter's functions, unless the runtime writes a
+  `/tmp/perf-PID.map` (`node --perf-basic-prof`, `python -X perf`). Linux; needs
+  root, or `kernel.perf_event_paranoid` at 2 or less for your own processes, and
+  then without kernel functions.
+- **Where memory went** — `M` on the memory panel splits all of RAM into parts
+  that add up: processes, cache, shared, slab, page tables, kernel stacks, huge
+  pages, zram and zswap, and what the kernel gave out without counting, which
+  is usually a driver. This is for the box that is out of memory while no
+  process is using it. `mem:slab>20` alerts when unreclaimable kernel memory
+  passes 20% of RAM, `trend:slab>200M/1h` when it is leaking; `pagetables`,
+  `hugepages` and `kernel` (everything the kernel holds and cannot give back)
+  work the same way, and `crabmon_memory_breakdown_bytes{kind}` exports the
+  table. Linux.
+- **Events that survive a restart** — the `E` timeline is kept on disk, so it
+  opens with what earlier sessions saw. A headless `--serve --alerts` or
+  `--stream --alerts` writes to it too, so `crabmon --events --since 12h`
+  answers "what happened overnight". See `[events]`.
 - **Notes** — `N`, or `crabmon --annotate TEXT` from a deploy script, pins a
   line of text to the moment, on the timeline and in the recording.
 - **Self-check** — `crabmon --doctor` says what this machine will and will not
@@ -603,7 +651,7 @@ run of stuck workers.
 | `-c`, `--config <PATH>` | Use an alternate config file |
 | `-g`, `--group <BY>` | Group processes: `none`, `service`, `container`, `user` |
 | `--columns <LIST>` | Process-table columns, e.g. `pid,user,cpu,mem,name` |
-| `--record <PATH>` | Record every sample to a JSONL file, replacing it if it exists; works headless too |
+| `--record <PATH>` | Record every sample to a JSONL file, replacing it if it exists, gzipped if the name ends in `.gz`; works headless too |
 | `--record-rotate <DIR>` | Keep a rotating recording in DIR (made if missing; not a directory is an error at start): `[record] rotate_keep` segments of `rotate_frames` frames (1800 if unset), oldest deleted; works headless too |
 | `--replay <PATH>` | Replay a recording instead of sampling this host |
 | `--remote <TARGET>` | Monitor TARGET over SSH; comma-separated for a fleet, `@name` for a `[[fleet]]` group |
@@ -615,6 +663,9 @@ run of stuck workers.
 | `--diff <A> [B]` | Compare two snapshots, or one recording end to end |
 | `--doctor` | Report what this host lets crabmon measure, and exit |
 | `--annotate <TEXT>` | Note TEXT on the timeline and in the recordings of every crabmon sampling this host, and exit |
+| `--events` | Print the events timeline, this session's and earlier ones', oldest first, and exit; `--format json` for one object per line, `--remote` for only those hosts |
+| `--since <AGE>` | ...only the last AGE of it: `90m`, `2h`, `1d` |
+| `--profile <PID>` | Sample what PID spends its CPU time on for 5 s, print the functions, and exit *(Linux)*; `--format json` too |
 | `--watch <QUERY>` | Block until processes match QUERY, then exit 1 |
 | `--watch-rule <EXPR>` | ...or until a measurement does: `cpu>=90`, `proc:nginx<1` |
 | `--watch-for <SECS>` | ...only once the match has held this long |
@@ -630,6 +681,7 @@ run of stuck workers.
 | `PgUp`, `PgDn` | Move a page |
 | `Home`, `End` | First / last process |
 | `Enter` | Process detail pane, or open the selected group |
+| `p` in the detail pane | Profile it: which functions use its CPU *(Linux)* |
 | `/` | Filter processes (`Ctrl-U` clears the line, `Ctrl-W` deletes a word) |
 | `Esc` | Clear the filter |
 | `c` `m` `p` `n` `d` | Sort by CPU / memory / PID / name / disk IO |
@@ -818,22 +870,38 @@ with argv truncated to 200 characters, which is roughly 55 KiB a frame — about
 240 MiB for an hour at the default interval. `[record]` controls all three
 limits.
 
+A name ending in `.gz` is written compressed, about an eighth of the size —
+some 30 MiB for that hour, for about a millisecond of CPU a frame:
+
+```sh
+crabmon --record slowdown.jsonl.gz
+```
+
+The files crabmon names itself, rotating segments and flight dumps, are
+`.jsonl.gz` unless `[record] compress = false` asks for plain ones. `--replay`,
+`--diff`, `--report` and `--doctor` read either kind and tell them apart by
+content, not name. Every frame is a gzip member of its own, so a compressed
+recording survives a kill and seeks like a plain one, and `zcat` turns it back
+into JSON Lines. One compressed afterwards with `gzip run.jsonl` opens too, but
+it is a single member: stepping forward is as quick, while a jump backwards in
+a long one decompresses from the start.
+
 `--record-rotate DIR` is the version meant to be left on. It keeps
 `[record] rotate_keep` segments of `rotate_frames` frames each in `DIR`,
 deleting the oldest as it goes, so a replay of the last hour or two is always
 available — without having predicted the incident, and without an alert rule
-having described it first. Segments are named `crabmon-<unix>.jsonl` and
+having described it first. Segments are named `crabmon-<unix>.jsonl.gz` and
 replay like any other recording; rotation only ever deletes files of its own
 naming, so pointing it at a directory with other things in it is safe.
 
 ```sh
 crabmon --record-rotate /var/log/crabmon    # ...and later:
-crabmon --replay /var/log/crabmon/crabmon-1788297407.jsonl
+crabmon --replay /var/log/crabmon/crabmon-1788297407.jsonl.gz
 ```
 
 `--replay` opens a recording and drives every panel from it. Sampling is paused
 by default while scrubbing: `[` and `]` step a frame, `{` and `}` step ten, and
-`z` plays on. A recording over 8 MiB is *indexed* rather than loaded: crabmon
+`z` plays on. A recording over 8 MiB (1 MiB compressed) is *indexed* rather than loaded: crabmon
 scans it once for line offsets, which touches no JSON at all, and parses one
 frame at a time as you scrub. Smaller ones are read whole, where holding them
 costs less than indexing them.
@@ -886,8 +954,8 @@ amounts of disk.
 A fleet records a timeline per host. `--record run.jsonl` becomes
 `run-web-1.jsonl`, `run-db-2.jsonl` and so on, and `--record-rotate DIR` gives
 each host a directory of its own under `DIR` — a directory rather than a name
-because a segment is `crabmon-<unix>.jsonl` while a flight dump is
-`crabmon-<rule>-<unix>.jsonl`, so putting the host in the name would make the
+because a segment is `crabmon-<unix>.jsonl.gz` while a flight dump is
+`crabmon-<rule>-<unix>.jsonl.gz`, so putting the host in the name would make the
 two indistinguishable and rotation would prune the evidence sitting beside it.
 Only frames that actually arrived are recorded, so a host that has gone quiet
 leaves a gap rather than a flat line of its last good sample.
@@ -924,7 +992,7 @@ flight_after = 150  # ...and two minutes of aftermath
 flight_dir = "/var/log/crabmon"
 ```
 
-The result is `crabmon-<rule>-<unix>.jsonl`, which `--replay` and `--diff` read
+The result is `crabmon-<rule>-<unix>.jsonl.gz`, which `--replay` and `--diff` read
 like any other recording. Frames are trimmed by the same `[record]` limits on
 the way *into* the ring, so the window costs what a recording of it would, not
 what an untrimmed one would. A rule that flaps extends the dump in progress
@@ -962,7 +1030,7 @@ four gigabytes.
 ## Reporting on a recording
 
 ```sh
-crabmon --report /var/lib/crabmon/flight/2026-12-17T14-05-12-high-load.jsonl > incident.html
+crabmon --report /var/lib/crabmon/flight/2026-12-17T14-05-12-high-load.jsonl.gz > incident.html
 ```
 
 A recording needs crabmon and a terminal to read, and someone willing to
@@ -1020,16 +1088,20 @@ crabmon --watch-rule 'proc:nginx<1' --watch-timeout 0 && echo 'nginx came back'
 `EXPR` is `kind[:target]op value`, where `kind` is any alert kind — `cpu`,
 `mem`, `swap`, `load`, `disk`, `temp`, `gpu`, `psi`, `io`, `net`, `fd`, `proc`,
 `trend`, `fillin`, `cgroup`, `kernel`, `cputime`, `vm`, `throttle`, `oomkill`,
-`tcp`, `storage`, `unit`, `battery`, `soc`, `anomaly`, `exits`.
+`tcp`, `storage`, `unit`, `battery`, `soc`, `anomaly`, `exits`, `deleted`,
+`clock`, `numa`.
 `>` and `>=` both mean at-or-over and `<` means strictly under, matching the
 way an `[[alert]]` compares; `<=` is refused rather than quietly read as `<`.
 The operator is taken from the right, so a `proc` query may contain one of its
 own: `proc:cpu>5<1` is "fewer than one process over 5% CPU".
 
-The threshold is read in the kind's own units: `net`, `vm` and `trend` take
+The threshold is read in the kind's own units: `net`, `vm`, `trend`, `deleted`
+and `numa:spill` take
 the filter language's size suffixes (`net>=1M`, `trend:postgres>200M`), `fillin`
 takes durations (`fillin:/var<3h`), and everything else is a plain number — a
-percentage, a temperature, a load average or a count.
+percentage, a temperature, a load average or a count. `mem` alone is all memory
+in use; `mem:slab`, `mem:pagetables`, `mem:hugepages` and `mem:kernel` are the
+parts no process is charged with, as a percentage of RAM.
 
 Both forms *are* alert rules — `--watch nginx` is `proc:nginx>=1` — so a
 condition behaves identically here, in the config file, and under
@@ -1164,7 +1236,7 @@ See the [resource review and benchmark instructions](docs/PERFORMANCE.md).
 Each host gets its own alert engine, because a rule is about *a* machine: one
 engine fed three hosts' snapshots in turn would share a single "already
 fired" flag between them and page about whichever host sampled last. Flight
-dumps are named `crabmon-<host>-<rule>-<unix>.jsonl` for the same reason, and
+dumps are named `crabmon-<host>-<rule>-<unix>.jsonl.gz` for the same reason, and
 hooks and notes say which machine they are about. A host that is down costs a
 scrape nothing but its own missing series.
 
@@ -1333,6 +1405,11 @@ command = "smartctl"        # or "sudo -n smartctl"; split on whitespace
 devices = []                # e.g. ["/dev/sda", "/dev/nvme0"]; empty = smartctl --scan
 interval_secs = 600         # at least 60; a disk in standby is not woken
 
+[deleted]
+# Deleted files that a process still has open, and the disk space they hold.
+enabled = true
+interval_secs = 60          # at least 5; each scan reads every open descriptor
+
 [remote]
 # Hold one SSH session open and read a stream of frames instead of starting a
 # process per sample. Falls back automatically if the far end predates --stream.
@@ -1358,6 +1435,9 @@ top_n = 100                 # processes kept per frame; 0 keeps all (~1.5 MB/fra
 omit_paths = false          # drop command lines, exe and cwd entirely
 redact_commands = true      # hide credential arguments before truncating
 max_cmd_len = 200           # truncate argv; Chromium's runs to kilobytes
+compress = true             # gzip rotating segments and flight dumps, about an
+                            # eighth of the size. --record goes by its name:
+                            # run.jsonl.gz is compressed, run.jsonl is not
 flight = 0                  # flight recorder: frames of context held in memory (max 5000)
                             # and written out when an alert fires. 0 is off.
                             # At 800 ms, 750 frames is 10 minutes / ~40 MB.
@@ -1381,6 +1461,11 @@ top_procs = 20              # per-process series exported by --serve, busiest
 [audit]
 enabled = true
 path = ""                   # empty means the platform state directory
+max_bytes = 1048576         # then moved to <path>.1 and started again; 0 never
+
+[events]
+persist = true              # keep the E timeline across restarts
+path = ""                   # empty means events.jsonl beside the action log
 max_bytes = 1048576         # then moved to <path>.1 and started again; 0 never
 
 # Named host lists for --remote @name; see "Watching several machines".
@@ -1415,7 +1500,7 @@ crit = "#ff5555"
 
 [[alert]]
 name = "cpu-saturated"
-kind = "cpu"                # cpu mem swap load disk temp gpu psi io net fd proc trend fillin cgroup kernel cputime vm throttle oomkill tcp storage unit battery soc anomaly exits
+kind = "cpu"                # cpu mem swap load disk temp gpu psi io net fd proc trend fillin cgroup kernel cputime vm throttle oomkill tcp storage unit battery soc anomaly exits deleted clock numa
 threshold = 90.0            # % for most kinds; °C for temp, B/s for net and
                             # vm (faults/s for vm:majfault), a count for proc,
                             # kernel, oomkill, storage and unit; seconds for

@@ -74,15 +74,17 @@ fn run() -> Result<()> {
     }
     if let Some(text) = &args.annotate {
         let path = crabmon::notes::default_path();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if let Err(e) = crabmon::notes::append(&path, now, text) {
+        if let Err(e) = crabmon::notes::append(&path, unix_now(), text) {
             eprintln!("crabmon: {}: {e}", path.display());
             std::process::exit(1);
         }
         return Ok(());
+    }
+    if args.events {
+        return print_events(&cfg, &args);
+    }
+    if let Some(pid) = args.profile {
+        return print_profile(pid, &args);
     }
     // A notification target that cannot deliver is refused here, by name,
     // rather than discovered by the alert it failed to send.
@@ -165,7 +167,8 @@ fn live_source(cfg: &Config) -> Result<SysinfoSource> {
     .with_exits(cfg.procs.exits)
     .with_notes(Some(crabmon::notes::default_path()))
     .with_units(cfg.units.settings())
-    .with_smart(cfg.smart.settings()))
+    .with_smart(cfg.smart.settings())
+    .with_deleted(cfg.deleted.settings()))
 }
 
 /// Where snapshots come from: a recording, another host, or this one.
@@ -261,7 +264,7 @@ fn stream_frames(cfg: &Config, args: &Args) -> Result<()> {
     // The interval the rates are divided by has to be the one that actually
     // passed, not the one that was asked for — see `Pacer`.
     let mut pacer = Pacer::new(Duration::from_millis(cfg.refresh_ms));
-    let mut sup = args.alerts.then(|| supervisor::Supervisor::new(cfg));
+    let mut sup = args.alerts.then(|| supervisor::Supervisor::new(cfg).with_event_log(cfg));
     let mut recordings = open_recordings(cfg, args)?;
     let mut out = io::stdout().lock();
     loop {
@@ -287,6 +290,65 @@ fn stream_frames(cfg: &Config, args: &Args) -> Result<()> {
             return Ok(());
         }
     }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// `--events`: what the timeline has kept, for every host it has logged.
+fn print_events(cfg: &Config, args: &Args) -> Result<()> {
+    let path = crabmon::eventlog::path(&cfg.events);
+    let mut events = crabmon::eventlog::read(&path);
+    // "Nothing happened" and "nobody was writing it down" must not look the
+    // same.
+    if events.is_empty() {
+        let why = if cfg.events.persist { "" } else { "; [events] persist is off" };
+        eprintln!("crabmon: no events in {}{why}", path.display());
+    }
+    if let Some(spec) = &args.remote {
+        let hosts = crabmon::fleet::expand_targets(spec, &cfg.fleet_groups)
+            .map_err(|e| anyhow::anyhow!("--remote: {e}"))?;
+        events.retain(|e| hosts.contains(&e.host));
+    }
+    if let Some(secs) = args.since {
+        let from = unix_now().saturating_sub(secs);
+        events.retain(|e| e.at_unix >= from);
+    }
+    let mut out = io::stdout().lock();
+    match args.format {
+        Some(export::ExportFormat::Json) => {
+            for e in &events {
+                writeln!(out, "{}", serde_json::to_string(e)?)?;
+            }
+        }
+        _ => out.write_all(crabmon::eventlog::to_text(&events).as_bytes())?,
+    }
+    out.flush()?;
+    Ok(())
+}
+
+/// `--profile`: what a process is spending its CPU time on.
+fn print_profile(pid: u32, args: &Args) -> Result<()> {
+    eprintln!("crabmon: sampling {pid} for {} s", crabmon::profile::DURATION.as_secs());
+    let profile = match crabmon::profile::run(pid, crabmon::profile::DURATION) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("crabmon: {e}");
+            std::process::exit(1);
+        }
+    };
+    let text = match args.format {
+        Some(export::ExportFormat::Json) => serde_json::to_string_pretty(&profile)? + "\n",
+        _ => profile.to_text(),
+    };
+    let mut out = io::stdout().lock();
+    out.write_all(text.as_bytes())?;
+    out.flush()?;
+    Ok(())
 }
 
 /// `--doctor`: what this host lets crabmon measure.
@@ -493,7 +555,7 @@ fn serve_metrics(addr: &str, cfg: &Config, args: &Args) -> Result<()> {
     source.prime();
     std::thread::sleep(interval);
     let top = cfg.serve.top_procs;
-    let mut sup = alerts.then(|| supervisor::Supervisor::new(cfg));
+    let mut sup = alerts.then(|| supervisor::Supervisor::new(cfg).with_event_log(cfg));
     if alerts {
         eprintln!("crabmon: evaluating {} alert rules on every scrape", cfg.alerts.len());
     }
@@ -588,7 +650,8 @@ fn serve_fleet(addr: &str, cfg: &Config, args: &Args, spec: &str) -> Result<()> 
                 Box::new(remote.with_frame_limit(cfg.max_frame_bytes)),
                 Duration::from_millis(cfg.refresh_ms),
             ),
-            sup: alerts.then(|| supervisor::Supervisor::new(cfg).for_host(target)),
+            sup: alerts
+                .then(|| supervisor::Supervisor::new(cfg).for_host(target).with_event_log(cfg)),
             freshness: supervisor::RemoteFreshness::new(Duration::from_millis(cfg.refresh_ms)),
             recordings,
         });
@@ -622,6 +685,11 @@ fn serve_fleet(addr: &str, cfg: &Config, args: &Args, spec: &str) -> Result<()> 
                 let states = match host.sup.as_mut() {
                     None => Vec::new(),
                     Some(sup) => {
+                        // Not before it has answered once: that is still
+                        // connecting, which is not news.
+                        if host.freshness.sample_age(Instant::now()).is_some() {
+                            sup.host_live(reachable, unix_now());
+                        }
                         if fresh {
                             report(sup.observe(snap), &notify);
                         }
@@ -831,6 +899,7 @@ fn run_tui(
         app.set_status("config could not be parsed; defaults in use and not saving");
     }
     app.audit_path = audit_path(&app.cfg);
+    app.open_event_log(args.remote.as_deref());
     if let Some(path) = &args.replay {
         app.scan_replay(std::path::PathBuf::from(path));
     }

@@ -19,7 +19,7 @@ import time
 import urllib.request
 
 REMOTE_TEST = r'''
-import json, pathlib, subprocess, sys, time
+import gzip, json, pathlib, subprocess, sys, time
 root = pathlib.Path(sys.argv[1])
 binary = str(root / "crabmon")
 marker = "crabmon-e2e-workload"
@@ -64,10 +64,11 @@ try:
         wait_for(lambda: hooks() == ["firing", "cleared"], "recovery hook never ran")
         time.sleep(.5)
         stream.terminate(); stream.wait(timeout=5); stream = None
-    files = list(root.glob("*.jsonl")) + list((root / "rotate").glob("*.jsonl")) + list(root.glob("*.md"))
+    files = list(root.glob("*.jsonl")) + list((root / "rotate").glob("*.jsonl.gz")) + list(root.glob("*.jsonl.gz")) + list(root.glob("*.md"))
     assert len(files) >= 5, "recording/rotation/flight evidence missing"
     for path in files:
-        assert secret not in path.read_text(), "credential leaked to " + path.name
+        text = gzip.decompress(path.read_bytes()).decode() if path.suffix == ".gz" else path.read_text()
+        assert secret not in text, "credential leaked to " + path.name
     frames = [json.loads(line) for line in (root / "record.jsonl").read_text().splitlines()]
     assert any(p["pid"] in [c.pid for c in children] and "[REDACTED]" in p["cmd"] for frame in frames for p in frame["procs"])
     # A private wrapper lets the collector exercise failures without disrupting SSH.

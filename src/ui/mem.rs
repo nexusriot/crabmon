@@ -1,10 +1,10 @@
 //! Memory, swap and cgroup gauges.
 
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Rect};
 use ratatui::style::Style;
 use ratatui::text::Span;
-use ratatui::widgets::{Gauge, Paragraph};
+use ratatui::widgets::{Cell, Gauge, Paragraph, Row, Table};
 
 use crate::app::App;
 use crate::format::{human_bps, human_bytes};
@@ -89,6 +89,53 @@ pub fn draw_swap(f: &mut Frame<'_>, area: Rect, app: &App) {
     f.render_widget(b, area);
     let label = swap_label_with_activity(m.swap_used, m.swap_total, app.snap.vm.as_ref());
     f.render_widget(gauge(app, m.swap_ratio(), label), inner);
+}
+
+/// Thirteen parts and a border.
+pub const BREAKDOWN_HEIGHT: u16 = 15;
+
+/// Where all of memory is, for the maximised panel. The gauge above says how
+/// much is used; this is for when no process accounts for it.
+pub fn draw_breakdown(f: &mut Frame<'_>, area: Rect, app: &App) {
+    let m = &app.snap.mem;
+    let parts = m.detail.breakdown(m.total);
+    if parts.is_empty() || area.height < 3 {
+        return;
+    }
+    let b = block(app, " Where it is ");
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    let rows = parts.iter().map(|p| {
+        let mut note = p.note.to_string();
+        if p.name == "hugepages" && m.detail.hugetlb_free > 0 {
+            note.push_str(&format!("; {} idle", human_bytes(m.detail.hugetlb_free)));
+        }
+        if p.name == "processes" && m.detail.anon_huge > 0 {
+            note.push_str(&format!("; {} in huge pages", human_bytes(m.detail.anon_huge)));
+        }
+        if p.name == "compressed_swap" && p.bytes > 0 {
+            note.push_str(&format!("; {} before", human_bytes(m.detail.compressed_from)));
+        }
+        let share = p.bytes as f64 / m.total.max(1) as f64;
+        let style = match p.bytes {
+            0 => Style::default().fg(app.theme.dim),
+            _ => Style::default().fg(app.theme.text),
+        };
+        Row::new(vec![
+            Cell::from(p.name.replace('_', " ")),
+            Cell::from(format!("{:>10}", human_bytes(p.bytes))),
+            Cell::from(format!("{:>5.1}%", share * 100.0)),
+            Cell::from(Span::styled(note, Style::default().fg(app.theme.dim))),
+        ])
+        .style(style)
+    });
+    let widths = [
+        Constraint::Length(18),
+        Constraint::Length(10),
+        Constraint::Length(6),
+        Constraint::Min(10),
+    ];
+    f.render_widget(Table::new(rows, widths), inner);
 }
 
 /// Shown only when the process is actually confined by a cgroup, where the

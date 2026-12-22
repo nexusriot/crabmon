@@ -335,6 +335,41 @@ pub fn to_text_with(snap: &Snapshot, columns: &[String], width: u16) -> String {
     if let Some(list) = storage.strip_prefix(" (").and_then(|s| s.strip_suffix(')')) {
         out.push_str(&format!("\nstorage  {list}"));
     }
+    if let Some(why) = snap.clock.as_ref().and_then(|c| c.trouble()) {
+        out.push_str(&format!("\n{why}"));
+    }
+    if let Some(sample) = &snap.deleted {
+        for d in &snap.disks {
+            if let Some(bytes) = sample.notable(&d.mount, d.total) {
+                let worst = sample.files.iter().find(|f| f.mount == d.mount);
+                let by = worst
+                    .map(|f| format!(", most by {} ({}): {}", f.process, f.pid, f.path))
+                    .unwrap_or_default();
+                let by = by.replace(|c: char| c.is_control(), "?");
+                out.push_str(&format!(
+                    "\ndeleted but open  {} on {}{by}",
+                    human_bytes(bytes),
+                    d.mount
+                ));
+            }
+        }
+    }
+    if !snap.numa.is_empty() {
+        let nodes: Vec<String> = snap
+            .numa
+            .iter()
+            .map(|n| {
+                let cpu = n.cpu_percent.map(|c| format!("cpu {c:.0}% ")).unwrap_or_default();
+                format!(
+                    "node{} {cpu}mem {} / {}",
+                    n.id,
+                    human_bytes(n.mem_used),
+                    human_bytes(n.mem_total)
+                )
+            })
+            .collect();
+        out.push_str(&format!("\nnuma  {}", nodes.join("   ")));
+    }
     out.push_str("\n\n");
     out.push_str(&crate::ui::procs::text_table_with(&snap.procs, columns, width));
     out

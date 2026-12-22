@@ -114,6 +114,7 @@ pub fn process_rule(query: &str, for_secs: u64) -> AlertRule {
 /// net>=1M          aggregate throughput at or over 1 MB/s
 /// proc:nginx<1     fewer than one nginx, i.e. it has stopped
 /// trend:postgres>200M/10m   postgres's RSS up 200 MB over ten minutes
+/// trend:slab>200M/1h        the kernel's own unreclaimable memory, likewise
 /// ```
 ///
 /// The kinds that measure over a window — `trend`, `fillin` and `oomkill` —
@@ -175,7 +176,12 @@ pub fn parse_rule(expr: &str, for_secs: u64) -> Result<AlertRule, String> {
             .ok_or_else(|| format!("bad duration: {value}"))?,
         // `vm` is a byte rate too, except `vm:majfault`, where a bare number
         // still parses as itself.
-        AlertKind::Net | AlertKind::Trend | AlertKind::Vm => crate::format::parse_size(value)
+        AlertKind::Net | AlertKind::Trend | AlertKind::Vm | AlertKind::Deleted => {
+            crate::format::parse_size(value)
+                .map(|v| v as f64)
+                .ok_or_else(|| format!("bad size: {value}"))?
+        }
+        AlertKind::Numa if target.starts_with("spill") => crate::format::parse_size(value)
             .map(|v| v as f64)
             .ok_or_else(|| format!("bad size: {value}"))?,
         _ => value.parse::<f64>().map_err(|_| format!("bad number: {value}"))?,
@@ -213,6 +219,16 @@ pub fn parse_rule(expr: &str, for_secs: u64) -> Result<AlertRule, String> {
         ));
     }
 
+    if kind == AlertKind::Mem
+        && !target.is_empty()
+        && !crate::metrics::meminfo::MEM_SERIES.contains(&target)
+    {
+        return Err(format!(
+            "unknown part of memory: {target}\nknown parts: {}",
+            crate::metrics::meminfo::MEM_SERIES.join(", ")
+        ));
+    }
+
     if kind == AlertKind::Cputime && !crate::metrics::kstat::cpu_mode_is_known(target) {
         return Err(format!(
             "unknown cpu mode: {target}\nknown modes: {}",
@@ -247,6 +263,21 @@ pub fn parse_rule(expr: &str, for_secs: u64) -> Result<AlertRule, String> {
         return Err(format!(
             "unknown board figure: {target}\nknown figures: {}",
             crate::alerts::SOC_TARGETS.join(", ")
+        ));
+    }
+    if kind == AlertKind::Clock
+        && !target.is_empty()
+        && !crate::metrics::clock::CLOCK_SERIES.contains(&target)
+    {
+        return Err(format!(
+            "unknown clock figure: {target}\nknown figures: {}",
+            crate::metrics::clock::CLOCK_SERIES.join(", ")
+        ));
+    }
+    if kind == AlertKind::Numa && crate::metrics::numa::split_target(target).is_none() {
+        return Err(format!(
+            "unknown numa figure: {target}\nknown figures: {} (each also .NODE, e.g. mem.1)",
+            crate::metrics::numa::NUMA_SERIES.join(", ")
         ));
     }
     // An anomaly rule with no series, or one nobody can measure, would sit
@@ -367,6 +398,12 @@ pub fn unmeasured_mount(rule: &AlertRule, snap: &crate::metrics::Snapshot) -> Op
         AlertKind::Kernel => {
             snap.kernel_unreadable.as_deref().map(|why| ("the kernel log is", why))
         }
+        AlertKind::Clock if snap.clock.is_none() => {
+            Some(("the clock's state is", "the kernel does not report it"))
+        }
+        AlertKind::Numa if snap.numa.is_empty() => {
+            Some(("NUMA nodes are", "this machine has only one"))
+        }
         _ => None,
     };
     if let Some((what, why)) = unreadable {
@@ -375,7 +412,9 @@ pub fn unmeasured_mount(rule: &AlertRule, snap: &crate::metrics::Snapshot) -> Op
             rule.name
         ));
     }
-    if !matches!(rule.kind, AlertKind::Disk | AlertKind::FillIn) || rule.target.is_empty() {
+    if !matches!(rule.kind, AlertKind::Disk | AlertKind::FillIn | AlertKind::Deleted)
+        || rule.target.is_empty()
+    {
         return None;
     }
     if snap.disks.iter().any(|d| d.mount == rule.target) {
@@ -394,6 +433,7 @@ pub fn unmeasured_mount(rule: &AlertRule, snap: &crate::metrics::Snapshot) -> Op
 /// process query.
 fn is_machine_series(target: &str) -> bool {
     matches!(target, "" | "mem" | "memory" | "rss" | "swap")
+        || crate::metrics::meminfo::MEM_SERIES.contains(&target)
 }
 
 /// The rightmost comparison operator and where it starts.

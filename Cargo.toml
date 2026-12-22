@@ -29,6 +29,9 @@ serde_json = "1"
 toml = "1"
 dirs = "7"
 regex = "1"
+# Compressed recordings. The default backend is Rust all the way down, so the
+# cross and FreeBSD builds need no C compiler for it.
+flate2 = "1.1"
 
 # Unix-only: signals, priorities, affinity, graceful shutdown
 [target.'cfg(unix)'.dependencies]
@@ -49,6 +52,11 @@ signal-hook = "0.4"
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { version = "0.32", default-features = false, features = ["signal", "sched"] }
+
+# Function names in a profile, as they were written.
+[target.'cfg(target_os = "linux")'.dependencies]
+cpp_demangle = "0.6"
+rustc-demangle = "0.1"
 
 [package.metadata.deb]
 maintainer = "Vladislav Ananyev <nexus.riot@gmail.com>"

@@ -8,7 +8,7 @@ _crabmon() {
           -t --tree -l --layout --theme --no-color --no-mouse -1 --once --format
           -n --top -c --config -g --group --columns --record --record-rotate
           --replay --remote
-          --remote-command --ssh-option --serve --stream --alerts --diff --report --doctor --annotate --watch --watch-rule
+          --remote-command --ssh-option --serve --stream --alerts --diff --report --doctor --annotate --events --since --profile --watch --watch-rule
           --watch-for --watch-timeout -h --help -V --version"
 
     case "$prev" in
@@ -27,7 +27,10 @@ _crabmon() {
         --record-rotate)
             COMPREPLY=($(compgen -d -- "$cur"))
             return 0 ;;
-        --watch|--watch-rule|--watch-for|--watch-timeout)
+        --profile)
+            COMPREPLY=($(compgen -W "$(ps -eo pid= 2>/dev/null)" -- "$cur"))
+            return 0 ;;
+        --since|--watch|--watch-rule|--watch-for|--watch-timeout)
             return 0 ;;
         --remote|--remote-command|--ssh-option|--serve)
             return 0 ;;

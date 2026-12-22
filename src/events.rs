@@ -12,9 +12,13 @@
 //! recorded, so a replay rebuilds the same timeline from the recording, and
 //! `--remote` and fleet hosts get one with no change at the far end.
 //!
-//! Bounded at `CAPACITY` events; the oldest go first.
+//! Bounded at `CAPACITY` events; the oldest go first. With a log opened
+//! (`eventlog`), each is also written to disk as it happens, and the next
+//! session starts from there.
 
 use std::collections::{HashMap, VecDeque};
+
+use serde::{Deserialize, Serialize};
 
 use crate::alerts::AlertEngine;
 use crate::metrics::Snapshot;
@@ -23,7 +27,8 @@ use crate::metrics::storage::ArrayState;
 use crate::metrics::units::UnitState;
 
 /// Where an event came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Source {
     Alert,
     Kernel,
@@ -50,12 +55,24 @@ impl Source {
 }
 
 /// How it should be coloured: a recovery, a note, a warning, trouble.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Level {
     Ok,
     Info,
     Warn,
     Crit,
+}
+
+impl Level {
+    pub fn label(self) -> &'static str {
+        match self {
+            Level::Ok => "ok",
+            Level::Info => "info",
+            Level::Warn => "warn",
+            Level::Crit => "crit",
+        }
+    }
 }
 
 impl Source {
@@ -72,7 +89,8 @@ impl Source {
 }
 
 /// What an event is about, so the events popup can go to it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Subject {
     /// A process: the one a kernel line names, or one acted on.
     Process(u32),
@@ -80,9 +98,29 @@ pub enum Subject {
     Unit { name: String, user: bool },
     /// An alert rule, by name.
     Rule(String),
+    /// The machine's clock.
+    Clock,
+    /// An array, pool or SMART disk.
+    Storage { kind: String, name: String },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Which kernel message an event is: the kernel's own number for it, which
+/// starts again at each boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelId {
+    pub boot: u64,
+    pub seq: u64,
+}
+
+impl KernelId {
+    /// Boot time is worked out from the uptime, and can come out a second or
+    /// two apart from one reading to the next.
+    pub fn same_boot(self, boot: u64) -> bool {
+        self.boot.abs_diff(boot) <= 30
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     pub at_unix: u64,
     pub source: Source,
@@ -91,7 +129,10 @@ pub struct Event {
     pub host: String,
     pub text: String,
     /// What it is about, where that is one thing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<Subject>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<KernelId>,
 }
 
 impl Event {
@@ -115,9 +156,14 @@ struct HostState {
     /// A first snapshot has been taken in. Until then, the state a host is
     /// already in is reported as such — "at start" — rather than as a change.
     seen: bool,
+    /// Units have been read at least once, which can be some samples after
+    /// everything else.
+    units_seen: bool,
     kernel_seq: Option<u64>,
     units: HashMap<String, (UnitState, u64)>,
     storage: HashMap<(String, String), ArrayState>,
+    clock_ok: Option<bool>,
+    clock_step: Option<crate::metrics::clock::Step>,
     alert_seq: u64,
     live: Option<bool>,
 }
@@ -130,6 +176,8 @@ pub struct Timeline {
     /// Notes already on the timeline, so one written here and then seen
     /// again in the sample that carries it to the recording is listed once.
     noted: VecDeque<(String, u64, String)>,
+    /// Where events are kept across restarts, when they are.
+    log: Option<crate::eventlog::EventLog>,
 }
 
 /// Notes remembered for that check; far more than can arrive between two
@@ -158,6 +206,27 @@ impl Timeline {
         self.noted.clear();
     }
 
+    /// Start from what an earlier session logged, and log from here on.
+    /// `fleet` names the hosts of a fleet; empty for a single host.
+    pub fn open_log(&mut self, log: crate::eventlog::EventLog, fleet: &[String]) {
+        for e in log.load(fleet, CAPACITY) {
+            self.insert(e);
+        }
+        self.log = Some(log);
+    }
+
+    /// The newest event about `subject` an earlier session, or this one, saw.
+    fn last_about(&self, host: &str, subject: &Subject) -> Option<&Event> {
+        self.newest_first().find(|e| e.host == host && e.subject.as_ref() == Some(subject))
+    }
+
+    /// Whether the last thing said about `subject` is `text`, so that trouble
+    /// which outlasts a restart is not reported as new at each one.
+    fn already_said(&self, host: &str, subject: &Subject, text: &str) -> bool {
+        self.last_about(host, subject)
+            .is_some_and(|e| e.text.strip_suffix(AT_START).unwrap_or(&e.text) == text)
+    }
+
     /// A note, on `host`'s line of the timeline. Once only: the same note
     /// arriving again in a sample is not listed twice.
     pub fn note(&mut self, host: &str, note: &crate::notes::Note) {
@@ -175,6 +244,13 @@ impl Timeline {
     /// Insert in time order. A kernel backlog read at start carries times
     /// from before it, and belongs before what has been seen since.
     pub fn push(&mut self, event: Event) {
+        if let Some(log) = &self.log {
+            log.append(&event);
+        }
+        self.insert(event);
+    }
+
+    fn insert(&mut self, event: Event) {
         let at = self.events.partition_point(|e| e.at_unix <= event.at_unix);
         self.events.insert(at, event);
         while self.events.len() > CAPACITY {
@@ -195,7 +271,8 @@ impl Timeline {
         text: String,
         subject: Option<Subject>,
     ) {
-        self.push(Event { at_unix, source, level, host: host.to_string(), text, subject });
+        let host = host.to_string();
+        self.push(Event { at_unix, source, level, host, text, subject, kernel: None });
     }
 
     /// Something done from the interface: a signal, a restart, a silence.
@@ -214,7 +291,7 @@ impl Timeline {
         let at = snap.taken_at_unix;
         let mut state = self.hosts.remove(host).unwrap_or_default();
         let first = !state.seen;
-        let note = |text: String| if first { format!("{text} (at start)") } else { text };
+        let note = |text: String| if first { format!("{text}{AT_START}") } else { text };
 
         // Kernel events carry their own sequence number. The ring read at
         // start is history, timed by boot time plus the kernel's own stamp;
@@ -223,6 +300,16 @@ impl Timeline {
         // two-week-old VM — which put a segfault before the unit failure
         // that came first. One refresh late is the better error.
         let boot = snap.host.boot_time_unix;
+        // An earlier session may have logged part of the ring already.
+        if state.kernel_seq.is_none() {
+            state.kernel_seq = self
+                .events
+                .iter()
+                .filter(|e| e.host == host)
+                .filter_map(|e| e.kernel.filter(|k| k.same_boot(boot)))
+                .map(|k| k.seq)
+                .max();
+        }
         for e in &snap.kernel {
             if state.kernel_seq.is_some_and(|seen| e.seq <= seen) {
                 continue;
@@ -236,7 +323,15 @@ impl Timeline {
                 _ => Level::Crit,
             };
             let about = e.pid.map(Subject::Process);
-            self.add_about(when, Source::Kernel, level, host, kernel_text(e), about);
+            self.push(Event {
+                at_unix: when,
+                source: Source::Kernel,
+                level,
+                host: host.to_string(),
+                text: kernel_text(e),
+                subject: about,
+                kernel: (boot > 0).then_some(KernelId { boot, seq: e.seq }),
+            });
         }
         if let Some(max) = snap.kernel.iter().map(|e| e.seq).max() {
             state.kernel_seq = Some(state.kernel_seq.map_or(max, |s| s.max(max)));
@@ -246,6 +341,10 @@ impl Timeline {
         // not readable — says nothing about them, so it changes nothing.
         if snap.units_unreadable.is_none() {
             let mut now: HashMap<String, (UnitState, u64)> = HashMap::new();
+            let first_units = !std::mem::replace(&mut state.units_seen, true);
+            if first_units {
+                self.recovered_while_away(host, snap);
+            }
             for u in &snap.units {
                 now.insert(u.label(), (u.state, u.restarts));
                 let about = Some(Subject::Unit { name: u.name.clone(), user: u.user });
@@ -257,7 +356,11 @@ impl Timeline {
                 match state.units.get(&u.label()) {
                     None if u.state != UnitState::Ok => {
                         let text = format!("{} {}", u.label(), u.summary());
-                        self.add_about(at, Source::Unit, level, host, note(text), about);
+                        let said = first_units
+                            && about.as_ref().is_some_and(|a| self.already_said(host, a, &text));
+                        if !said {
+                            self.add_about(at, Source::Unit, level, host, note(text), about);
+                        }
                     }
                     Some((was, _)) if *was != u.state => {
                         let text = format!("{} {}", u.label(), u.summary());
@@ -274,7 +377,9 @@ impl Timeline {
             // not restarted, so one that was in trouble and is gone is back.
             for (name, (was, _)) in &state.units {
                 if *was != UnitState::Ok && !now.contains_key(name) {
-                    self.add(at, Source::Unit, Level::Ok, host, format!("{name} ok"));
+                    let about = Some(unit_subject(name));
+                    let text = format!("{name} ok");
+                    self.add_about(at, Source::Unit, Level::Ok, host, text, about);
                 }
             }
             state.units = now;
@@ -293,14 +398,45 @@ impl Timeline {
                 true => format!("{} {} {}", a.kind, a.name, a.state.label()),
                 false => format!("{} {} {} {}", a.kind, a.name, a.state.label(), a.detail),
             };
-            match state.storage.get(&key) {
+            let about = Subject::Storage { kind: a.kind.clone(), name: a.name.clone() };
+            // What an earlier session left it as, in the words it used.
+            let before = || self.last_about(host, &about).map(|e| e.level);
+            let news = match state.storage.get(&key) {
                 None if a.state.is_unhealthy() => {
-                    self.add(at, Source::Storage, level, host, note(text));
+                    (!self.already_said(host, &about, &text)).then(|| note(text))
                 }
-                Some(was) if *was != a.state => self.add(at, Source::Storage, level, host, text),
-                _ => {}
+                // Mended while nobody was watching.
+                None => before().is_some_and(|l| l > Level::Ok).then(|| note(text)),
+                Some(was) => (*was != a.state).then_some(text),
+            };
+            if let Some(text) = news {
+                self.add_about(at, Source::Storage, level, host, text, Some(about));
             }
             state.storage.insert(key, a.state);
+        }
+
+        if let Some(clock) = &snap.clock {
+            let about = Subject::Clock;
+            let was = state.clock_ok.replace(clock.synchronized);
+            let text = clock.trouble().unwrap_or_else(|| "clock synchronized".into());
+            let level = if clock.synchronized { Level::Ok } else { Level::Warn };
+            let news = match was {
+                Some(was) => (was != clock.synchronized).then_some(text),
+                // By level, not wording: which daemon is failing to set it
+                // is only known once processes have been read.
+                None => {
+                    let before = self.last_about(host, &about).map_or(Level::Ok, |e| e.level);
+                    (before != level).then(|| note(text))
+                }
+            };
+            if let Some(text) = news {
+                self.add_about(at, Source::Host, level, host, text, Some(about));
+            }
+            if let Some(step) = clock.step.filter(|s| state.clock_step != Some(*s)) {
+                state.clock_step = Some(step);
+                let text = format!("clock set by {}", crate::metrics::clock::step_text(step.secs));
+                self.add(step.at_unix, Source::Host, Level::Warn, host, text);
+            }
         }
 
         for n in &snap.notes {
@@ -309,6 +445,34 @@ impl Timeline {
 
         state.seen = true;
         self.hosts.insert(host.to_string(), state);
+    }
+
+    /// Units an earlier session left in trouble and that are in none now. The
+    /// log would otherwise end with the failure and never say it was over.
+    fn recovered_while_away(&mut self, host: &str, snap: &Snapshot) {
+        let mut judged: Vec<Subject> = Vec::new();
+        let mut back = Vec::new();
+        for e in self.newest_first().filter(|e| e.host == host && e.source == Source::Unit) {
+            let Some(subject @ Subject::Unit { name, user }) = &e.subject else { continue };
+            if judged.contains(subject) {
+                continue;
+            }
+            judged.push(subject.clone());
+            let troubled = snap
+                .units
+                .iter()
+                .any(|u| u.name == *name && u.user == *user && u.state != UnitState::Ok);
+            // A restart is Info: something that happened, not a state.
+            if e.level > Level::Info && !troubled {
+                back.push(subject.clone());
+            }
+        }
+        for subject in back {
+            let Subject::Unit { name, user } = &subject else { continue };
+            let label = if *user { format!("{name} (user)") } else { name.clone() };
+            let text = format!("{label} ok{AT_START}");
+            self.add_about(snap.taken_at_unix, Source::Unit, Level::Ok, host, text, Some(subject));
+        }
     }
 
     /// Rule transitions the host's engine has recorded since the last call.
@@ -349,6 +513,17 @@ impl Timeline {
         if let Some((level, text)) = event {
             self.add(at_unix, Source::Host, level, host, text);
         }
+    }
+}
+
+/// Said of what was already so when crabmon first looked.
+const AT_START: &str = " (at start)";
+
+/// The unit a `UnitHealth::label` names.
+fn unit_subject(label: &str) -> Subject {
+    match label.strip_suffix(" (user)") {
+        Some(name) => Subject::Unit { name: name.to_string(), user: true },
+        None => Subject::Unit { name: label.to_string(), user: false },
     }
 }
 
@@ -435,6 +610,99 @@ mod tests {
         t.observe("", &snap(110));
         assert_eq!(texts(&t)[0], "db.service ok");
         assert_eq!(t.newest_first().next().unwrap().level, Level::Ok);
+    }
+
+    /// A timeline over a log file, as a new session opens it.
+    fn session(path: &std::path::Path) -> Timeline {
+        let cfg =
+            crate::config::EventsConfig { path: path.display().to_string(), ..Default::default() };
+        let mut t = Timeline::default();
+        t.open_log(crate::eventlog::EventLog::configured(&cfg, "here").unwrap(), &[]);
+        t
+    }
+
+    #[test]
+    fn a_restart_keeps_the_timeline_and_repeats_none_of_it() {
+        let path = std::env::temp_dir().join(format!("crabmon-restart-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let array = |state| StorageArray {
+            kind: "md".into(),
+            name: "md0".into(),
+            state,
+            ..Default::default()
+        };
+        let kernel = |seq, at: u64| KernelEvent {
+            seq,
+            monotonic_us: at * 1_000_000,
+            kind: EventKind::Segfault,
+            process: None,
+            pid: None,
+            text: format!("message {seq}"),
+        };
+        let mut s = snap(5000);
+        s.host.boot_time_unix = 1000;
+        s.units = vec![unit("db.service", UnitState::Failed, 0)];
+        s.storage = vec![array(ArrayState::Degraded)];
+        s.kernel = vec![kernel(7, 100)];
+        session(&path).observe("", &s);
+        assert_eq!(session(&path).len(), 3);
+
+        // Nothing changed but the clock, by which the boot is a second later.
+        s.taken_at_unix = 6000;
+        s.host.boot_time_unix = 1001;
+        session(&path).observe("", &s);
+        assert_eq!(session(&path).len(), 3, "{:?}", texts(&session(&path)));
+
+        // One more kernel message, and the rest mended while nobody looked.
+        s.taken_at_unix = 7000;
+        s.units.clear();
+        s.storage = vec![array(ArrayState::Healthy)];
+        s.kernel.push(kernel(8, 5500));
+        session(&path).observe("", &s);
+        let after = texts(&session(&path));
+        assert_eq!(after.len(), 6, "{after:?}");
+        assert!(after.contains(&"db.service ok (at start)".to_string()), "{after:?}");
+
+        // Said once.
+        s.taken_at_unix = 8000;
+        session(&path).observe("", &s);
+        assert_eq!(session(&path).len(), 6);
+
+        // After a reboot the numbers start again and mean other messages.
+        s.host.boot_time_unix = 7500;
+        s.kernel = vec![kernel(7, 100)];
+        session(&path).observe("", &s);
+        assert_eq!(session(&path).len(), 7);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn the_clock_being_lost_found_and_set_are_events() {
+        use crate::metrics::clock::{ClockSample, Step};
+        let mut t = Timeline::default();
+        let mut s = snap(100);
+        let clock =
+            |synchronized, step| Some(ClockSample { synchronized, step, ..Default::default() });
+        s.clock = clock(true, None);
+        t.observe("", &s);
+        assert!(t.is_empty(), "a good clock is not news");
+        s.clock = clock(false, None);
+        t.observe("", &s);
+        t.observe("", &s);
+        assert_eq!(t.len(), 1);
+        let step = Some(Step { secs: -3600.0, at_unix: 90 });
+        s.clock = clock(true, step);
+        t.observe("", &s);
+        t.observe("", &s);
+        let got = texts(&t);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(got.contains(&"clock synchronized".to_string()));
+        assert!(got.contains(&"clock set by -01:00:00".to_string()), "{got:?}");
+
+        let mut t = Timeline::default();
+        s.clock = clock(false, None);
+        t.observe("", &s);
+        assert!(texts(&t)[0].ends_with("(at start)"), "{:?}", texts(&t));
     }
 
     #[test]

@@ -658,7 +658,7 @@ fn alerts_fire_their_hooks_and_write_recordings_with_no_terminal() {
          done; \
          kill $s; \
          echo \"hook=$([ -f /work/hook-ran ] && echo yes || echo no)\"; \
-         echo \"recordings=$(ls /work/dumps/*.jsonl 2>/dev/null | wc -l)\"; \
+         echo \"recordings=$(ls /work/dumps/*.jsonl.gz 2>/dev/null | wc -l)\"; \
          echo \"summaries=$(ls /work/dumps/*.md 2>/dev/null | wc -l)\"; \
          cat /work/err",
         write_config(&[

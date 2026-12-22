@@ -331,6 +331,19 @@ pub fn render_host(
         "gauge",
         &plain(snap.mem.detail.buff_cache() as f64),
     );
+    let parts = snap.mem.detail.breakdown(snap.mem.total);
+    if !parts.is_empty() {
+        metric(
+            &mut out,
+            "memory_breakdown_bytes",
+            "Where RAM is, in kinds that do not overlap and add up to the total.",
+            "gauge",
+            &parts
+                .iter()
+                .map(|p| (format!("kind=\"{}\"", p.name), p.bytes as f64))
+                .collect::<Vec<_>>(),
+        );
+    }
     metric(
         &mut out,
         "swap_total_bytes",
@@ -665,6 +678,97 @@ pub fn render_host(
         "gauge",
         &snap.disks.iter().map(|d| (disk_label(d), d.used as f64)).collect::<Vec<_>>(),
     );
+    if let Some(d) = &snap.deleted {
+        // Zero where there is none, so that a rule on it can clear.
+        let mut mounts: Vec<(&str, u64, usize)> =
+            d.mounts.iter().map(|m| (m.mount.as_str(), m.bytes, m.files)).collect();
+        for disk in &snap.disks {
+            if !d.mounts.iter().any(|m| m.mount == disk.mount) {
+                mounts.push((&disk.mount, 0, 0));
+            }
+        }
+        let label = |mount: &str| format!("mount=\"{}\"", escape_label(mount));
+        metric(
+            &mut out,
+            "deleted_open_bytes",
+            "Disk space held by deleted files that are still in use.",
+            "gauge",
+            &mounts.iter().map(|(m, b, _)| (label(m), *b as f64)).collect::<Vec<_>>(),
+        );
+        metric(
+            &mut out,
+            "deleted_open_files",
+            "Deleted files that are still in use.",
+            "gauge",
+            &mounts.iter().map(|(m, _, n)| (label(m), *n as f64)).collect::<Vec<_>>(),
+        );
+        metric(
+            &mut out,
+            "deleted_open_unreadable_processes",
+            "Processes whose files could not be looked at, making the above a lower bound.",
+            "gauge",
+            &plain(d.unreadable as f64),
+        );
+    }
+    if let Some(c) = &snap.clock {
+        metric(
+            &mut out,
+            "clock_synchronized",
+            "1 while the machine's clock is being kept.",
+            "gauge",
+            &plain(f64::from(u8::from(c.synchronized))),
+        );
+        metric(
+            &mut out,
+            "clock_max_error_seconds",
+            "How wrong the clock could be, by the kernel's estimate.",
+            "gauge",
+            &plain(c.max_error_secs),
+        );
+        metric(
+            &mut out,
+            "clock_offset_seconds",
+            "Correction still being worked into the clock.",
+            "gauge",
+            &plain(c.offset_secs),
+        );
+    }
+    if !snap.numa.is_empty() {
+        let each = |pick: &dyn Fn(&crate::metrics::numa::NumaNode) -> Option<f64>| {
+            snap.numa
+                .iter()
+                .filter_map(|n| Some((format!("node=\"{}\"", n.id), pick(n)?)))
+                .collect::<Vec<_>>()
+        };
+        metric(
+            &mut out,
+            "numa_memory_total_bytes",
+            "Memory on the NUMA node.",
+            "gauge",
+            &each(&|n| Some(n.mem_total as f64)),
+        );
+        metric(
+            &mut out,
+            "numa_memory_used_bytes",
+            "Memory in use on the node, reclaimable cache excluded.",
+            "gauge",
+            &each(&|n| Some(n.mem_used as f64)),
+        );
+        metric(
+            &mut out,
+            "numa_cpu_percent",
+            "Mean use of the node's CPUs.",
+            "gauge",
+            &each(&|n| n.cpu_percent),
+        );
+        metric(
+            &mut out,
+            "numa_spill_bytes_per_second",
+            "Memory wanted on the node and allocated on another.",
+            "gauge",
+            &each(&|n| n.spill_bps),
+        );
+    }
     metric(
         &mut out,
         "disk_inodes_total",

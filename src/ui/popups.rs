@@ -303,7 +303,7 @@ pub fn detail(f: &mut Frame<'_>, area: Rect, app: &mut App) {
         + files.as_ref().map_or(0, Vec::len)
         + app.detail_env.as_ref().map_or(0, Vec::len)
         + app.detail_kwait.as_ref().map_or(0, |k| k.stack.frames().len());
-    let title = format!(" {} (pid {}) ", truncate_fit(&p.name, 32), p.pid);
+    let title = format!(" {} (pid {}) · p profile ", truncate_fit(&p.name, 32), p.pid);
     let inner = scroll_frame(f, area, app, &title, total, (72, 70));
 
     let field = |k: &str, v: String| -> Row<'static> {
@@ -511,6 +511,66 @@ pub fn detail(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     }
 }
 
+/// `p` in the detail pane: the functions the process is spending its CPU
+/// time in, or how far the sampling has got.
+pub fn profile(f: &mut Frame<'_>, area: Rect, app: &mut App) {
+    use crate::app::ProfileState;
+    app.poll_profile();
+    let total = app.popup_lines();
+    let Some(run) = &app.profile else { return };
+    let title =
+        format!(" CPU profile · {} (pid {}) · p again ", truncate_fit(&run.name, 32), run.pid);
+    let message = match &run.state {
+        ProfileState::Running { started, .. } => {
+            let left = crate::profile::DURATION.saturating_sub(started.elapsed());
+            Some(format!("sampling… {} s left", left.as_secs() + 1))
+        }
+        ProfileState::Failed(why) => Some(why.clone()),
+        ProfileState::Done(_) => None,
+    };
+    let summary = match &run.state {
+        ProfileState::Done(p) => p.summary(),
+        _ => Vec::new(),
+    };
+    let inner = scroll_frame(f, area, app, &title, total, (84, 70));
+    if let Some(message) = message {
+        f.render_widget(
+            Paragraph::new(message).wrap(Wrap { trim: true }).alignment(Alignment::Center),
+            inner,
+        );
+        return;
+    }
+    let lines: Vec<Line> = summary
+        .into_iter()
+        .map(|l| Line::from(Span::styled(l, Style::default().fg(app.theme.dim))))
+        .collect();
+    let used = (lines.len() as u16 + 1).min(inner.height);
+    f.render_widget(Paragraph::new(lines), inner);
+    let list = Rect { y: inner.y + used, height: inner.height - used, ..inner };
+    // What paging moves by is what the list has, not the whole popup.
+    app.popup_height = list.height.saturating_sub(1).max(1) as usize;
+    let Some(ProfileState::Done(p)) = app.profile.as_ref().map(|r| &r.state) else { return };
+    let rows = p.functions.iter().skip(app.popup_scroll).take(app.popup_height).map(|func| {
+        let color = match (func.percent, func.kernel) {
+            (v, _) if v >= 20.0 => app.theme.crit,
+            (v, _) if v >= 5.0 => app.theme.warn,
+            _ => app.theme.text,
+        };
+        Row::new(vec![
+            Cell::from(Span::styled(format!("{:>5.1}", func.percent), Style::default().fg(color))),
+            Cell::from(Span::styled(
+                truncate_fit(&func.module, 20),
+                Style::default().fg(app.theme.accent),
+            )),
+            Cell::from(func.name().to_string()),
+        ])
+    });
+    let widths = [Constraint::Length(5), Constraint::Length(20), Constraint::Min(10)];
+    let header = Row::new(["CPU%", "Module", "Function (time in itself)"])
+        .style(Style::default().add_modifier(Modifier::BOLD).fg(app.theme.title));
+    f.render_widget(Table::new(rows, widths).header(header), list);
+}
+
 /// `1024 / 1024 max (100%)`, or just the count when the limit is unreadable.
 fn fd_field(p: &crate::metrics::ProcRow) -> String {
     match (p.fds, p.fd_limit) {
@@ -526,12 +586,13 @@ fn fd_field(p: &crate::metrics::ProcRow) -> String {
 }
 
 /// Every binding, in one place, so the help and the README cannot drift.
-pub const KEYS: [(&str, &str); 53] = [
+pub const KEYS: [(&str, &str); 54] = [
     ("q / Ctrl-C", "quit"),
     ("↑ ↓ / k j", "move selection"),
     ("PgUp PgDn", "move a page"),
     ("Home / End", "first / last process"),
     ("Enter", "process detail, or open the selected group or host"),
+    ("p in detail", "profile it: which functions use its CPU (Linux)"),
     ("/", "filter (user: cpu> port: a|b (…) !neg)"),
     ("Esc", "clear the filter"),
     ("c m p n d", "sort by cpu / mem / pid / name / disk"),
@@ -901,6 +962,12 @@ pub fn events(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     let now = app.snap.taken_at_unix;
     let fleet = !app.fleet().is_empty();
     let visible = app.visible_events();
+    // The date too, once the list goes back further than a time of day says.
+    let dated = visible.last().is_some_and(|e| now.saturating_sub(e.at_unix) >= 86_400);
+    let when = |at: u64| match dated {
+        true => crate::incident::stamp(at)[5..19].to_string(),
+        false => clock(at),
+    };
     if visible.is_empty() {
         f.render_widget(
             Paragraph::new("nothing matches\n\n/ to search again, Esc to clear it")
@@ -922,7 +989,7 @@ pub fn events(f: &mut Frame<'_>, area: Rect, app: &mut App) {
                 Level::Crit => app.theme.crit,
             };
             let mut cells = vec![
-                Cell::from(Span::styled(clock(e.at_unix), Style::default().fg(app.theme.dim))),
+                Cell::from(Span::styled(when(e.at_unix), Style::default().fg(app.theme.dim))),
                 Cell::from(Span::styled(ago(e.at_unix, now), Style::default().fg(app.theme.dim))),
             ];
             if fleet {
@@ -940,7 +1007,7 @@ pub fn events(f: &mut Frame<'_>, area: Rect, app: &mut App) {
             }
         })
         .collect();
-    let mut widths = vec![Constraint::Length(8), Constraint::Length(4)];
+    let mut widths = vec![Constraint::Length(if dated { 14 } else { 8 }), Constraint::Length(4)];
     let mut names = vec!["When", "Ago"];
     if fleet {
         widths.push(Constraint::Length(14));

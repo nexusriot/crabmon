@@ -19,6 +19,9 @@ _crabmon() {
         '--report[write a recording as a self-contained HTML report]:file:_files' \
         '--doctor[report what this host lets crabmon measure, and exit]' \
         '--annotate[note TEXT on the timeline of every crabmon sampling this host]:text:' \
+        '--events[print the events timeline, kept across restarts]' \
+        '--since[with --events: only the last AGE of it, e.g. 2h]:age:' \
+        '--profile[sample what PID spends its CPU time on]:pid:_pids' \
         '--watch[block until processes match QUERY, then exit 1]:query:' \
         '--watch-rule[block until a metric condition holds, e.g. cpu>=90]:rule:' \
         '--watch-for[require the match to hold this many seconds]:seconds:' \

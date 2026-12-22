@@ -91,6 +91,24 @@ pub enum Mode {
     Note,
     /// `X`: the processes that exited over the last minute, by command.
     Exits,
+    /// `p` in the detail pane: what a process spends its CPU time on.
+    Profile,
+}
+
+/// A profile being taken, or taken.
+pub struct ProfileRun {
+    pub pid: u32,
+    pub name: String,
+    pub state: ProfileState,
+}
+
+pub enum ProfileState {
+    Running {
+        started: Instant,
+        result: std::sync::mpsc::Receiver<Result<crate::profile::Profile, String>>,
+    },
+    Done(crate::profile::Profile),
+    Failed(String),
 }
 
 /// What `run_app` must do after handling an event.
@@ -330,6 +348,10 @@ pub struct App {
     /// Where it is waiting in the kernel: wait channel, system call and
     /// kernel stack. `None` off Linux and for processes on another host.
     pub detail_kwait: Option<crate::metrics::kstack::KernelWait>,
+    /// The profile popup's subject and result.
+    pub profile: Option<ProfileRun>,
+    /// What takes a profile. Swapped in tests.
+    pub profiler: fn(u32, Duration) -> Result<crate::profile::Profile, String>,
     /// Where actions are logged. `None` disables the audit log.
     pub audit_path: Option<PathBuf>,
     /// Newest-first audit entries, loaded when the viewer opens.
@@ -438,6 +460,8 @@ impl App {
             detail_cgroup: None,
             detail_env: None,
             detail_kwait: None,
+            profile: None,
+            profiler: crate::profile::run,
             audit_path: None,
             audit_entries: Vec::new(),
             rows: Vec::new(),
@@ -459,6 +483,25 @@ impl App {
         }
         app.rebuild_view();
         app
+    }
+
+    /// Keep the events timeline in `log`, starting from what is there. Told
+    /// to, never by default: an `App` must not write to the user's real log
+    /// just because it was constructed.
+    pub fn open_event_log(&mut self, remote: Option<&str>) {
+        // A replay's events are the recording's, and happened already.
+        if self.source.timeline().is_some() {
+            return;
+        }
+        let fleet: Vec<String> = self.fleet().iter().map(|h| h.target.clone()).collect();
+        let host = match (fleet.is_empty(), remote) {
+            (false, _) => crate::eventlog::FLEET.to_string(),
+            (true, Some(target)) => target.to_string(),
+            (true, None) => crate::eventlog::local_host(),
+        };
+        if let Some(log) = crate::eventlog::EventLog::configured(&self.cfg.events, &host) {
+            self.events.open_log(log, &fleet);
+        }
     }
 
     // -------------------------------------------------------------- refresh
@@ -1287,7 +1330,8 @@ impl App {
             | Mode::Alerts
             | Mode::AuditLog
             | Mode::Events
-            | Mode::Exits => {
+            | Mode::Exits
+            | Mode::Profile => {
                 self.on_popup_key(key);
                 Action::None
             }
@@ -1477,13 +1521,22 @@ impl App {
             }
         }
         match event.subject {
+            // The timeline outlives processes, and their numbers are used
+            // again: one started since is not the one this is about.
+            Some(Subject::Process(pid))
+                if self.snap.procs.iter().any(|p| {
+                    p.pid == pid && p.start_time_unix > event.at_unix.saturating_add(2)
+                }) =>
+            {
+                self.set_status(format!("pid {pid} is a different process now"));
+            }
             Some(Subject::Process(pid)) => self.go_to_process(pid),
             Some(Subject::Unit { name, user }) => self.open_unit_named(name, Some(user)),
             Some(Subject::Rule(rule)) => {
                 self.open_popup(Mode::Alerts);
                 self.popup_query = rule.to_lowercase();
             }
-            None => {}
+            Some(Subject::Storage { .. } | Subject::Clock) | None => {}
         }
     }
 
@@ -1542,6 +1595,9 @@ impl App {
             // The alerts popup is where a silence is wanted: the rule is in
             // front of you, firing.
             KeyCode::Char('S') if self.mode == Mode::Alerts => self.open_silence(),
+            KeyCode::Char('p') if matches!(self.mode, Mode::Detail | Mode::Profile) => {
+                self.start_profile()
+            }
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => {
                 self.popup_scroll = 0;
                 self.mode = Mode::Normal;
@@ -1556,6 +1612,48 @@ impl App {
         }
     }
 
+    /// Sample the process in the detail pane, or the last one again, on a
+    /// thread of its own: it takes seconds, and the screen must not stop.
+    fn start_profile(&mut self) {
+        if !self.samples_this_host() {
+            self.set_status("only a process on this host can be profiled");
+            return;
+        }
+        let subject = match (&self.mode, &self.profile) {
+            // One at a time.
+            (_, Some(ProfileRun { state: ProfileState::Running { started, .. }, .. }))
+                if started.elapsed() < crate::profile::DURATION =>
+            {
+                None
+            }
+            (Mode::Profile, Some(last)) => Some((last.pid, last.name.clone())),
+            _ => self.selected_row().map(|r| (r.pid, r.name.clone())),
+        };
+        if let Some((pid, name)) = subject {
+            let (tx, result) = std::sync::mpsc::channel();
+            let profiler = self.profiler;
+            std::thread::spawn(move || {
+                let _ = tx.send(profiler(pid, crate::profile::DURATION));
+            });
+            let state = ProfileState::Running { started: Instant::now(), result };
+            self.profile = Some(ProfileRun { pid, name, state });
+        }
+        self.open_popup(Mode::Profile);
+    }
+
+    /// Take in a finished profile. Called as the popup is drawn.
+    pub fn poll_profile(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(run) = &mut self.profile else { return };
+        let ProfileState::Running { result, .. } = &run.state else { return };
+        run.state = match result.try_recv() {
+            Ok(Ok(profile)) => ProfileState::Done(profile),
+            Ok(Err(why)) => ProfileState::Failed(why),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => ProfileState::Failed("sampling failed".into()),
+        };
+    }
+
     fn scroll_popup(&mut self, delta: isize) {
         let max = self.popup_lines().saturating_sub(self.popup_page().max(1) as usize);
         let next = (self.popup_scroll as isize).saturating_add(delta).clamp(0, max as isize);
@@ -1568,6 +1666,10 @@ impl App {
             Mode::Help => crate::ui::popups::help_lines(self).len(),
             Mode::Alerts => self.visible_alert_rows().len(),
             Mode::AuditLog => self.audit_entries.len(),
+            Mode::Profile => match self.profile.as_ref().map(|r| &r.state) {
+                Some(ProfileState::Done(p)) => p.functions.len(),
+                _ => 0,
+            },
             Mode::Exits => self.snap.exits.as_ref().map_or(0, |e| e.groups.len()),
             Mode::Events => self.visible_events().len(),
             Mode::Unit => crate::ui::popups::UNIT_FIELDS + self.unit_log.len(),

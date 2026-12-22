@@ -9,7 +9,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Every long flag the parser accepts. The docs tests check this against the
 /// README, the man page and the shell completions.
-pub const LONG_FLAGS: [&str; 36] = [
+pub const LONG_FLAGS: [&str; 39] = [
     "--refresh",
     "--sort",
     "--ascending",
@@ -39,6 +39,9 @@ pub const LONG_FLAGS: [&str; 36] = [
     "--report",
     "--doctor",
     "--annotate",
+    "--events",
+    "--since",
+    "--profile",
     "--watch",
     "--watch-rule",
     "--watch-for",
@@ -89,6 +92,12 @@ pub struct Args {
     pub doctor: bool,
     /// Leave a note for every crabmon sampling this machine, and exit.
     pub annotate: Option<String>,
+    /// Print the events kept from this and earlier sessions, and exit.
+    pub events: bool,
+    /// Only the events of the last this many seconds.
+    pub since: Option<u64>,
+    /// Sample what this process is spending its CPU time on, and exit.
+    pub profile: Option<u32>,
     /// Headless: watch for processes matching this query.
     pub watch: Option<String>,
     /// Headless: watch for a metric condition, e.g. `cpu>=90` or `proc:nginx<1`.
@@ -137,7 +146,8 @@ OPTIONS:
     -n, --top <N>            Limit --once output to the top N processes
     -c, --config <PATH>      Use an alternate config file
     -g, --group <BY>         Group processes: none|service|container|user
-        --record <PATH>      Record every sample to a JSONL file (replaces it)
+        --record <PATH>      Record every sample to a JSONL file (replaces it),
+                             gzipped if PATH ends in .gz
         --record-rotate <DIR>  Keep a rotating recording in DIR: the last
                              [record] rotate_keep segments of rotate_frames
                              frames each, oldest deleted
@@ -156,6 +166,9 @@ OPTIONS:
         --doctor             Report what this host lets crabmon measure, and exit
         --annotate <TEXT>    Note TEXT on the timeline and in the recordings of
                              every crabmon sampling this host, and exit
+        --events             Print the events timeline, kept across restarts
+        --since <AGE>        ...only the last AGE of it, e.g. 2h
+        --profile <PID>      Sample what PID spends its CPU time on, for 5 s (Linux)
         --watch <QUERY>      Wait for processes matching QUERY, then exit 1
         --watch-rule <EXPR>  ...or for a metric: 'cpu>=90', 'proc:nginx<1'
         --watch-for <SECS>   ...only if the match holds this long
@@ -324,6 +337,19 @@ where
                 }
                 out.annotate = Some(v);
             }
+            "--events" => out.events = true,
+            "--since" => {
+                let v = take_value(&mut i, &args, inline, &flag)?;
+                out.since = Some(
+                    crate::format::parse_duration(&v)
+                        .ok_or_else(|| format!("bad duration: {v} (expected e.g. 90m, 2h, 1d)"))?,
+                );
+            }
+            "--profile" => {
+                let v = take_value(&mut i, &args, inline, &flag)?;
+                let pid = v.parse().ok().filter(|p| *p > 0 && *p <= i32::MAX as u32);
+                out.profile = Some(pid.ok_or_else(|| format!("bad pid: {v}"))?);
+            }
             "--alerts" => out.alerts = true,
             "--report" => out.report = Some(take_value(&mut i, &args, inline, &flag)?),
             "--diff" => {
@@ -400,11 +426,14 @@ where
         // machine's processes while naming the remote host.
         ("--watch", out.watch.is_some()),
         ("--watch-rule", out.watch_rule.is_some()),
+        ("--profile", out.profile.is_some()),
+        ("--events", out.events),
     ] {
         if !on {
             continue;
         }
-        if out.remote.is_some() {
+        // The events log is this machine's, but holds the hosts watched from it.
+        if out.remote.is_some() && !out.events {
             return Err(format!("{name} samples this host; it cannot be combined with --remote"));
         }
         if out.replay.is_some() {
@@ -432,11 +461,19 @@ where
         out.diff.is_some(),
         out.doctor,
         out.annotate.is_some(),
+        out.events,
+        out.profile.is_some(),
     ];
     if headless.iter().filter(|s| **s).count() > 1 {
-        return Err("--once, --serve, --stream, --watch, --diff, --report, --doctor and \
-                    --annotate are mutually exclusive"
+        return Err("--once, --serve, --stream, --watch, --diff, --report, --doctor, \
+                    --annotate, --events and --profile are mutually exclusive"
             .into());
+    }
+    if out.since.is_some() && !out.events {
+        return Err("--since only applies to --events".into());
+    }
+    if (out.events || out.profile.is_some()) && out.format == Some(ExportFormat::Csv) {
+        return Err("--events and --profile print text or json".into());
     }
     if out.watch.is_some() && out.watch_rule.is_some() {
         return Err("--watch and --watch-rule cannot be combined".into());
@@ -456,9 +493,16 @@ where
             .into_iter()
             .find_map(|(name, on)| on.then_some(name))
     {
-        for (mode, on) in [("--once", out.once), ("--diff", out.diff.is_some())] {
+        for (mode, on) in [
+            ("--once", out.once),
+            ("--diff", out.diff.is_some()),
+            ("--events", out.events),
+            ("--profile", out.profile.is_some()),
+        ] {
             if on {
-                return Err(format!("{flag} needs a sequence of samples; {mode} takes one"));
+                return Err(format!(
+                    "{flag} needs a sequence of samples; {mode} does not take one"
+                ));
             }
         }
     }

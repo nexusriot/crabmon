@@ -2146,13 +2146,101 @@ fn event(
     subject: Option<crabmon::events::Subject>,
 ) -> crabmon::events::Event {
     crabmon::events::Event {
-        at_unix: 1_700_000_000,
+        // After every process in the fixtures started.
+        at_unix: 1_700_100_000,
         source,
         level,
         host: host.into(),
         text: text.into(),
         subject,
+        kernel: None,
     }
+}
+
+fn fake_profile(pid: u32, _: std::time::Duration) -> Result<crabmon::profile::Profile, String> {
+    let function = |name: &str, percent| crabmon::profile::Function {
+        symbol: Some(name.into()),
+        module: "api".into(),
+        kernel: false,
+        percent,
+        samples: 10,
+    };
+    Ok(crabmon::profile::Profile {
+        pid,
+        samples: 20,
+        functions: vec![function("json::parse", 75.0), function("memcpy", 25.0)],
+        ..Default::default()
+    })
+}
+
+fn finish_profile(a: &mut crabmon::App) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while matches!(
+        a.profile.as_ref().map(|p| &p.state),
+        Some(crabmon::app::ProfileState::Running { .. })
+    ) {
+        assert!(std::time::Instant::now() < until, "the profile never finished");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        a.poll_profile();
+    }
+}
+
+#[test]
+fn p_in_the_detail_pane_profiles_the_selected_process() {
+    use crabmon::app::ProfileState;
+    let mut a = crabmon::App::new(common::config(), Box::new(FakeSource::single(snapshot())));
+    a.tick();
+    a.profiler = fake_profile;
+    let pid = a.selected_row().unwrap().pid;
+    a.on_key(code(KeyCode::Enter));
+    a.on_key(key('p'));
+    assert_eq!(a.mode, Mode::Profile);
+    finish_profile(&mut a);
+    assert_eq!(a.profile.as_ref().unwrap().pid, pid);
+    assert_eq!(a.popup_lines(), 2);
+
+    a.profiler = |_, _| Err("not permitted".into());
+    a.on_key(key('p'));
+    finish_profile(&mut a);
+    assert!(matches!(&a.profile.as_ref().unwrap().state,
+        ProfileState::Failed(why) if why == "not permitted"));
+    a.on_key(code(KeyCode::Esc));
+    assert_eq!(a.mode, Mode::Normal);
+}
+
+/// A replayed pid names some other program on this machine, or none.
+#[test]
+fn a_replayed_process_cannot_be_profiled() {
+    let source = crabmon::record::ReplaySource::from_frames(vec![snapshot()], "run.jsonl");
+    let mut a = crabmon::App::new(common::config(), Box::new(source));
+    a.profiler = |_, _| panic!("sampled a local process");
+    a.on_key(code(KeyCode::Enter));
+    a.on_key(key('p'));
+    assert_eq!(a.mode, Mode::Detail);
+    assert!(a.profile.is_none());
+}
+
+/// Events are kept for longer than processes live.
+#[test]
+fn an_old_event_does_not_lead_to_a_process_that_took_its_pid() {
+    let mut s = snapshot();
+    let pid = s.procs[0].pid;
+    s.procs[0].start_time_unix = 1_700_200_000;
+    let mut a = crabmon::App::new(common::config(), Box::new(FakeSource::single(s)));
+    a.tick();
+    a.events.push(event(
+        crabmon::events::Source::Kernel,
+        crabmon::events::Level::Crit,
+        "",
+        "segfault",
+        Some(crabmon::events::Subject::Process(pid)),
+    ));
+    a.on_key(key('E'));
+    type_keys(&mut a, "/segfault");
+    a.on_key(code(KeyCode::Enter));
+    a.on_key(code(KeyCode::Enter));
+    let said = a.status.as_ref().map(|s| format!("{s:?}")).unwrap_or_default();
+    assert!(said.contains("different process now"), "{said}");
 }
 
 fn type_keys(a: &mut crabmon::App, text: &str) {

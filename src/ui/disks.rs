@@ -4,7 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::Span;
-use ratatui::widgets::{Gauge, Paragraph};
+use ratatui::widgets::{Cell, Gauge, Paragraph, Row, Table};
 
 use crate::app::App;
 use crate::format::{human_bps, human_bytes, human_duration, truncate_fit};
@@ -33,11 +33,17 @@ pub fn fill_text(eta_secs: Option<u64>) -> String {
 }
 
 pub fn disk_label(d: &DiskRow, mount_width: usize) -> String {
-    disk_label_with_eta(d, mount_width, None)
+    disk_label_with(d, mount_width, None, None)
 }
 
-/// As `disk_label`, with the fill prediction the app has been measuring.
-pub fn disk_label_with_eta(d: &DiskRow, mount_width: usize, eta_secs: Option<u64>) -> String {
+/// As `disk_label`, with the fill prediction the app has been measuring, and
+/// what deleted files are holding where that is worth saying.
+pub fn disk_label_with(
+    d: &DiskRow,
+    mount_width: usize,
+    eta_secs: Option<u64>,
+    deleted: Option<u64>,
+) -> String {
     let io = if d.read_bps + d.write_bps < 1.0 {
         String::new()
     } else {
@@ -61,8 +67,12 @@ pub fn disk_label_with_eta(d: &DiskRow, mount_width: usize, eta_secs: Option<u64
     } else {
         String::new()
     };
+    let held = match deleted {
+        Some(bytes) => format!("  {} deleted but open", human_bytes(bytes)),
+        None => String::new(),
+    };
     format!(
-        "{}  {} / {}{inodes}{}{busy}{io}",
+        "{}  {} / {}{held}{inodes}{}{busy}{io}",
         truncate_fit(&d.mount, mount_width),
         human_bytes(d.used),
         human_bytes(d.total),
@@ -83,6 +93,44 @@ pub fn array_label(a: &crate::metrics::storage::StorageArray) -> String {
         parts.push(format!("{what} {pct:.1}%"));
     }
     parts.join(" ")
+}
+
+/// Rows the deleted files want below the mounts: a heading and up to ten.
+fn deleted_height(app: &App) -> u16 {
+    match &app.snap.deleted {
+        Some(s) if !s.files.is_empty() => s.files.len().min(10) as u16 + 2,
+        _ => 0,
+    }
+}
+
+/// The deleted files taking up space, and who has to let go of each.
+fn draw_deleted(f: &mut Frame<'_>, area: Rect, app: &App) {
+    let Some(sample) = &app.snap.deleted else { return };
+    let missed = match sample.unreadable {
+        0 => String::new(),
+        n => format!("; {n} processes not readable"),
+    };
+    let heading = format!(
+        "Deleted but still open: {}{missed}. Freed when the process closes it or restarts.",
+        human_bytes(sample.total())
+    );
+    let heading = Row::new([Cell::from(""), Cell::from(""), Cell::from(heading)])
+        .style(Style::default().fg(app.theme.dim));
+    let rows = sample.files.iter().map(|file| {
+        let more = match file.holders {
+            0 | 1 => String::new(),
+            n => format!(" +{}", n - 1),
+        };
+        let clean = |s: &str| s.replace(|c: char| c.is_control(), "?");
+        Row::new([
+            Cell::from(format!("{:>10}", human_bytes(file.bytes))),
+            Cell::from(format!("{} ({}){more}", clean(&file.process), file.pid)),
+            Cell::from(clean(&file.path)),
+        ])
+        .style(Style::default().fg(app.theme.text))
+    });
+    let widths = [Constraint::Length(10), Constraint::Length(28), Constraint::Min(10)];
+    f.render_widget(Table::new(std::iter::once(heading).chain(rows), widths), area);
 }
 
 pub fn draw(f: &mut Frame<'_>, area: Rect, app: &App) {
@@ -134,7 +182,15 @@ pub fn draw(f: &mut Frame<'_>, area: Rect, app: &App) {
     let is_quiet_disk =
         |a: &&crate::metrics::storage::StorageArray| a.kind == "smart" && !a.state.is_unhealthy();
     let (quiet, loud): (Vec<_>, Vec<_>) = app.snap.storage.iter().partition(is_quiet_disk);
-    let height = inner.height as usize;
+    // Where the panel has a screen to itself, or most of one.
+    let roomy = app.maximized == Some("disks") || app.cfg.layout == crate::ui::Layout::Io;
+    let below = (inner.height as usize).saturating_sub(loud.len() + app.snap.disks.len()) as u16;
+    let deleted = if roomy && below >= 3 { deleted_height(app).min(below) } else { 0 };
+    if deleted > 0 {
+        let top = inner.y + inner.height - deleted;
+        draw_deleted(f, Rect { y: top + 1, height: deleted - 1, ..inner }, app);
+    }
+    let height = (inner.height - deleted) as usize;
     let arrays = loud.len().min(height);
     let shown = (height - arrays).min(app.snap.disks.len());
     let spare = (height - arrays - shown).min(quiet.len());
@@ -172,7 +228,12 @@ pub fn draw(f: &mut Frame<'_>, area: Rect, app: &App) {
             )))
             .ratio(ratio)
             .label(Span::styled(
-                disk_label_with_eta(d, mount_width, app.fill_eta(&d.mount, d.total, d.used)),
+                disk_label_with(
+                    d,
+                    mount_width,
+                    app.fill_eta(&d.mount, d.total, d.used),
+                    app.snap.deleted.as_ref().and_then(|s| s.notable(&d.mount, d.total)),
+                ),
                 Style::default().fg(app.theme.title),
             ));
         f.render_widget(gauge, *slot);
@@ -193,7 +254,7 @@ mod tests {
             used: 9_000_000_000,
             ..Default::default()
         };
-        let label = disk_label_with_eta(&d, 18, Some(3600));
+        let label = disk_label_with(&d, 18, Some(3600), None);
         assert!(label.contains("full in"), "{label}");
         assert!(label.contains("01:00:00") || label.contains("1h"), "{label}");
     }
@@ -203,9 +264,9 @@ mod tests {
     #[test]
     fn a_disk_that_is_not_filling_soon_says_nothing_about_it() {
         let d = DiskRow { mount: "/".into(), total: 100, used: 1, ..Default::default() };
-        assert!(!disk_label_with_eta(&d, 18, None).contains("full in"));
-        assert!(!disk_label_with_eta(&d, 18, Some(FILL_HORIZON + 1)).contains("full in"));
-        assert!(disk_label_with_eta(&d, 18, Some(FILL_HORIZON)).contains("full in"));
+        assert!(!disk_label_with(&d, 18, None, None).contains("full in"));
+        assert!(!disk_label_with(&d, 18, Some(FILL_HORIZON + 1), None).contains("full in"));
+        assert!(disk_label_with(&d, 18, Some(FILL_HORIZON), None).contains("full in"));
     }
 
     #[test]

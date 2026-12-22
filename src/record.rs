@@ -7,17 +7,22 @@
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::frame::{self, Line};
+use crate::gzip::{self, RecordingReader};
 use crate::metrics::{MetricSource, Snapshot};
 
-/// Appends snapshots to a JSONL file.
+/// Appends snapshots to a JSONL file, gzipped if its name ends in `.gz`.
 pub struct Recorder {
     path: PathBuf,
-    writer: BufWriter<File>,
+    file: File,
+    compress: bool,
+    /// Bytes of whole frames written, which is where a failed write is undone
+    /// to.
+    good: u64,
     frames: usize,
     limits: Limits,
 }
@@ -32,7 +37,9 @@ impl Recorder {
         let file = OpenOptions::new().create(true).write(true).truncate(true).open(path)?;
         Ok(Recorder {
             path: path.to_path_buf(),
-            writer: BufWriter::new(file),
+            file,
+            compress: gzip::is_gzip_path(path),
+            good: 0,
             frames: 0,
             limits: Limits::default(),
         })
@@ -52,7 +59,7 @@ impl Recorder {
         self
     }
 
-    /// Write one frame. Flushed immediately so a recording survives a kill.
+    /// Write one frame, whole, so a recording survives a kill.
     pub fn write(&mut self, snap: &Snapshot) -> std::io::Result<()> {
         let trimmed = prepare_frame(snap, self.limits);
         self.write_trimmed(&trimmed)
@@ -66,9 +73,19 @@ impl Recorder {
     }
 
     fn write_line(&mut self, line: &str) -> std::io::Result<()> {
-        self.writer.write_all(line.as_bytes())?;
-        self.writer.write_all(b"\n")?;
-        self.writer.flush()?;
+        let bytes = match self.compress {
+            true => gzip::member(line)?,
+            false => [line.as_bytes(), b"\n"].concat(),
+        };
+        if let Err(e) = self.file.write_all(&bytes) {
+            // A disk that filled half way through a frame may have room again
+            // for the next one, and half a gzip member would hide every frame
+            // after it. Best effort: a pipe cannot be cut back.
+            let _ = self.file.set_len(self.good);
+            let _ = self.file.seek(SeekFrom::Start(self.good));
+            return Err(e);
+        }
+        self.good += bytes.len() as u64;
         self.frames += 1;
         Ok(())
     }
@@ -231,7 +248,10 @@ impl Recordings {
         // Both destinations use the same config. Share the expensive part
         // while keeping write failures and recovery independent.
         let shared = match (&self.plain, &self.rotating) {
-            (Some(plain), Some(rotating)) if plain.limits == rotating.limits => {
+            (Some(plain), Some(rotating))
+                if plain.limits
+                    == Limits { compress: plain.limits.compress, ..rotating.limits } =>
+            {
                 serde_json::to_string(&prepare_frame(snap, plain.limits)).ok()
             }
             _ => None,
@@ -299,11 +319,21 @@ pub struct Limits {
     pub omit_paths: bool,
     pub max_cmd_len: usize,
     pub redact_commands: bool,
+    /// Gzip the files crabmon names itself: rotating segments and flight
+    /// dumps. A `Recorder` given a path goes by the path. Off in this type's
+    /// default, on in `[record]`'s, which is what every run uses.
+    pub compress: bool,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { top_n: 100, omit_paths: false, max_cmd_len: 200, redact_commands: true }
+        Self {
+            top_n: 100,
+            omit_paths: false,
+            max_cmd_len: 200,
+            redact_commands: true,
+            compress: false,
+        }
     }
 }
 
@@ -342,6 +372,14 @@ pub fn segment_name(at_unix: u64) -> String {
     format!("crabmon-{at_unix}.jsonl")
 }
 
+/// A recording's name, as compression spells it.
+fn compressed_name(name: String, compress: bool) -> String {
+    match compress {
+        true => name + ".gz",
+        false => name,
+    }
+}
+
 /// `run.jsonl` for one host, `run-web-1.jsonl` for another.
 ///
 /// The suffix goes before the extension rather than after it so the file is
@@ -350,6 +388,15 @@ pub fn per_host_path(path: &Path, label: &str) -> PathBuf {
     let label = sanitise_label(label);
     if label.is_empty() {
         return path.to_path_buf();
+    }
+    // `run.jsonl.gz` has two extensions, and the host goes before both.
+    if let (true, Some(inner), Some(gz)) =
+        (gzip::is_gzip_path(path), path.file_stem(), path.extension())
+    {
+        let mut name = per_host_path(Path::new(inner), &label).into_os_string();
+        name.push(".");
+        name.push(gz);
+        return path.with_file_name(name);
     }
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let name = match path.extension() {
@@ -404,8 +451,10 @@ pub fn sanitise_label(label: &str) -> String {
 }
 
 /// Whether a filename is one of ours, so rotation deletes its own files and
-/// nothing else in the directory.
+/// nothing else in the directory. Compressed or not, so switching
+/// `[record] compress` leaves no segments behind that nothing will delete.
 pub fn is_segment_name(name: &str) -> bool {
+    let name = name.strip_suffix(".gz").unwrap_or(name);
     name.strip_prefix("crabmon-")
         .and_then(|rest| rest.strip_suffix(".jsonl"))
         .is_some_and(|stamp| !stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit()))
@@ -458,10 +507,12 @@ impl RotatingRecorder {
         // A second segment inside the same second would otherwise reopen and
         // truncate the one just written.
         let mut stamp = at_unix;
-        while self.segments.iter().any(|p| p.file_name() == Some(segment_name(stamp).as_ref())) {
+        let taken =
+            |stamp| [false, true].map(|gz| self.dir.join(compressed_name(segment_name(stamp), gz)));
+        while taken(stamp).iter().any(|p| self.segments.contains(p)) {
             stamp += 1;
         }
-        let path = self.dir.join(segment_name(stamp));
+        let path = self.dir.join(compressed_name(segment_name(stamp), self.limits.compress));
         self.current = Some(Recorder::create(&path)?.with_limits(
             self.limits.top_n,
             self.limits.omit_paths,
@@ -595,7 +646,7 @@ impl FlightRecorder {
             dump.remaining = dump.remaining.max(self.post);
             return Ok(None);
         }
-        let path = self.dir.join(dump_name(reason, at_unix));
+        let path = self.dir.join(compressed_name(dump_name(reason, at_unix), self.limits.compress));
         let mut recorder = Recorder::create(&path)?.with_limits(
             self.limits.top_n,
             self.limits.omit_paths,
@@ -655,8 +706,8 @@ enum Frames {
     /// indexing them would cost more than holding them.
     Memory(Vec<Snapshot>),
     Indexed {
-        file: std::cell::RefCell<BufReader<File>>,
-        /// Byte offset and length of each frame's line.
+        file: std::cell::RefCell<RecordingReader>,
+        /// Offset and length of each frame's line, in the uncompressed text.
         lines: Vec<(u64, u32)>,
         /// The last frame parsed, kept so that drawing a frame several times
         /// — which the event loop does, several times a second — parses it
@@ -683,10 +734,7 @@ impl Frames {
                     return Some(snap.clone());
                 }
                 let (offset, len) = *lines.get(index)?;
-                let mut reader = file.borrow_mut();
-                reader.seek(SeekFrom::Start(offset)).ok()?;
-                let mut buf = vec![0u8; len as usize];
-                reader.read_exact(&mut buf).ok()?;
+                let buf = file.borrow_mut().read_at(offset, len as usize).ok()?;
                 let snap = serde_json::from_slice::<Snapshot>(&buf).ok()?;
                 *cached.borrow_mut() = Some((index, snap.clone()));
                 Some(snap)
@@ -699,6 +747,10 @@ impl Frames {
 /// indexing machinery only pays for itself on a capture big enough to care
 /// about, and holding a small one outright keeps scrubbing instant.
 pub const INDEX_ABOVE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The same line for a compressed recording, which holds about eight times
+/// its own size.
+pub const INDEX_ABOVE_GZIP_BYTES: u64 = INDEX_ABOVE_BYTES / 8;
 
 pub struct ReplaySource {
     frames: Frames,
@@ -718,11 +770,14 @@ pub struct ReplaySource {
 /// Reduce a snapshot to what is worth keeping in a recording: the busiest
 /// processes, optionally without their paths.
 pub fn trim_frame(snap: &Snapshot, top_n: usize, omit_paths: bool, max_cmd_len: usize) -> Snapshot {
-    prepare_frame(snap, Limits { top_n, omit_paths, max_cmd_len, redact_commands: false })
+    prepare_frame(
+        snap,
+        Limits { top_n, omit_paths, max_cmd_len, redact_commands: false, compress: false },
+    )
 }
 
 fn prepare_frame(snap: &Snapshot, limits: Limits) -> Snapshot {
-    let Limits { top_n, omit_paths, max_cmd_len, redact_commands } = limits;
+    let Limits { top_n, omit_paths, max_cmd_len, redact_commands, compress: _ } = limits;
     let mut out = if top_n > 0 && snap.procs.len() > top_n {
         // Prefer processes over threads. The original index preserves the
         // stable tie order even when selecting only the busiest prefix.
@@ -756,6 +811,11 @@ fn prepare_frame(snap: &Snapshot, limits: Limits) -> Snapshot {
         }
     }
     out
+}
+
+fn recording_lines(file: File, limit: usize) -> Result<RecordingLines<RecordingReader>, String> {
+    let reader = RecordingReader::new(file).map_err(|e| e.to_string())?;
+    Ok(RecordingLines::new(reader, limit))
 }
 
 /// Keep replay, timeline and diff aligned when a line exceeds the byte budget.
@@ -815,9 +875,10 @@ impl<R: BufRead> RecordingLines<R> {
 /// constant frame space without building an index or running replay rules.
 pub(crate) fn inspect_recording(path: &Path, limit: usize) -> Result<(u64, u64), String> {
     let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut lines = RecordingLines::new(BufReader::new(file), limit);
+    let named = |e| format!("{}: {e}", path.display());
+    let mut lines = recording_lines(file, limit).map_err(named)?;
     let mut frames = 0;
-    while let Some((offset, line)) = lines.next()? {
+    while let Some((offset, line)) = lines.next().map_err(named)? {
         serde_json::from_slice::<Snapshot>(line)
             .map_err(|e| format!("{} at byte {offset}: {e}", path.display()))?;
         frames += 1;
@@ -829,7 +890,7 @@ pub(crate) fn inspect_recording(path: &Path, limit: usize) -> Result<(u64, u64),
 /// single export begins with an incomplete first line and gets one budget
 /// for the entire document.
 pub(crate) fn read_ends(file: File, limit: usize) -> Result<(Snapshot, Snapshot, usize), String> {
-    let mut lines = RecordingLines::new(BufReader::new(file), limit);
+    let mut lines = recording_lines(file, limit)?;
     let mut first: Option<Snapshot> = None;
     let mut last = None;
     let mut tail_error = None;
@@ -870,10 +931,15 @@ pub(crate) fn read_ends(file: File, limit: usize) -> Result<(Snapshot, Snapshot,
 }
 
 /// Index offsets without parsing JSON or retaining discarded lines.
-fn index_lines(reader: &mut RecordingLines<impl BufRead>) -> Result<Vec<(u64, u32)>, String> {
+fn index_lines(reader: &mut RecordingLines<RecordingReader>) -> Result<Vec<(u64, u32)>, String> {
     let mut lines = Vec::new();
     while let Some((offset, line)) = reader.next()? {
         lines.push((offset, line.len() as u32));
+    }
+    // A compressed recording says when its last frame was cut short, so that
+    // one is dropped here rather than replayed as a blank.
+    if let Some(cut) = reader.reader.cut_at() {
+        lines.pop_if(|(offset, len)| *offset + u64::from(*len) == cut);
     }
     if lines.is_empty() {
         return Err(reader.empty_error());
@@ -1016,13 +1082,14 @@ pub fn for_each_frame(
     mut each: impl FnMut(Option<&Snapshot>),
 ) -> Result<(), String> {
     let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut reader = RecordingLines::new(BufReader::new(file), limit);
+    let named = |e| format!("{}: {e}", path.display());
+    let mut reader = recording_lines(file, limit).map_err(named)?;
     // A line that does not parse is held back until another follows it: the
     // last line of a recording killed mid-write is not a frame at all, and
     // `ReplaySource` drops it, so counting it would put every time one
     // position out.
     let mut unparsed = 0usize;
-    while let Some((_, line)) = reader.next()? {
+    while let Some((_, line)) = reader.next().map_err(named)? {
         match serde_json::from_slice::<Snapshot>(line) {
             Ok(snap) => {
                 for _ in 0..std::mem::take(&mut unparsed) {
@@ -1128,8 +1195,12 @@ impl ReplaySource {
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
         let label = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
 
-        let mut reader = RecordingLines::new(BufReader::new(file), limit);
-        let frames = if size > INDEX_ABOVE_BYTES {
+        let mut reader = recording_lines(file, limit)?;
+        let index_above = match reader.reader.is_gzip() {
+            true => INDEX_ABOVE_GZIP_BYTES,
+            false => INDEX_ABOVE_BYTES,
+        };
+        let frames = if size > index_above {
             Frames::Indexed {
                 lines: index_lines(&mut reader)?,
                 file: std::cell::RefCell::new(reader.reader),
@@ -2156,10 +2227,15 @@ mod redaction_tests {
         assert!(both.write(&snap).is_empty());
         let written = std::fs::read_to_string(plain).unwrap();
         assert!(!written.contains("hunter2"));
-        assert_eq!(
-            written,
-            std::fs::read_to_string(&both.rotating.unwrap().segments()[0]).unwrap()
-        );
+        // The rotating copy is compressed unless told otherwise, and is the
+        // same text for having been serialised once and shared.
+        let mut text = String::new();
+        RecordingReader::new(File::open(&both.segments()[0]).unwrap())
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert!(both.segments()[0].to_string_lossy().ends_with(".jsonl.gz"));
+        assert_eq!(written, text);
         // A secret cut in half by the length budget must never be persisted.
         let path = dir.join("short.jsonl");
         let mut rec = Recorder::create(&path).unwrap().with_limits(0, false, 23);
@@ -2196,5 +2272,171 @@ mod bounded_tests {
         let err = ReplaySource::open_with_limit(&path, 2).err().unwrap();
         assert!(err.contains("max_frame_bytes"));
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod gzip_tests {
+    use super::*;
+    use crate::metrics::ProcRow;
+
+    fn dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("crabmon-gz-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Frames of `width` barely compressible bytes, so that a file big enough
+    /// to be indexed does not take a gigabyte of JSON.
+    fn frame(n: u64, width: usize) -> Snapshot {
+        let mut x = n.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut cmd = String::with_capacity(width);
+        while cmd.len() < width {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            cmd.push_str(&format!("{x:016x}"));
+        }
+        Snapshot {
+            taken_at_unix: 1000 + n,
+            procs: vec![ProcRow { pid: n as u32, cmd, ..Default::default() }],
+            ..Default::default()
+        }
+    }
+
+    fn write(path: &Path, frames: u64, width: usize) {
+        let mut rec = Recorder::create(path).unwrap().with_limits(0, false, 0);
+        for n in 0..frames {
+            rec.write(&frame(n, width)).unwrap();
+        }
+    }
+
+    fn at(src: &mut ReplaySource, n: usize) -> u64 {
+        src.seek(n);
+        src.peek().unwrap().taken_at_unix
+    }
+
+    fn check_every_reader(path: &Path, frames: u64, indexed: bool) {
+        let mut src = ReplaySource::open(path).unwrap();
+        assert_eq!((src.len() as u64, src.is_indexed()), (frames, indexed));
+        // Forward, backward, and jumping about.
+        let n = frames as usize;
+        for i in (0..n).chain((0..n).rev()).chain((0..n).map(|i| i * 7 % n)) {
+            assert_eq!(at(&mut src, i), 1000 + i as u64);
+        }
+        let times: Vec<u64> = (1000..1000 + frames).collect();
+        assert_eq!(scan_timeline(path, vec![]).unwrap().at_unix, times);
+        let (first, last, _) =
+            read_ends(File::open(path).unwrap(), frame::DEFAULT_MAX_FRAME_BYTES).unwrap();
+        assert_eq!((first.taken_at_unix, last.taken_at_unix), (1000, 999 + frames));
+    }
+
+    #[test]
+    fn a_gz_name_is_written_compressed_and_every_reader_takes_it() {
+        let dir = dir("read");
+        let (plain, small) = (dir.join("a.jsonl"), dir.join("a.jsonl.gz"));
+        write(&plain, 20, 100);
+        write(&small, 20, 100);
+        // The same text, as any gzip reads it.
+        let mut text = String::new();
+        flate2::read::MultiGzDecoder::new(File::open(&small).unwrap())
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, std::fs::read_to_string(&plain).unwrap());
+        assert!(small.metadata().unwrap().len() < plain.metadata().unwrap().len());
+        check_every_reader(&small, 20, false);
+        assert_eq!(inspect_recording(&small, 1 << 20).unwrap(), (20, 0));
+
+        let big = dir.join("big.jsonl.gz");
+        write(&big, 40, 80_000);
+        check_every_reader(&big, 40, true);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What `gzip run.jsonl` leaves: one member for the whole recording, and
+    /// here a name that does not say so.
+    #[test]
+    fn a_recording_compressed_afterwards_replays_whatever_it_is_called() {
+        let dir = dir("whole");
+        let (plain, whole) = (dir.join("a.jsonl"), dir.join("renamed.jsonl"));
+        write(&plain, 40, 80_000);
+        let mut out =
+            flate2::write::GzEncoder::new(File::create(&whole).unwrap(), Default::default());
+        out.write_all(&std::fs::read(&plain).unwrap()).unwrap();
+        out.finish().unwrap();
+        check_every_reader(&whole, 40, true);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_recorder_killed_mid_write_costs_only_the_frame_it_was_writing() {
+        let dir = dir("cut");
+        for width in [100, 80_000] {
+            let path = dir.join("cut.jsonl.gz");
+            write(&path, 39, width);
+            let whole = std::fs::read(&path).unwrap();
+            let last = gzip::member(&serde_json::to_string(&frame(39, width)).unwrap()).unwrap();
+            // In the header, just into the data, and most of the way through.
+            for cut in [1, 5, 12, last.len() / 2, last.len() - 12] {
+                std::fs::write(&path, [&whole[..], &last[..cut]].concat()).unwrap();
+                check_every_reader(&path, 39, width > 1000);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn damage_in_the_middle_is_an_error_that_names_the_file() {
+        let dir = dir("bad");
+        let path = dir.join("bad.jsonl.gz");
+        write(&path, 5, 2000);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle..middle + 40].fill(0xff);
+        std::fs::write(&path, bytes).unwrap();
+        let errors = [
+            ReplaySource::open(&path).err().unwrap(),
+            scan_timeline(&path, vec![]).unwrap_err(),
+            inspect_recording(&path, 1 << 20).unwrap_err(),
+        ];
+        for e in errors {
+            assert!(e.contains("bad.jsonl.gz"), "{e}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn segments_and_dumps_are_compressed_and_old_plain_segments_still_expire() {
+        let dir = dir("rotate");
+        let on = Limits { compress: true, ..Limits::default() };
+        let mut plain = RotatingRecorder::new(&dir, 1, 2, Limits::default()).unwrap();
+        plain.write(&frame(0, 10), 1000).unwrap();
+        plain.write(&frame(1, 10), 1001).unwrap();
+        let mut rec = RotatingRecorder::new(&dir, 1, 2, on).unwrap();
+        // The stamp of a segment already there, compressed or not, is taken.
+        rec.write(&frame(1, 10), 1001).unwrap();
+        rec.write(&frame(2, 10), 1002).unwrap();
+        let names: Vec<_> =
+            existing_segments(&dir).iter().map(|p| p.file_name().unwrap().to_owned()).collect();
+        assert_eq!(names, ["crabmon-1002.jsonl.gz", "crabmon-1003.jsonl.gz"]);
+        assert_eq!(ReplaySource::open(&rec.segments()[1]).unwrap().len(), 1);
+
+        let mut flight = FlightRecorder::new(&dir, 2, 0, on).unwrap();
+        flight.push(&frame(3, 10));
+        flight.push(&frame(4, 10));
+        let dump = flight.trigger("hot", 1700).unwrap().unwrap();
+        assert_eq!(dump, dir.join("crabmon-hot-1700.jsonl.gz"));
+        assert_eq!(ReplaySource::open(&dump).unwrap().len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_host_goes_before_both_extensions() {
+        assert_eq!(
+            per_host_path(Path::new("/var/log/run.jsonl.gz"), "web-1"),
+            Path::new("/var/log/run-web-1.jsonl.gz")
+        );
+        assert_eq!(per_host_path(Path::new("run.gz"), "a@b"), Path::new("run-a-b.gz"));
     }
 }

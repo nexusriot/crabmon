@@ -309,6 +309,9 @@ pub struct Supervisor {
     label: String,
     /// Each rule active at the last observation, and whether it was silenced.
     said: Vec<(String, bool)>,
+    /// The timeline the interface shows, kept here only to be logged: a
+    /// headless crabmon is the one that was running overnight.
+    events: Option<crate::events::Timeline>,
 }
 
 impl Supervisor {
@@ -334,6 +337,29 @@ impl Supervisor {
             started: Instant::now(),
             label: String::new(),
             said: Vec::new(),
+            events: None,
+        }
+    }
+
+    /// Log events as the interface does, for `E` and `--events` to show.
+    /// After `for_host`, which names the machine they are about.
+    pub fn with_event_log(mut self, cfg: &Config) -> Supervisor {
+        let host = match self.label.is_empty() {
+            true => crate::eventlog::local_host(),
+            false => self.label.clone(),
+        };
+        self.events = crate::eventlog::EventLog::configured(&cfg.events, &host).map(|log| {
+            let mut timeline = crate::events::Timeline::default();
+            timeline.open_log(log, &[]);
+            timeline
+        });
+        self
+    }
+
+    /// Whether the host is answering, for one watched over SSH.
+    pub fn host_live(&mut self, live: bool, at_unix: u64) {
+        if let Some(events) = &mut self.events {
+            events.host_live("", live, None, at_unix);
         }
     }
 
@@ -378,6 +404,10 @@ impl Supervisor {
             }
         }
         obs.changes = self.changes(&obs.active);
+        if let Some(events) = &mut self.events {
+            events.observe("", snap);
+            events.alerts("", &self.alerts);
+        }
         obs
     }
 
@@ -729,10 +759,10 @@ mod tests {
             .unwrap()
             .flatten()
             .map(|e| e.path())
-            .find(|p| p.extension().is_some_and(|e| e == "jsonl"))
+            .find(|p| p.extension().is_some_and(|e| e == "gz"))
             .expect("a dump");
-        let frames = crate::record::parse_jsonl(&std::fs::read_to_string(&dump).unwrap()).unwrap();
-        let peak = frames.last().expect("frames").cpu.per_core[0];
+        let (_, last) = crate::diff::load_ends(&dump).unwrap();
+        let peak = last.cpu.per_core[0];
         assert_eq!(peak, 95.0, "the recording stops before the frame that caused it");
 
         let _ = std::fs::remove_dir_all(&dir);

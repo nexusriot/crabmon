@@ -182,6 +182,9 @@ pub struct SysinfoSource {
     read_wait: bool,
     /// Every exit, from the kernel; see `exits`. Off until `with_exits`.
     exits: super::exits::ExitReader,
+    deleted: Option<super::deleted::DeletedWatcher>,
+    clock: super::clock::ClockReader,
+    numa: super::numa::NumaReader,
     /// Whether the kernel's block-IO delay accounting is on, checked again
     /// at every relist so `sysctl kernel.task_delayacct=1` takes effect.
     delayacct: bool,
@@ -434,6 +437,9 @@ impl SysinfoSource {
             prev_majflt: HashMap::new(),
             read_wait: false,
             exits: super::exits::ExitReader::off("[procs] exits is off"),
+            deleted: None,
+            clock: Default::default(),
+            numa: Default::default(),
             delayacct: super::waits::delayacct_on(),
             clock_ticks: super::waits::clock_ticks(),
             waits: super::waits::WaitTracker::default(),
@@ -469,6 +475,21 @@ impl SysinfoSource {
     /// Read SMART on a thread of its own; see `[smart]`.
     pub fn with_smart(mut self, settings: Option<smart::SmartSettings>) -> SysinfoSource {
         self.smart = settings.map(smart::SmartWatcher::spawn);
+        self
+    }
+
+    /// Look for deleted files still holding disk space; see `[deleted]`.
+    #[cfg(target_os = "linux")]
+    pub fn with_deleted(
+        mut self,
+        settings: Option<super::deleted::DeletedSettings>,
+    ) -> SysinfoSource {
+        self.deleted = settings.map(super::deleted::DeletedWatcher::spawn);
+        self
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn with_deleted(self, _settings: Option<super::deleted::DeletedSettings>) -> SysinfoSource {
         self
     }
 
@@ -1204,6 +1225,21 @@ impl MetricSource for SysinfoSource {
             None => None,
         };
         let start = self.start_timer();
+        let daemon = procs.iter().find_map(|p| super::clock::daemon_named(&p.name));
+        let clock = self.clock.sample(daemon);
+        self.observe("clock", start, clock.is_some());
+        // By number, not by place: an offline CPU leaves a gap.
+        let by_number: Vec<(u32, f32)> = self
+            .sys
+            .cpus()
+            .iter()
+            .filter_map(|c| Some((c.name().strip_prefix("cpu")?.parse().ok()?, c.usage())))
+            .collect();
+        let numa = self.numa.sample(&by_number, secs);
+        let start = self.start_timer();
+        let deleted = self.deleted.as_ref().and_then(|w| w.latest());
+        self.observe("deleted", start, deleted.is_some());
+        let start = self.start_timer();
         let nets = self.collect_nets(secs);
         self.observe("interfaces", start, self.networks.is_some());
         let start = self.start_timer();
@@ -1244,6 +1280,9 @@ impl MetricSource for SysinfoSource {
             churn,
             exits,
             exits_unavailable,
+            deleted,
+            clock,
+            numa,
             notes,
             taken_at_unix: now_unix(),
         };

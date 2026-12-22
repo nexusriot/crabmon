@@ -527,7 +527,13 @@ fn gitignore_covers_the_files_crabmon_writes_into_the_working_directory() {
     }
 
     // Recordings and rotating segments, wherever they are written.
-    for name in ["run.jsonl", "recordings/slowdown.jsonl", "crabmon-1788297407.jsonl"] {
+    for name in [
+        "run.jsonl",
+        "run.jsonl.gz",
+        "recordings/slowdown.jsonl",
+        "crabmon-1788297407.jsonl",
+        "crabmon-1788297407.jsonl.gz",
+    ] {
         if git_ignores(name) == Some(false) {
             panic!("a recording ({name}) would be committed");
         }

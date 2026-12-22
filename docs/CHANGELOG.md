@@ -13,6 +13,48 @@ run on.
 
 ### Added
 
+- **Space held by deleted files.** What makes `df` and `du` disagree: files
+  deleted while a process still has them open or mapped. The disk gauge says how
+  much, the IO layout and the maximised Disks panel list the files and who holds
+  them, `deleted:/var>5G` alerts and `crabmon_deleted_open_bytes{mount}` exports
+  it. A container's files are charged to the disk they are really on.
+  `[deleted]` sets how often, or turns it off. Linux.
+- **Clock health.** `clock unsynced` in the header when nothing is keeping the
+  clock; `clock`, `clock:error` and `clock:offset` rules; events when
+  synchronisation is lost or found and when the clock is set; three
+  `crabmon_clock_*` metrics and a `--doctor` check. Linux.
+- **NUMA nodes.** Memory, CPU and allocations spilled elsewhere, per node, in
+  the CPU layout and the maximised memory panel, with `numa` rules and
+  `crabmon_numa_*` metrics. Shown only where there is more than one node.
+- **What a process is burning CPU on.** `p` in the detail pane, or
+  `crabmon --profile PID`, samples a process for five seconds and lists the
+  functions its CPU time went to, native and kernel, with C++ and Rust names
+  as they were written. It attaches to nothing and never stops the process.
+  Names come from the program's own symbols, a distribution's debug files, or
+  the `/tmp/perf-PID.map` a JIT writes. Linux; root, or
+  `kernel.perf_event_paranoid` at 2 or less for your own processes.
+  `--doctor`'s `cpu-profile` says which applies.
+- **Where memory went.** The maximised memory panel (`M`) splits all of RAM
+  into parts that add up: processes, cache, shared, reclaimable and
+  unreclaimable slab, page tables, kernel stacks, vmalloc, huge pages, zram and
+  zswap, and what the kernel gave out and never counted, which is usually a
+  driver. `mem:slab>20`, `mem:pagetables`, `mem:hugepages` and `mem:kernel`
+  alert on the share, `trend:slab>200M/1h` on a leak, and
+  `crabmon_memory_breakdown_bytes{kind}` exports it. Linux.
+- **Events that survive a restart.** The `E` timeline is kept in
+  `~/.local/state/crabmon/events.jsonl` and is there at the next start.
+  `--serve --alerts` and `--stream --alerts` write to it too, and
+  `crabmon --events --since 2h` prints it, as text or JSON. Trouble that
+  outlasts a restart is listed once, and a unit or array that recovered while
+  crabmon was not running is said to have. `[events]` turns it off, moves it or
+  bounds it (1 MiB, one older file kept).
+- **Compressed recordings.** `--record run.jsonl.gz` writes gzip, about an
+  eighth of the size. Rotating segments and flight dumps are compressed by
+  default; see Changed. `--replay`, `--diff`, `--report`
+  and `--doctor` read compressed and plain recordings alike, by content rather
+  than name. Each frame is its own gzip member, so a recording still survives a
+  kill and still seeks without reading what came before; `zcat` gives back the
+  JSON Lines.
 - **Short-lived processes (`X`).** Every process that exited in the last
   minute, counted, and the fifteen commands that exited most: how many, how many lived under a second, how many
   failed and how (`exit 1`, `SIGSEGV`), their CPU time and lifetime, and the
@@ -157,6 +199,10 @@ run on.
 
 ### Changed
 
+- **Rotating segments and flight dumps are gzipped**, and named `.jsonl.gz`.
+  A script that globs `*.jsonl` or reads them as text needs `*.jsonl.gz` and
+  `zcat`, or `[record] compress = false` for the old files. Plain segments from
+  before the upgrade still replay and still count towards `rotate_keep`.
 - **The interface makes 72% fewer system calls per sample and uses half
   the CPU; `--stream` 35% fewer and 10% less CPU.** Measured on a 1-CPU host
   with ~190 processes and ~390 threads, over steady samples
@@ -192,6 +238,11 @@ run on.
 
 ### Fixed
 
+- A FIFO where the action log or the events log should be no longer holds
+  crabmon up for ever; it is treated as a log that cannot be written.
+- **A recording that hit a full disk kept half a frame.** When space came back
+  the next frame was written straight after it, losing both. A failed write is
+  now undone to the last whole frame.
 - **The interface could outlive its terminal, spinning at a third of a
   core.** Found on a real host, where four had piled up. It relied on the
   kernel's SIGHUP, which goes to the session leader and the foreground

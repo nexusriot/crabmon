@@ -218,7 +218,11 @@ pub fn run(cfg: &crate::config::Config, path: &Path) -> Report {
         Check::timed(interrupts),
         Check::timed(conntrack),
         Check::timed(kernel_stacks),
+        Check::timed(cpu_profile),
         Check::timed(|| process_exits(cfg)),
+        Check::timed(|| deleted_files(cfg)),
+        Check::timed(clock),
+        Check::timed(numa),
         Check::timed(|| config_file(cfg, path).with_required(true)),
         Check::timed(|| alert_rules(cfg).with_required(true)),
         Check::timed(|| notifications(cfg).with_required(!cfg.notify.is_empty())),
@@ -799,6 +803,86 @@ fn kernel_stacks() -> Check {
     .with_remedy("run as root (CAP_SYS_ADMIN) to see where a stuck process sits in the kernel")
 }
 
+#[cfg(target_os = "linux")]
+fn deleted_files(cfg: &crate::config::Config) -> Check {
+    if !cfg.deleted.enabled {
+        return Check::new("deleted-files", Status::Unavailable, "[deleted] enabled is off");
+    }
+    let found = crate::metrics::deleted::scan();
+    let detail = format!(
+        "{} deleted files still in use hold {}",
+        found.mounts.iter().map(|m| m.files).sum::<usize>(),
+        crate::format::human_bytes(found.total())
+    );
+    match found.unreadable {
+        0 => Check::new("deleted-files", Status::Ok, detail),
+        n => Check::new(
+            "deleted-files",
+            Status::Limited,
+            format!("{detail}, not counting {n} processes that could not be read"),
+        )
+        .with_remedy("run as root to look at every process"),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn deleted_files(_cfg: &crate::config::Config) -> Check {
+    Check::new("deleted-files", Status::Unavailable, "finding deleted files needs Linux")
+}
+
+fn clock() -> Check {
+    use crate::metrics::clock::{ClockReader, daemon_named};
+    let daemon = std::fs::read_dir("/proc").into_iter().flatten().flatten().find_map(|e| {
+        daemon_named(std::fs::read_to_string(e.path().join("comm")).ok()?.trim_end())
+    });
+    match ClockReader::default().sample(daemon) {
+        None => Check::new("clock", Status::Unavailable, "the kernel does not report on its clock"),
+        Some(c) => match c.trouble() {
+            Some(why) => Check::new("clock", Status::Limited, why)
+                .with_remedy("start a time daemon, such as systemd-timesyncd or chrony"),
+            None => Check::new(
+                "clock",
+                Status::Ok,
+                format!(
+                    "synchronized{}, wrong by at most {:.3} s",
+                    daemon.map(|d| format!(" by {d}")).unwrap_or_default(),
+                    c.max_error_secs
+                ),
+            ),
+        },
+    }
+}
+
+fn numa() -> Check {
+    match crate::metrics::numa::NumaReader::default().sample(&[], 0.0).len() {
+        0 => Check::new("numa", Status::Ok, "one node; there is nothing to break down"),
+        n => Check::new("numa", Status::Ok, format!("{n} nodes, each with its memory and CPU use")),
+    }
+}
+
+/// `p` in the detail pane and `--profile`.
+#[cfg(target_os = "linux")]
+fn cpu_profile() -> Check {
+    match crate::profile::probe() {
+        Ok(true) => {
+            Check::new("cpu-profile", Status::Ok, "processes can be sampled, kernel time included")
+        }
+        Ok(false) => Check::new(
+            "cpu-profile",
+            Status::Limited,
+            "your own processes can be sampled, without their time in the kernel",
+        )
+        .with_remedy("run as root to profile any process, kernel functions included"),
+        Err(why) => Check::new("cpu-profile", Status::Unavailable, why)
+            .with_remedy("run as root to see which functions a busy process is in"),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cpu_profile() -> Check {
+    Check::new("cpu-profile", Status::Unavailable, "profiling needs Linux")
+}
+
 fn config_file(cfg: &crate::config::Config, path: &Path) -> Check {
     if !path.exists() {
         return Check::new(
@@ -845,7 +929,24 @@ fn alert_rules(cfg: &crate::config::Config) -> Check {
     let mounts = measured_mounts();
     for rule in &cfg.alerts {
         let needs = match rule.kind {
-            AlertKind::Disk | AlertKind::FillIn
+            AlertKind::Deleted if !cfg.deleted.enabled => Some("[deleted] enabled is off"),
+            AlertKind::Deleted if !cfg!(target_os = "linux") => {
+                Some("finding deleted files needs Linux")
+            }
+            AlertKind::Clock
+                if crate::metrics::clock::ClockReader::default()
+                    .sample(None)
+                    .is_none_or(|c| c.get(rule.target.trim()).is_none()) =>
+            {
+                Some("no such clock figure here")
+            }
+            AlertKind::Numa
+                if crate::metrics::numa::NumaReader::default().sample(&[], 0.0).is_empty()
+                    || crate::metrics::numa::split_target(rule.target.trim()).is_none() =>
+            {
+                Some("one NUMA node, or no such figure")
+            }
+            AlertKind::Disk | AlertKind::FillIn | AlertKind::Deleted
                 if !rule.target.is_empty() && !mounts.contains(&rule.target) =>
             {
                 Some("no measured filesystem is mounted there")
@@ -870,6 +971,12 @@ fn alert_rules(cfg: &crate::config::Config) -> Check {
                 if crate::metrics::storage::read().is_empty() && !cfg.smart.enabled =>
             {
                 Some("no md, ZFS or btrfs volumes, and [smart] is off")
+            }
+            AlertKind::Mem
+                if !rule.target.is_empty()
+                    && crate::metrics::meminfo::read().series(rule.target.trim(), 0).is_none() =>
+            {
+                Some("no such part of memory, or this kernel does not report it")
             }
             AlertKind::Unit if !cfg.units.enabled => Some("[units] enabled is off"),
             AlertKind::Unit if !cfg!(target_os = "linux") => Some("systemd needs Linux"),

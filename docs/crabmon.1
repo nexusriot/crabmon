@@ -98,7 +98,7 @@ from the table. \fBname\fR is always drawn last.
 .TP
 .B \-\-record " " \fIPATH\fR
 Record every sample to a JSON Lines file, replacing any file already at that
-path. See \fBRECORDINGS\fR. Works in every mode that samples on a loop: the
+path, gzipped if the name ends in \fB.gz\fR. See \fBRECORDINGS\fR. Works in every mode that samples on a loop: the
 interface, \fB\-\-stream\fR, \fB\-\-serve\fR and \fB\-\-watch\fR.
 \fB\-\-once\fR and \fB\-\-diff\fR refuse it, because a recording is a
 sequence and they take one sample. Under \fB\-\-serve \-\-remote\fR each
@@ -176,7 +176,7 @@ restarted, \fBcrabmon_systemd_unit_restarts_total\fR and
 Routes: \fB/\fR, \fB/metrics\fR, \fB/healthz\fR. With \fB\-\-remote\fR it
 exports a whole fleet instead, every series carrying \fBhost="..."\fR and each
 host evaluating the \fB[[alert]]\fR rules on its own; flight dumps are then
-named \fBcrabmon\-<host>\-<rule>\-<unix>.jsonl\fR. Combining it with
+named \fBcrabmon\-<host>\-<rule>\-<unix>.jsonl.gz\fR. Combining it with
 \fB\-\-replay\fR is an error: a recording has no \(lqnow\(rq to scrape.
 .PP
 A bare port binds to loopback; \fB:\fIPORT\fR binds to every interface. The
@@ -231,6 +231,23 @@ appended to \fI$XDG_STATE_HOME/crabmon/notes\fR, which a running crabmon
 at each sample, putting the note on the events timeline and into the
 recording. \fBN\fR does the same from the interface.
 .TP
+.B \-\-events
+Print the events timeline and exit, oldest first, times in UTC. It holds what
+the interface and any headless crabmon with \fB\-\-alerts\fR saw, in earlier
+runs as well as this one. With \fB\-\-format json\fR, one object per line; with
+\fB\-\-remote\fR, only those hosts.
+.TP
+.BI \-\-since " AGE"
+With \fB\-\-events\fR: only the last \fIAGE\fR of it, such as \fB90m\fR,
+\fB2h\fR or \fB1d\fR.
+.TP
+.BI \-\-profile " PID"
+Sample the process for five seconds, print the functions its CPU time went to,
+and exit. \fB\-\-format json\fR is available. Each figure is time in the
+function itself, not in what it called. Needs Linux, and root or a
+\fBkernel.perf_event_paranoid\fR of 2 or less for your own processes, in which
+case kernel functions are left out.
+.TP
 .B \-\-doctor
 Report what this machine will and will not let crabmon see \(em whether
 \fB/dev/kmsg\fR and the RAPL counters are readable, whether pressure stall
@@ -266,7 +283,11 @@ the same processes' disk rate in bytes per second, and
 names its figure and then, optionally, the unit: \fBunit:failed>=1\fR,
 \fBunit:restarts:api>=3\fR. The query keeps
 its own colons, so \fBtrend:io:user:postgres>10M\fR is the IO rate of
-everything that user runs.
+everything that user runs. A \fBmem\fR rule may name memory no process is
+charged with: \fBmem:slab>20\fR is unreclaimable kernel memory as a percentage
+of RAM, and \fBpagetables\fR, \fBhugepages\fR and \fBkernel\fR (all the kernel
+holds and cannot give back) are the others. \fBtrend:slab>200M/1h\fR is the
+growth of the same figure in bytes.
 .PP
 \fBtrend\fR, \fBfillin\fR, \fBoomkill\fR and \fBanomaly\fR measure over a window, the
 \fBover_secs\fR of an \fB[[alert]]\fR, given after the value as
@@ -311,6 +332,9 @@ the pane also says where a process is waiting in the kernel: its wait channel,
 the system call it is blocked in and the file behind that call's descriptor,
 and its kernel stack (which needs root), taken from a thread in \fBD\fR state
 when there is one.
+.TP
+.B p
+In the detail pane: profile the process, as \fB\-\-profile\fR does.
 .TP
 .B W
 Show the fleet table, or go back to the dashboard from it. Only meaningful
@@ -684,6 +708,11 @@ drops them, along with executable paths and working directories, entirely.
 .B redact_commands
 hides common credential arguments before truncation (default true), including
 plain, rotating and flight recordings and incident summaries.
+.B compress
+gzips rotating segments and flight dumps, about an eighth of the size
+(default true); when false they are plain and named \fB.jsonl\fR.
+\fB\-\-record\fR goes by the name it is given instead. Either kind of
+recording is read everywhere one is accepted, told apart by content.
 .PP
 .B flight
 turns on the flight recorder: that many frames of context are held in memory at
@@ -694,7 +723,7 @@ because the incident happened rather than because someone predicted it.
 Default 0, which switches it off.
 .B flight_dir
 is where dumps are written (empty means the working directory); each is named
-\fBcrabmon\-<rule>\-<unix>.jsonl\fR and replays like any other recording. At
+\fBcrabmon\-<rule>\-<unix>.jsonl.gz\fR and replays like any other recording. At
 the default 800 ms refresh, \fBflight = 750\fR is ten minutes and roughly
 40 MB of live memory. A rule that flaps extends the dump in progress rather
 than opening a file per refresh. Beside each dump crabmon writes
@@ -820,6 +849,13 @@ per-disk \fBcrabmon_smart_temperature_celsius\fR, \fBcrabmon_smart_power_on_hour
 \fBcrabmon_smart_media_errors\fR and \fBcrabmon_smart_passed\fR. When no
 disk can be read the reason is reported by \fB\-\-doctor\fR, which fails while
 \fB[smart]\fR is on, and as \fBsmart_unreadable\fR in JSON.
+.SS [deleted]
+.B enabled
+(default true) looks for deleted files that a process still has open or mapped,
+and the disk space they hold, every
+.B interval_secs
+seconds (default 60, at least 5) on a thread of its own. Without root only your
+own processes can be looked at.
 .SS [remote]
 .B stream
 holds one SSH session open and reads a stream of frames instead of starting a
@@ -855,6 +891,12 @@ default location under the platform state directory.
 bounds it: at that size the log is moved to \fIpath\fB.1\fR, replacing the
 previous one, and started again (default 1 MiB; 0 never rotates). The
 \fBL\fR viewer reads across both.
+.SS [events]
+.B persist
+keeps the events timeline across restarts (on by default); \fBpath\fR
+overrides the default, \fIevents.jsonl\fR beside the action log; and
+.B max_bytes
+bounds it as it does the action log.
 .SS [[filter_preset]]
 Each table binds a
 .B name
@@ -923,7 +965,19 @@ is one of
 .IR cpu ", " mem ", " swap ", " load ", " disk ", " temp ", " gpu ", " psi ", "
 .IR io ", " net ", " fd ", " proc ", " trend ", " fillin ", " cgroup ", "
 .IR kernel ", " cputime ", " vm ", " throttle ", " oomkill ", " tcp ", " storage ", "
-.IR unit ", " battery ", " soc ", " anomaly " or " exits .
+.IR unit ", " battery ", " soc ", " anomaly ", " exits ", " deleted ", "
+.IR clock " or " numa .
+.I deleted
+is the bytes of disk held by files that were deleted and are still in use, on
+the mount \fItarget\fR names or on all of them.
+.I clock
+is \fBunsynced\fR (1 while nothing keeps the clock, the default), \fBerror\fR
+(seconds it could be wrong by) or \fBoffset\fR (seconds of correction still to
+be made).
+.I numa
+is the worst node's \fBmem\fR (percent in use, the default), \fBcpu\fR
+(percent) or \fBspill\fR (bytes per second allocated on another node instead);
+\fBmem.1\fR is node 1. It is quiet on a machine with one node.
 .I exits
 is processes exiting per second over the last minute: \fItarget\fR is
 \fBall\fR (the default), \fBshort\fR (lived under a second) or \fBfailed\fR
@@ -1105,7 +1159,7 @@ set, crabmon holds that many recent frames in memory at all times and writes
 them out \(em plus
 .B flight_after
 further frames \(em whenever an alert fires. The result is an ordinary
-recording named \fBcrabmon\-<rule>\-<unix>.jsonl\fR, readable by
+recording named \fBcrabmon\-<rule>\-<unix>.jsonl.gz\fR, readable by
 .B \-\-replay
 and
 .BR \-\-diff .
@@ -1200,6 +1254,10 @@ The action log of signals, renices, affinity and IO-priority changes, and unit
 restarts and \fBreset\-failed\fRs, unless
 \fB[audit] path\fR says otherwise; moved to \fIactions.log.1\fR at
 \fB[audit] max_bytes\fR.
+.TP
+.I ~/.local/state/crabmon/events.jsonl
+The events timeline, unless \fB[events] path\fR says otherwise; moved to
+\fIevents.jsonl.1\fR at \fB[events] max_bytes\fR.
 .SH SEE ALSO
 .BR htop (1),
 .BR top (1),

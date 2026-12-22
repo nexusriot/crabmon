@@ -12,6 +12,10 @@ use crate::metrics::Snapshot;
 #[serde(rename_all = "lowercase")]
 pub enum AlertKind {
     Cpu,
+    /// Memory in use, in percent. `target` narrows it to memory no process
+    /// is charged with: `slab` (kernel objects that cannot be reclaimed),
+    /// `pagetables`, `hugepages` (the reserved pool) or `kernel` (everything
+    /// the kernel holds and cannot give back).
     Mem,
     Swap,
     Load,
@@ -35,7 +39,8 @@ pub enum AlertKind {
     /// Growth of a series over time rather than its level: "this process's
     /// RSS has risen by 200 MB in the last ten minutes".
     ///
-    /// `target` names the series — `mem` or `swap` for the machine — or a
+    /// `target` names the series — `mem`, `swap` or one of the `mem` kind's
+    /// targets, such as `slab`, for the machine — or a
     /// `query` selects processes and the worst grower among them is the one
     /// measured. `threshold` is in bytes and `over_secs` is the window.
     Trend,
@@ -151,12 +156,27 @@ pub enum AlertKind {
     /// `exits:failed>1` is a crash loop outside systemd, which no unit
     /// rule sees and no sampled table shows.
     Exits,
+    /// Bytes of disk held by files that were deleted and are still in use
+    /// (`[deleted]`). `target` is a mount point; empty is all of them.
+    ///
+    /// The space `df` counts and `du` cannot find. It comes back only when
+    /// the process holding the file closes it or restarts.
+    Deleted,
+    /// The machine's clock. `target` is `unsynced` (1 while nothing is
+    /// keeping it; the default), `error` (seconds it could be wrong by) or
+    /// `offset` (seconds of correction still to be made).
+    Clock,
+    /// The worst NUMA node. `target` is `mem` (percent of its memory in use;
+    /// the default), `cpu` (percent) or `spill` (bytes per second that had to
+    /// be allocated on another node), and `mem.1` names node 1. Quiet on a
+    /// machine with one node.
+    Numa,
 }
 
 /// Every kind a rule can be, so the docs can be checked against the code
 /// rather than against a hand-maintained list — the same reason `ALL_SORTS`
 /// and `ALL_GROUPINGS` exist.
-pub const ALL_ALERT_KINDS: [AlertKind; 27] = [
+pub const ALL_ALERT_KINDS: [AlertKind; 30] = [
     AlertKind::Cpu,
     AlertKind::Mem,
     AlertKind::Swap,
@@ -184,6 +204,9 @@ pub const ALL_ALERT_KINDS: [AlertKind; 27] = [
     AlertKind::Soc,
     AlertKind::Anomaly,
     AlertKind::Exits,
+    AlertKind::Deleted,
+    AlertKind::Clock,
+    AlertKind::Numa,
 ];
 
 impl AlertKind {
@@ -217,6 +240,9 @@ impl AlertKind {
             AlertKind::Soc => "soc",
             AlertKind::Anomaly => "anomaly",
             AlertKind::Exits => "exits",
+            AlertKind::Deleted => "deleted",
+            AlertKind::Clock => "clock",
+            AlertKind::Numa => "numa",
         }
     }
 }
@@ -1361,6 +1387,11 @@ impl TrendTracker {
         }
         self.machine.entry("mem").or_default().push(at, snap.mem.used, window);
         self.machine.entry("swap").or_default().push(at, snap.mem.swap_used, window);
+        for name in crate::metrics::meminfo::MEM_SERIES {
+            if let Some(bytes) = snap.mem.detail.series(name, snap.mem.total) {
+                self.machine.entry(name).or_default().push(at, bytes, window);
+            }
+        }
 
         // A handful of mounts, eight points each: cheap enough to keep
         // always, which is what lets the disks panel show an ETA without
@@ -1529,7 +1560,13 @@ fn measure(
     }
     let v = match rule.kind {
         AlertKind::Cpu => snap.cpu.avg(),
-        AlertKind::Mem => snap.mem.ratio() * 100.0,
+        AlertKind::Mem => match rule.target.trim() {
+            "" => snap.mem.ratio() * 100.0,
+            part => {
+                let bytes = snap.mem.detail.series(part, snap.mem.total)?;
+                bytes as f64 / snap.mem.total.max(1) as f64 * 100.0
+            }
+        },
         AlertKind::Swap => snap.mem.swap_ratio() * 100.0,
         AlertKind::Load => return Some((snap.host.load[0], "")),
         AlertKind::Disk => snap
@@ -1566,6 +1603,14 @@ fn measure(
         // `None` where exits are not counted: "nothing is crash-looping"
         // about a machine nobody could hear would be a reading of nothing.
         AlertKind::Exits => return snap.exits.as_ref()?.get(rule.target.trim()),
+        AlertKind::Deleted => {
+            let sample = snap.deleted.as_ref()?;
+            return Some((sample.measure(rule.target.trim()) as f64, "B"));
+        }
+        AlertKind::Clock => return snap.clock.as_ref()?.get(rule.target.trim()),
+        AlertKind::Numa => {
+            return crate::metrics::numa::measure(&snap.numa, rule.target.trim());
+        }
         AlertKind::Storage => {
             let n = crate::metrics::storage::unhealthy_count(&snap.storage, rule.target.trim());
             return Some((n as f64, ""));
@@ -1636,7 +1681,9 @@ fn measure(
                     let series = match rule.target.trim() {
                         "" | "mem" | "memory" | "rss" => "mem",
                         "swap" => "swap",
-                        _ => return None,
+                        part => crate::metrics::meminfo::MEM_SERIES
+                            .into_iter()
+                            .find(|name| *name == part)?,
                     };
                     let (delta, _) = trends.machine_growth(series, window)?;
                     Some((delta as f64, "B"))
@@ -3569,5 +3616,85 @@ mod anomaly_tests {
         }
         assert!(!battery_target_is_known("nope"));
         assert!(!soc_target_is_known("nope"));
+    }
+}
+
+#[cfg(test)]
+mod kernel_memory_tests {
+    use super::*;
+
+    fn snap(at: u64, slab_mb: u64) -> Snapshot {
+        let mut s = Snapshot { taken_at_unix: at, ..Default::default() };
+        s.mem.total = 1000 << 20;
+        s.mem.detail.anon = 100 << 20;
+        s.mem.detail.free = 100 << 20;
+        s.mem.detail.cached = (800 - slab_mb) << 20;
+        s.mem.detail.sunreclaim = slab_mb << 20;
+        s
+    }
+
+    fn fires(expr: &str, frames: &[Snapshot]) -> bool {
+        let rule = crate::watch::parse_rule(expr, 0).unwrap();
+        let mut engine = AlertEngine::new(vec![rule]);
+        frames.iter().map(|s| engine.evaluate(s, s.taken_at_unix)).last().unwrap().len() == 1
+    }
+
+    #[test]
+    fn a_slab_leak_can_be_caught_by_level_and_by_growth() {
+        assert!(fires("mem:slab>=30", &[snap(1000, 300)]));
+        assert!(!fires("mem:slab>=30", &[snap(1000, 200)]));
+        assert!(fires("mem:kernel>=30", &[snap(1000, 300)]));
+        let leak: Vec<_> = (0..=10).map(|i| snap(1000 + i * 60, 50 + i * 30)).collect();
+        assert!(fires("trend:slab>200M/10m", &leak));
+        let flat: Vec<_> = (0..=10).map(|i| snap(1000 + i * 60, 350)).collect();
+        assert!(!fires("trend:slab>200M/10m", &flat));
+        assert!(crate::watch::parse_rule("mem:slabs>=30", 0).is_err());
+    }
+
+    #[test]
+    fn a_part_the_host_does_not_report_measures_nothing() {
+        let bare = Snapshot { taken_at_unix: 1000, ..Default::default() };
+        assert!(!fires("mem:slab<30", &[bare]), "absent is not zero");
+    }
+}
+
+#[cfg(test)]
+mod host_health_tests {
+    use super::*;
+    use crate::metrics::{clock::ClockSample, deleted, numa::NumaNode};
+
+    fn value(expr: &str, snap: &Snapshot) -> Option<f64> {
+        let rule = crate::watch::parse_rule(expr, 0).unwrap_or_else(|e| panic!("{expr}: {e}"));
+        measure(&rule, snap, None, None).map(|(v, _)| v)
+    }
+
+    #[test]
+    fn deleted_clock_and_numa_rules_measure_and_stay_quiet_without_a_reading() {
+        let mut s = Snapshot::default();
+        for expr in ["deleted>1G", "clock>=1", "clock:error>1", "numa>90", "numa:spill>1M"] {
+            assert_eq!(value(expr, &s), None, "{expr}: absent is not zero");
+        }
+        s.deleted = Some(deleted::DeletedSample {
+            mounts: vec![
+                deleted::MountTotal { mount: "/".into(), bytes: 5, files: 1 },
+                deleted::MountTotal { mount: "/var".into(), bytes: 7, files: 1 },
+            ],
+            ..Default::default()
+        });
+        s.clock = Some(ClockSample { max_error_secs: 2.0, ..Default::default() });
+        s.numa = vec![
+            NumaNode { id: 0, mem_total: 100, mem_used: 90, ..Default::default() },
+            NumaNode { id: 1, mem_total: 100, mem_used: 10, ..Default::default() },
+        ];
+        assert_eq!(value("deleted>1G", &s), Some(12.0));
+        assert_eq!(value("deleted:/var>1G", &s), Some(7.0));
+        assert_eq!(value("clock>=1", &s), Some(1.0));
+        assert_eq!(value("clock:error>1", &s), Some(2.0));
+        assert_eq!(value("numa>80", &s), Some(90.0));
+        assert_eq!(value("numa:mem.1>80", &s), Some(10.0));
+        assert_eq!(value("numa:cpu>80", &s), None);
+        for bad in ["clock:drift>1", "numa:disk>1", "numa:mem.x>1", "deleted>lots"] {
+            assert!(crate::watch::parse_rule(bad, 0).is_err(), "{bad}");
+        }
     }
 }
