@@ -141,6 +141,40 @@ capture is written here:
   cuts something else. A `tcp` rule's `conntrack` target alerts on it, and
   `crabmon_conntrack_entries` and `crabmon_conntrack_max` are exported.
   Per-interface packet drops sit beside errors in the IO layout.
+  What is lost outside TCP is on the same line when there is any: `udp lost`
+  (datagrams that found their socket's buffer full) and `cpu drop` (packets
+  dropped before any protocol saw them). `loss:udp>10` and `loss:softnet>=1`
+  alert.
+- **Which listener is full** — the kernel counts dropped connections for the
+  whole machine and does not say whose they were. From half full the network
+  panel names the fullest listener, `:5432 postgres 128/128`: connections
+  waiting to be accepted, and how many may. `listen>80` alerts on the fullest,
+  `listen:5432>80` or `listen:postgres>80` on one. Read with `ss` every five
+  seconds on a thread of its own (`[listen]`). Naming another user's process
+  needs root. Linux.
+- **Link speed** — the interface table shows each link's speed and the share
+  of it in use, and the events timeline records a link that comes back slower,
+  as a bad cable makes it. Virtual interfaces and most Wi-Fi drivers report no
+  speed, and show none. Linux.
+- **Mounts that stop working** — a network filesystem whose server has gone
+  makes everything that touches it wait. Each mount is measured with a time
+  limit, so the rest of the dashboard carries on and that one says
+  `not responding`, with the age of its last figures. A filesystem that turned
+  read-only, as ext4 does after an error, looks normal by how full it is while
+  every write fails: its gauge turns red. One that was read-only from the
+  start, such as an ISO or a snap, is left alone. `mount>=1` alerts on either,
+  and both are events, as is recovery. NFS and CIFS mounts are listed like any
+  other disk. Linux.
+- **Machine-wide limits** — open files, process ids and threads against the
+  kernel's ceilings, in the header from 80%. At the ceiling every program gets
+  "Resource temporarily unavailable" on a machine that looks idle.
+  `limits>80` alerts on the nearest, `limits:pids>80` on one. Linux.
+- **Hardware faults** — memory errors counted by ECC, by module
+  (`DIMM_A1: 4 corrected`), CPUs slowing down for their temperature, and fans.
+  A corrected memory error is a warning in the events timeline, an uncorrected one
+  is critical. Fan speeds are listed under the temperatures, and one that stops
+  after being seen turning is named in the panel's title. `hardware>=1` alerts
+  on any of them. Linux.
 - **Per-container accounting** — each container's and unit's own cgroup is
   read directly (`memory.current`, `memory.max`, `cpu.stat`, `cpu.max`)
   rather than summed from its processes. A sum misses kernel memory, page
@@ -151,7 +185,12 @@ capture is written here:
   container at 40% of its quota on average can still be stalled in a third
   of its quota periods (a tenth of a second each, by default), which is latency no average shows. An **OOM** column
   appears once any group has had a process OOM-killed inside it — the
-  container killed at its own limit on a host with memory to spare. Each
+  container killed at its own limit on a host with memory to spare. A **PIDS**
+  column appears once a group is over half of its limit on processes and
+  threads (`pidlimit>90` alerts). LIMIT reads `94%c` when most of that memory is
+  file cache the kernel can take back, so it is in no danger; THROTL reads
+  `mem` while a group is held back for going over `memory.high`; and DISK is
+  the group's own count, which needs no root. Each
   group's own pressure stall is exported too.
 - **Container names** — the grouped view, the detail pane and the filter
   language say `postgres` rather than `3f9a1c2b4d5e`. Names come from the
@@ -277,8 +316,28 @@ capture is written here:
   within a second rather than at the next five-second reading. A unit on another machine — a fleet host, a recording —
   is read-only. Reading other units' journals needs root or the
   `systemd-journal` group.
-- **Kernel events** — OOM kills, segfaults, kernel oopses and block-IO
-  errors, read from `/dev/kmsg`. The dashboard shows memory *now*, and the
+- **Late timers** — a systemd timer that stops running leaves no failed unit
+  behind, so nobody notices the missing backup. One past its next run by more
+  than fifteen minutes (`[units] timer_grace_secs`) is counted in the header
+  and is an event that says when it last ran. `timer>=1` alerts on any,
+  `timer:backup>=1` on one. Disabled timers and those with no next run are
+  left out. Linux, systemd 249 or later.
+- **Your own numbers** — `[[metric]]` runs a command every so often and reads
+  the numbers it prints. They get a panel, rules (`custom:queue_depth>1000`),
+  a place in recordings and charts in the report, like anything crabmon
+  measures itself. See [Your own metrics and probes](#your-own-metrics-and-probes).
+- **Is it answering?** — `[[probe]]` connects to a TCP port or asks for an
+  HTTP address, and says how long it took, with which status, and how many days
+  its certificate has left. A service that takes connections and then says
+  nothing is told apart from one that refuses them. `probe:api<1` alerts.
+- **GPU use per process** — GPU% and GPUMEM columns with `[procs] gpu`, from
+  the kernel for AMD and Intel and from `nvidia-smi` for NVIDIA, with
+  `gpu>20` and `gpumem>1G` as filters and `-s gpu` to sort. *(Linux)*
+- **What crabmon itself costs** — `D` times each part of a sample, says what
+  sampling half as often would save, and names the setting that turns a part
+  down.
+- **Kernel events** — OOM kills, segfaults, kernel oopses, block-IO errors,
+  hung tasks, CPU lockups, machine checks and network links going down, read from `/dev/kmsg`. The dashboard shows memory *now*, and the
   process the OOM killer chose is by definition no longer in the table, so
   "what got killed, and when" was the one question nothing on screen could
   answer. Opening the device replays the ring, so a kill from twenty minutes
@@ -418,7 +477,11 @@ capture is written here:
   per host, sampled concurrently, so the machine in trouble is visible before
   you have picked one and an unreachable host costs the others nothing. Every
   host's alert rules run, an ALERT column counts them, the table sorts by any
-  figure or by ALERT (hosts not answering first), and `[[fleet]]` names a host list for `--remote @db`.
+  figure or by ALERT (hosts not answering first), and `[[fleet]]` names a host
+  list for `--remote @db`. Hosts nobody has opened send a summary, a fraction
+  of a full frame. `/` finds a process on every host, and a host that differs
+  from its group is marked. `--once`, `--watch`, `--doctor` and `--events` take
+  `--remote` too; see [Watching several machines](#watching-several-machines).
 - **Never blocks** — sampling runs on its own thread, so a slow `nvidia-smi`, a
   wedged NFS mount or a stalled SSH link leaves the interface responsive instead
   of freezing it.
@@ -457,11 +520,22 @@ capture is written here:
   per second (`exits:failed>1` is a crash loop outside systemd), and
   `crabmon_process_exits_total{kind}` and
   `crabmon_process_exit_cpu_seconds_total` export them.
+- **Who is talking to whom** — `w` groups this machine's connections by process
+  and peer: how many, in which state, how fast, and the slowest round trip.
+  `→ 10.0.0.9:5432` is a connection made, `← 10.0.0.7 on :443` one accepted.
+  Sockets whose owner cannot be read are counted as `(other users)`; root sees
+  them all. It looks only while open, and peer addresses are never recorded,
+  exported or streamed. Needs `ss`; Linux.
 - **What a process is burning CPU on** — `p` in the detail pane samples the
   process for five seconds and lists the functions its CPU time went to, native
   and kernel, with C++ and Rust names readable; `crabmon --profile PID` does it
   headlessly. Nothing is attached and the process is never stopped. Each figure
-  is time in the function itself, not in what it called. A stripped program
+  is time in the function itself, not in what it called. `t` in that popup turns
+  it into a tree of who called what; `--stacks tree` prints one and
+  `--stacks folded` writes what flame graph tools read. Calls are followed by
+  frame pointers, which many programs are built without: the share of samples
+  whose callers were lost is always stated, and the tree says
+  `(callers unknown)` there. A stripped program
   shows `(no symbols)` unless its debug package is installed. An interpreted one
   shows its interpreter's functions, unless the runtime writes a
   `/tmp/perf-PID.map` (`node --perf-basic-prof`, `python -X perf`). Linux; needs
@@ -636,7 +710,7 @@ run of stuck workers.
 | Option | Meaning |
 | --- | --- |
 | `-r`, `--refresh <MS>` | Refresh interval, 200–10000 ms |
-| `-s`, `--sort <KEY>` | `pid`, `name`, `cpu`, `mem`, `virt`, `disk`, `time`, `user`, `state`, `threads`, `nice`, `fds`, `pss`, `growth`, `majflt`, `swap`, `net`, `wait`, `iowait` |
+| `-s`, `--sort <KEY>` | `pid`, `name`, `cpu`, `mem`, `virt`, `disk`, `time`, `user`, `state`, `threads`, `nice`, `fds`, `pss`, `growth`, `majflt`, `swap`, `net`, `wait`, `iowait`, `gpu`, `gpumem` |
 | `-a`, `--ascending` | Sort ascending |
 | `-d`, `--descending` | Sort descending (the default) |
 | `-f`, `--filter <QUERY>` | Initial process filter |
@@ -655,17 +729,19 @@ run of stuck workers.
 | `--record-rotate <DIR>` | Keep a rotating recording in DIR (made if missing; not a directory is an error at start): `[record] rotate_keep` segments of `rotate_frames` frames (1800 if unset), oldest deleted; works headless too |
 | `--replay <PATH>` | Replay a recording instead of sampling this host |
 | `--remote <TARGET>` | Monitor TARGET over SSH; comma-separated for a fleet, `@name` for a `[[fleet]]` group |
-| `--remote-command <C>` | Command to run on the remote host, e.g. `/opt/crabmon/bin/crabmon --stream`; one containing `--stream` is read as a stream, anything else must print one frame and exit |
+| `--remote-command <C>` | Command to run on the remote host, e.g. `/opt/crabmon/bin/crabmon --feed`; one containing `--feed` or `--stream` is read as a stream, anything else must print one frame and exit |
 | `--ssh-option <OPT>` | Pass `-o OPT` to `ssh` for `--remote`, e.g. `Port=2222`; repeatable; overrides `[remote] ssh_options`, `~/.ssh/config` and the default `ConnectTimeout=5`, but not `BatchMode=yes` |
 | `--serve <ADDR>` | Serve Prometheus metrics on ADDR (`:9100` or `unix:/path.sock`), headless; with `--remote`, a whole fleet |
 | `--stream` | Print one JSON snapshot per line forever (this host only) |
+| `--feed` | The same for another crabmon's `--remote`: a first line that says its version, and requests taken on stdin |
 | `--alerts` | With `--serve`/`--stream`: evaluate alert rules headlessly |
 | `--diff <A> [B]` | Compare two snapshots, or one recording end to end |
-| `--doctor` | Report what this host lets crabmon measure, and exit |
+| `--doctor` | Report what this host, or each `--remote` one, lets crabmon measure, and exit |
 | `--annotate <TEXT>` | Note TEXT on the timeline and in the recordings of every crabmon sampling this host, and exit |
-| `--events` | Print the events timeline, this session's and earlier ones', oldest first, and exit; `--format json` for one object per line, `--remote` for only those hosts |
+| `--events` | Print the events timeline, this session's and earlier ones', oldest first, and exit; `--format json` for one object per line; with `--remote`, those hosts' own and what this one saw of them |
 | `--since <AGE>` | ...only the last AGE of it: `90m`, `2h`, `1d` |
 | `--profile <PID>` | Sample what PID spends its CPU time on for 5 s, print the functions, and exit *(Linux)*; `--format json` too |
+| `--stacks <FORM>` | ...with who called what: `tree`, or `folded` for flame graph tools |
 | `--watch <QUERY>` | Block until processes match QUERY, then exit 1 |
 | `--watch-rule <EXPR>` | ...or until a measurement does: `cpu>=90`, `proc:nginx<1` |
 | `--watch-for <SECS>` | ...only once the match has held this long |
@@ -706,6 +782,8 @@ run of stuck workers.
 | `0` | Clear the filter |
 | `y` | Copy the command line to the clipboard |
 | `L` | Action log |
+| `w` | Who is talking to whom: connections by process and peer, `/` to search *(Linux)* |
+| `D` | What crabmon itself costs: time per part of a sample |
 | `X` | Processes that exited in the last minute, by command *(Linux, root)* |
 | `Tab`, `Shift-Tab` | Next / previous layout |
 | `M` | Maximise one panel over the whole layout; again for the next panel, and after the last, the layout back |
@@ -756,7 +834,8 @@ so they survive a refresh and vanish with the process.
 
 **Reload** (`Ctrl-R`) re-reads the config file and applies it without
 restarting: thresholds, colours, panels, columns and — the reason it exists —
-`[[alert]]` rules. The filter you typed, what is tagged, pinned and selected,
+`[[alert]]` rules. A rule you did not change keeps its state, so a reload does
+not page again. The filter you typed, what is tagged, pinned and selected,
 the layout and the sort are session state and are kept. A file that does not
 parse changes nothing and says so in the status line. Editing a config
 mid-incident is exactly when restarting costs the most.
@@ -844,6 +923,8 @@ rx>1M  tx>1M       ...received, or sent
 majflt>10          major page faults per second
 wait>20            % of a CPU spent queued for one (needs `[procs] wait`)
 iowait>20          % of a CPU spent blocked on disk (needs delay accounting)
+gpu>20             % of the busiest GPU engine (needs `[procs] gpu`)
+gpumem>1G          GPU memory held (needs `[procs] gpu`)
 ```
 
 Only a `|` with whitespace on both sides is an operator, and a parenthesis
@@ -896,8 +977,34 @@ naming, so pointing it at a directory with other things in it is safe.
 
 ```sh
 crabmon --record-rotate /var/log/crabmon    # ...and later:
-crabmon --replay /var/log/crabmon/crabmon-1788297407.jsonl.gz
+crabmon --replay /var/log/crabmon
 ```
+
+The directory replays as one recording, however many segments it holds, and so
+do `--report`, `--diff` and `--test-rules`. Flight dumps in the same directory
+are left out: they are copies of moments the segments already have. With a
+fleet there is a directory per host; name one of them.
+
+`--from` and `--to` pick part of a recording, whether a directory or one file.
+Times are UTC, like every time crabmon prints:
+
+```sh
+crabmon --replay /var/log/crabmon --from 02:00 --to 04:30      # last night
+crabmon --report /var/log/crabmon --from '2026-12-21 23:00' --to 01:00 > incident.html
+crabmon --diff /var/log/crabmon --from 2h                      # its last two hours
+```
+
+A time of day is the last one before the recording ends, and an age is counted
+back from its end too, so an old recording needs no arithmetic.
+
+Where crabmon was stopped, or the machine was off or asleep, the charts break
+and the bar on the status line shows `┊`. No alert rule counts that time as
+time spent over its threshold.
+
+A finished segment gets a small index beside it, `*.idx`, the first time it is
+read, and opens many times faster after that. Indexes hold only offsets and
+times. They are remade if the segment changes, deleted with it, and can be
+deleted by hand.
 
 `--replay` opens a recording and drives every panel from it. Sampling is paused
 by default while scrubbing: `[` and `]` step a frame, `{` and `}` step ten, and
@@ -917,10 +1024,9 @@ ones the recorder started with happened before the recording and are not
 marked. `(` and `)` jump to the previous and next mark.
 
 `:` goes somewhere specific: `#120` is a frame, `5m` is five minutes from the
-start, and `+30s` or `-2m` move from the current frame. The marks and times
-come from one pass over the file on a thread of its own, so a long recording
-is usable from its first frame while the scan finishes; until it does, `#`
-frame numbers still work.
+start, and `+30s` or `-2m` move from the current frame. The marks come from one
+pass over the file on a thread of its own, so a long recording is usable from
+its first frame while the scan finishes.
 
 The bar stays on the status line whatever else is going on: an alert firing
 in the replay, or the answer to a key just pressed, is drawn beside it. A
@@ -1042,7 +1148,7 @@ reads the recording once and writes one HTML page to standard output:
   are, the kernel events that appeared during it, and the notes taken.
 - **Charts** — CPU (busy, iowait, steal), memory and swap, load, pressure
   stall, network, disk IO, TCP retransmits and conntrack fill, and
-  interrupts, each with every timeline entry drawn as a dashed line you can
+  interrupts, then your own probes and metrics, each with every timeline entry drawn as a dashed line you can
   hover. A chart the recording has no data for is left out. A long
   recording is drawn at up to 720 points a line, each keeping the *peak* of
   the stretch it covers, because averaging is how a spike disappears.
@@ -1057,6 +1163,36 @@ working after crabmon has gone from the machine. It follows the browser's
 light or dark setting. Everything taken from the recording is escaped, and
 command lines and environments are left out entirely, because a report is
 made to be passed around and those are where credentials live.
+
+## Trying rules on the past
+
+```sh
+crabmon --test-rules /var/log/crabmon --from 24h
+```
+
+Runs the config's `[[alert]]` rules over a recording and prints when each would
+have fired, for how long, and how near the others came:
+
+```
+disk-full  (disk ≥ 90.0%)
+  FIRED 1 time, 00:41:12 in all
+  2026-12-22 03:12:04 UTC  for 00:41:12  disk-full 93.0% ≥ 90.0%
+
+cpu-saturated  (cpu ≥ 90.0% for 00:00:30)
+  quiet: at most 97.0% at 2026-12-22 03:20:41 UTC, past the threshold for 00:00:12 of the 00:00:30 it needs
+
+descriptors  (fd ≥ 80.0%)
+  not measured: the recording has no figures for it
+```
+
+The firings are the `!` marks a replay of the same recording shows. No hook
+runs and nothing is posted. "Not measured" means nobody can say whether it
+would have fired: `fd`, for one, needs `[procs] fds = true` while recording. A
+recording keeps only its busiest `[record]` processes, so a rule that counts
+quiet ones, such as `proc` with `below`, can fire here and not have fired live.
+
+It exits 1 if any rule fired, 0 if none did, and 2 if the recording could not
+be read. `--format json` prints the same with every firing.
 
 ## Waiting for something
 
@@ -1089,7 +1225,8 @@ crabmon --watch-rule 'proc:nginx<1' --watch-timeout 0 && echo 'nginx came back'
 `mem`, `swap`, `load`, `disk`, `temp`, `gpu`, `psi`, `io`, `net`, `fd`, `proc`,
 `trend`, `fillin`, `cgroup`, `kernel`, `cputime`, `vm`, `throttle`, `oomkill`,
 `tcp`, `storage`, `unit`, `battery`, `soc`, `anomaly`, `exits`, `deleted`,
-`clock`, `numa`.
+`clock`, `numa`, `mount`, `limits`, `listen`, `loss`, `pidlimit`, `hardware`,
+`timer`, `custom`, `probe`, `latency`, `cert`.
 `>` and `>=` both mean at-or-over and `<` means strictly under, matching the
 way an `[[alert]]` compares; `<=` is refused rather than quietly read as `<`.
 The operator is taken from the right, so a `proc` query may contain one of its
@@ -1133,6 +1270,25 @@ and which way — and `s` reverses it; `alerts` puts the machines that are not
 answering first, then the most rules firing, which is "where do I look" as one
 sort. The cursor stays on its host as rows move.
 
+**Summaries.** The process list is most of a frame, and only the host you have
+opened needs one. The others send everything else, which is under a tenth of it,
+until you open them. If an alert rule reads processes (`proc`, `fd`, or `trend`
+with a `query`), every host sends them all. The status column says which crabmon
+each host runs; one older than 0.19 cannot be asked for less and
+`always sends everything`.
+
+**Searching.** `/` in the fleet table takes the same filter as in the process
+table (all but `port:`) and asks every host for the processes that match:
+`name:postgres mem>1G`. Matches are listed with their hosts, with a line for
+the hosts that have not answered. `⏎` opens the host at that process. Processes
+are asked for only while the search is open.
+
+**The odd one out.** Hosts of one `[[fleet]]` group usually do one job. One whose
+CPU, memory, swap, load per CPU or disk is far from the rest of its group is
+marked `≠ cpu 92% against 11% in @db`. It takes at least four hosts that answer,
+and a difference worth looking at: 25 points of CPU, 20 of the others, 0.75 of
+load per CPU.
+
 A fleet you watch often can be named once:
 
 ```toml
@@ -1155,6 +1311,26 @@ crabmon --serve :9100 --remote @db --alerts
 named twice — directly and through a group, or by two groups — is watched
 once, and an unknown group is an error naming the ones that exist.
 
+### One question, several machines
+
+```sh
+crabmon --once --remote db-1 --format text
+crabmon --doctor --remote @db
+crabmon --events --remote web-1,web-2 --since 2h
+crabmon --remote @db --watch-rule 'disk:/>=95' --watch-timeout 600
+```
+
+Every result names its host: a `remote` field in JSON, a last column in CSV, a
+`== db-1 ==` heading in text. Several hosts give one result each, in the order
+they were named, and one that is down does not hide the rest. A watch ends at
+the first host on which the condition holds.
+
+A host that could not be asked makes the exit status **3**, so a script can tell
+"no" from "nobody answered". A watch gives a host 8 seconds if connecting fails,
+20 if it only stays silent, and 30 seconds of silence once it has answered. It ends with 3 when no host is left, or at the
+timeout if one was missing by then; a match is still 1. `--events` adds what this
+machine has logged about those hosts, such as when they did not answer.
+
 ## Alerts without a terminal
 
 ```sh
@@ -1167,8 +1343,30 @@ is to have a recording of an incident nobody predicted, depend on someone
 watching at the moment it happened. `--alerts` runs them under `--serve` and
 `--stream` instead. Standard error says when a rule starts firing, when its
 silence begins or ends, and when it recovers — once each, not on every sample
-in between, so a rule firing for a day under a 15-second scrape does not write
-thousands of identical lines into the journal.
+in between, so a rule firing for a day does not write thousands of identical
+lines into the journal.
+
+With `--alerts` crabmon samples every `refresh_ms` by itself, whether or not
+anything scrapes it: a Prometheus that is down is a likely part of the incident
+the rules are for. A scrape returns the latest of those samples, so two
+scrapers see the same rates, and `crabmon_sample_age_seconds` says how old it
+is. Recordings then hold one frame per refresh. Without `--alerts`, sampling
+and recording happen on the scrape, and an exporter nobody asks costs nothing.
+
+**Restarts.** What has been announced is remembered in
+`~/.local/state/crabmon/alerts-*.json`, so a restart does not page again about
+what is still firing, and something that recovered while crabmon was down is
+said to have, once. An edited rule starts afresh. The interface and an exporter
+keep separate files. `[events] remember_alerts = false` turns it off.
+
+**Reloading.** `SIGHUP` applies the config's rules, silences and notification
+targets without a restart; everything else waits for one. A file a start would
+refuse is refused, with the reason, and the old config stays in force. Started
+from a terminal, `SIGHUP` still means the terminal is gone.
+
+[`contrib/crabmon.service`](contrib/crabmon.service) is a systemd unit to start
+from. The packages put it in `/usr/share/doc/crabmon/examples/` and enable
+nothing.
 
 Under `--serve` each rule is also exported, firing or not:
 
@@ -1278,12 +1476,16 @@ scrape_configs:
 limits do not trim transport frames: remote filters and alerts need every
 process. Command lines follow `[export] redact_commands` (true by default);
 remote `cmd:` filters therefore see redacted arguments unless that setting is
-disabled on the remote host. It is what `--remote` runs on the far end,
-and it works on its own as a collector:
+disabled on the remote host. It works on its own as a collector:
 
 ```sh
 crabmon --stream --refresh 5000 | while read -r frame; do ... ; done
 ```
+
+`--remote` runs `--feed` on the far end, which is the same with a first line that
+says its version and with requests taken on stdin. It falls back to `--stream` on
+an older crabmon. Scripts should keep to `--stream`, whose output has no such
+line.
 
 ## Configuration
 
@@ -1302,7 +1504,7 @@ that cannot work, which stop crabmon at start (and fail `--doctor`).
 ```toml
 max_frame_bytes = 33554432  # incoming SSH and recording frames (32 MiB)
 refresh_ms = 800            # clamped to 200..=10000
-sort_by = "cpu"             # pid|name|cpu|mem|virt|disk|time|user|state|threads|nice|fds|pss|growth|majflt|swap|net|wait|iowait
+sort_by = "cpu"             # pid|name|cpu|mem|virt|disk|time|user|state|threads|nice|fds|pss|growth|majflt|swap|net|wait|iowait|gpu|gpumem
 sort_desc = true
 filter = ""                 # initial filter query
 tree = false
@@ -1319,7 +1521,7 @@ show_virtual_ifaces = false
 virtual_iface_prefixes = ["lo", "docker", "br-", "veth", "virbr", "tun", "tap",
                           "wg", "vmnet", "zt", "cni", "flannel", "kube", "utun"]
 history_len = 240           # samples kept per chart, clamped to 16..=4096
-panel_order = ["net", "psi", "kernel", "sensors", "disks", "power", "gpu",
+panel_order = ["net", "checks", "psi", "kernel", "sensors", "disks", "power", "gpu",
                "cgroup"]
 
 [thresholds]
@@ -1340,13 +1542,15 @@ gpu = true
 cgroup = true
 psi = true
 power = true
-kernel = true               # OOM kills, segfaults, oopses and block-IO
-                            # errors; drawn only when there is something to
+checks = true               # your own probes and metrics, when there are any
+kernel = true               # OOM kills, segfaults, oopses, block-IO errors,
+                            # hung tasks, lockups, machine checks and links
+                            # going down; drawn only when there is something to
                             # report or a reason there is not
 
 [procs]
 # Fixed column order; empty means fit as many as the terminal is wide enough
-# for. Names: mark pid user state cpu trend wait iowait mem pss swap growth majflt net virt
+# for. Names: mark pid user state cpu trend wait iowait gpu gpumem mem pss swap growth majflt net virt
 # thr ni fd disk time ports name. COMMAND is always drawn last, and unknown names are ignored.
 columns = []
 # Minimum time between enabled scans. Zero scans on every sample.
@@ -1375,6 +1579,10 @@ wait = false                # read every thread's run-queue wait from
                             # `wait>` and `-s wait`. One small read per thread
                             # per sample, so opt-in like fds. IOW% needs no
                             # option, only `sysctl kernel.task_delayacct=1`.
+gpu = false                 # each process's use of the GPU: adds GPU% and
+                            # GPUMEM, and gpu> filters. Looks at every open
+                            # descriptor every 2 s, on its own thread. NVIDIA
+                            # needs [gpu] nvidia_smi too. Linux.
 exits = true                # hear every process exit from the kernel, for X,
                             # `kind = "exits"` and the exporter. Linux, root,
                             # outside containers. About 25 µs an exit: 2% of
@@ -1392,6 +1600,13 @@ window_secs = 600
 redact_logs = true          # hide credential values in units' journal lines
 user = true                 # also read the session's own units, systemctl
                             # --user; marked "(user)" and controlled there
+timer_grace_secs = 900      # a timer this long past its next run is late;
+                            # 0 stops watching timers
+
+[listen]
+# How full each listening socket's queue is, from `ss` on a thread of its own.
+enabled = true
+interval_secs = 5           # at least 5
 
 [keys]
 # Rebind the main view's keys: "pressed" = "acts as"; "" unbinds. See
@@ -1412,7 +1627,7 @@ interval_secs = 60          # at least 5; each scan reads every open descriptor
 
 [remote]
 # Hold one SSH session open and read a stream of frames instead of starting a
-# process per sample. Falls back automatically if the far end predates --stream.
+# process per sample. Falls back automatically if the far end is too old.
 stream = true
 # ssh_config options passed as `-o` on every connection. ssh keeps the first
 # value it is given, so --ssh-option overrides these, and these override
@@ -1467,6 +1682,7 @@ max_bytes = 1048576         # then moved to <path>.1 and started again; 0 never
 persist = true              # keep the E timeline across restarts
 path = ""                   # empty means events.jsonl beside the action log
 max_bytes = 1048576         # then moved to <path>.1 and started again; 0 never
+remember_alerts = true      # a restart neither pages again nor loses a recovery
 
 # Named host lists for --remote @name; see "Watching several machines".
 # [[fleet]]
@@ -1477,6 +1693,25 @@ max_bytes = 1048576         # then moved to <path>.1 and started again; 0 never
 # [[silence]]
 # comment = "nightly backup"
 # daily = "02:00-03:30"      # UTC
+
+# Commands of your own that print numbers, and services to check; see "Your
+# own metrics and probes".
+# [[metric]]
+# name = "queue_depth"
+# command = "redis-cli llen jobs"
+# interval_secs = 30         # from the end of one run to the next
+# timeout_secs = 10          # killed after this, with all it started
+# unit = "jobs"              # shown after the number; B and % are formatted
+# [[probe]]
+# name = "api"
+# url = "https://api.example.com/health"
+# status = 0                 # the status that is up; 0 is any of 200-399
+# interval_secs = 30
+# timeout_secs = 5
+# [[probe]]
+# name = "mail"
+# tcp = "mail.internal:25"
+# greets = true              # wait for it to speak first, as SMTP and SSH do
 
 # Where alert transitions are posted; see "Notifications without a script".
 # [[notify]]
@@ -1500,7 +1735,7 @@ crit = "#ff5555"
 
 [[alert]]
 name = "cpu-saturated"
-kind = "cpu"                # cpu mem swap load disk temp gpu psi io net fd proc trend fillin cgroup kernel cputime vm throttle oomkill tcp storage unit battery soc anomaly exits deleted clock numa
+kind = "cpu"                # cpu mem swap load disk temp gpu psi io net fd proc trend fillin cgroup kernel cputime vm throttle oomkill tcp storage unit battery soc anomaly exits deleted clock numa mount limits listen loss pidlimit hardware timer custom probe latency cert
 threshold = 90.0            # % for most kinds; °C for temp, B/s for net and
                             # vm (faults/s for vm:majfault), a count for proc,
                             # kernel, oomkill, storage and unit; seconds for
@@ -1513,7 +1748,8 @@ over_secs = 0               # trend, fillin, oomkill and anomaly: the window
 below = false               # fire when strictly *under* the threshold instead
 target = ""                 # mount point, sensor prefix, GPU or interface
                             # name, psi resource (cpu|mem|io[.full]), a
-                            # kernel event (oom|segfault|io-error|oops), a
+                            # kernel event (oom|segfault|io-error|oops|
+                            # hung-task|lockup|machine-check|link-down), a
                             # cpu mode for cputime (user|system|iowait|steal|
                             # irq|softirq|nice|idle; empty = not idle), a vm
                             # series (swap|swapin|swapout|majfault|forks), a
@@ -1530,6 +1766,10 @@ target = ""                 # mount point, sensor prefix, GPU or interface
                             # rule with a query — which series of those
                             # processes to follow: rss (default)|cpu|io
 query = ""                  # the filter query a proc rule counts matches of
+each = false                # keep every mount, container, unit… apart, instead
+                            # of only the worst; see "One alert per disk"
+severity = "warning"        # info | warning | critical
+repeat_secs = 0             # say it again this often while it fires; 0 never
 command = ""                # run once when the alert activates
 command_clear = ""          # ...and once when it recovers
 ```
@@ -1782,13 +2022,47 @@ which is exactly why the kill went unexplained:
 [[alert]]
 name = "something-was-oom-killed"
 kind = "kernel"
-target = "oom"              # or segfault, io-error, oops; empty means any
+target = "oom"              # or segfault, io-error, oops, hung-task, lockup,
+                            # machine-check, link-down; empty means any
 threshold = 1               # at least one in the kernel's recent events
 command = "page-oncall 'the OOM killer has been busy'"
 ```
 
 On a host where `/dev/kmsg` needs root the rule reports *nothing* rather than
 zero, so it neither fires nor claims the machine is healthy.
+
+### One alert per disk
+
+A rule with no `target` watches the worst of what it covers. That is one page
+for one kind of trouble, and it says nothing when a second disk fills while
+the first is still full. `each = true` keeps them apart:
+
+```toml
+[[alert]]
+name = "disk-full"
+kind = "disk"
+threshold = 90
+each = true                 # /home and /var fire and recover on their own
+severity = "critical"
+repeat_secs = 14400         # remind every four hours until it is dealt with
+```
+
+Every subject has its own hold time, hysteresis and messages, which name it:
+`disk-full: /var 93.0% ≥ 90.0%`. One that disappears, such as an unmounted disk
+or a stopped container, is resolved as gone. It works for `disk`, `fillin`,
+`deleted`, `temp`, `gpu`, `io`, `net`, `fd`, `cgroup`, `throttle`, `oomkill`,
+`storage`, `unit`, `battery`, `numa`, `mount`, `limits`, `listen`, `pidlimit`,
+`hardware`, `timer`, `custom`, `probe`, `latency`, `cert`, and `trend` with a `query`; any other kind
+has one thing to measure, and crabmon refuses to start. At most 100 subjects of
+one rule are kept apart at once, and going over that is said. The exported
+series of these rules, and only these, carry a `target` label.
+
+A silence can name one of them: `S`, then `2h disk-full:/var`, or
+`rules = ["disk-full:/var"]` in `[[silence]]`.
+
+`severity` decides the colour in the interface, what sorts first, and which
+`[[notify]]` targets hear about it. A reminder runs `command` again with
+`CRABMON_REMINDER` set, and never comes during a silence.
 
 ### What a hook is told
 
@@ -1808,6 +2082,9 @@ script serves every rule instead of each rule carrying its own message:
 | `CRABMON_DUMP` | the flight recording this firing opened, if any |
 | `CRABMON_SUMMARY` | the readable summary beside it |
 | `CRABMON_DETAIL` | for a `unit` rule, the failing unit's last journal lines |
+| `CRABMON_SEVERITY` | `info`, `warning` or `critical` |
+| `CRABMON_SUBJECT` | for an `each` rule, which mount, container or process |
+| `CRABMON_REMINDER` | for a reminder, how many seconds it has been firing |
 
 Every one is always set, empty where it does not apply, so a hook written with
 `set -u` does not have to guess which exist.
@@ -1907,27 +2184,125 @@ url = "https://ntfy.sh/my-servers"
 token = ""                 # sent as Authorization: Bearer, when set
 rules = ["disk-fill", "something-was-oom-killed"]   # empty means every rule
 cleared = false            # firings only; true (the default) adds recoveries
+min_severity = "critical"  # rules of at least this severity; default "info", all
+group_secs = 30            # collect for this long and send one message; default 0
 ```
+
+With `group_secs`, a host in trouble sends one message listing everything that
+fired and recovered in that time, instead of fifteen. Nothing is left out: what
+does not fit goes in a second message. A grouped `webhook` body has
+`"state": "group"` and the usual objects in an `alerts` array.
 
 `slack` and `discord` post `[FIRING] web-1: cpu-saturated 93% ≥ 90%` as a
 chat message, which Mattermost and Rocket.Chat's Slack-compatible hooks take
 too. `ntfy` sends the message with a title, a priority (high when firing) and
 a tag. `webhook` posts JSON carrying everything a hook is told — `rule`,
 `kind`, `state`, `value`, `threshold`, `message`, `host`, `at`, `dump`,
-`summary`, `detail` — for anything else to route. A `unit` rule's firing
+`summary`, `detail`, `severity`, `subject`, `reminder` — for anything else to
+route. A `unit` rule's firing
 carries the failing unit's last journal lines as `detail`: a code block
 under the chat message, the body's second paragraph for ntfy.
 
 The post is made by `curl`, which has to be installed. Nothing about it is on
 a command line: the URL — which for Slack and Discord *is* the credential —
 the token and the body reach `curl` on its standard input, so `ps` shows
-`curl --config -` and nothing more. A post that fails is said, with why — `timed out`,
+`curl --config -` and nothing more. A post that fails is tried again after 5
+and then 30 seconds. If it still has not arrived that is said, with why — `timed out`,
 `could not connect`, `the server answered with an HTTP error` — on the status
 line and in the `!` popup (or on stderr, headless), and one still waiting
 after 15 seconds is given up. A target with an unknown `kind` or a URL that is not `http(s)://` stops
 crabmon at start, naming the target, rather than failing at the alert it was
 for. Notifications run wherever rules do — the interface, `--serve --alerts`
 and `--stream --alerts` — and not while replaying a recording.
+
+## Your own metrics and probes
+
+crabmon knows about the machine and not about what it is for. A `[[metric]]` is
+a command that prints a number; a `[[probe]]` is a service that should answer.
+
+```toml
+[[metric]]
+name = "queue_depth"
+command = "redis-cli llen jobs"
+unit = "jobs"
+
+[[probe]]
+name = "api"
+url = "https://api.example.com/health"
+
+[[alert]]
+name = "queue-backed-up"
+kind = "custom"
+target = "queue_depth"
+threshold = 1000
+
+[[alert]]
+name = "api-down"
+kind = "probe"
+target = "api"
+threshold = 1
+below = true
+
+[[alert]]
+name = "certificate"
+kind = "cert"               # days left, of every https probe
+threshold = 14
+below = true
+```
+
+**Metrics.** The command runs through `sh -c` and prints one number, or lines of
+`name value`, `name=value` or `name: value`. A rule names one of several as
+`queue_depth/high`; `queue_depth` alone is the highest of them, or with `below`
+the lowest. Anything else it prints is an error, shown as such: a command that
+fails, hangs or prints nonsense is *unavailable*, with the last line of its
+standard error, and never a zero. Rules on it wait, neither firing nor
+recovering.
+
+Each command has its own thread, so a slow one delays neither a sample nor the
+others. One run may take `timeout_secs` (10, at most 300) and print 64 KiB; at
+the end of it everything it started is killed. What cannot be killed, such as a
+program waiting on a dead file server, is said to be so, and the command is not
+started again until it has gone. 32 values are kept of each, and
+there can be 32 commands. A daemon it should leave behind has no place here.
+
+**Probes.** `tcp` connects and hangs up. The kernel accepts connections for a
+program that hangs, so for services that speak first (SSH, SMTP, MySQL) add
+`greets = true` to wait for the first byte. `url` is fetched by `curl`, which has
+to be installed, without following redirects; looking a name up has the system
+resolver's time limits and not `timeout_secs`, for `tcp`; `status` says which answer is
+right, for one that should be a 401. What can come of it:
+
+| Outcome | Meaning |
+| --- | --- |
+| up | It answered as it should |
+| connection refused | Nothing is listening |
+| no answer | It took the connection and then said nothing in time |
+| unreachable | No such host, no route, or no reply at all |
+| bad status | It answered with another status |
+| failed | It hung up, or its certificate does not verify |
+
+`probe` rules see 1 for up and 0 for the rest, `latency` milliseconds to the
+first byte (to the connection, for `tcp`), and `cert` days until the
+certificate runs out, also for one that has. Certificates need curl 7.88 or
+later. Going down and coming back are events.
+
+**What leaves the machine.** Commands and addresses stay in the config. A
+snapshot, and so a recording, the exporter or another crabmon watching this one,
+gets the names, numbers and reasons. An address reaches `curl` on its standard
+input, not its command line, and passwords in what a command complains about
+are hidden. Nothing in a recording or from another host is ever run: over
+`--remote` the far end runs what its own config says. The config decides what
+runs, as whoever runs crabmon; crabmon keeps the file's permissions when it
+saves it, and makes a new one private. Every crabmon on the machine that samples it runs
+them, so three people watching a host over `--remote` are three more of each. For a crabmon run as root the config should be
+writable by root only.
+
+`--doctor` runs each once and says what came of it. The exporter has
+`crabmon_custom{name,value}`, `crabmon_custom_available{name}`,
+`crabmon_probe_up{probe}`, `crabmon_probe_latency_seconds`,
+`crabmon_probe_http_status` and
+`crabmon_probe_certificate_expiry_timestamp_seconds`. A change to these tables
+takes effect at the next start, not at a reload.
 
 ## Asking what this host can measure
 
@@ -1998,15 +2373,15 @@ thing for something other than a person.
   stall, GPU, sensors, batteries, per-process swap and network, and descriptor
   counts, and `--doctor` says so.
 - `--serve --remote` exports a fleet with a `host` label on every series;
-  `--once`, `--stream` and `--watch` still sample the host they run on and
-  refuse `--remote` rather than quietly reporting the wrong machine.
+  `--stream`, `--feed` and `--profile` sample the host they run on and refuse
+  `--remote` rather than quietly reporting the wrong machine.
 - `--remote` needs crabmon installed on the far end and non-interactive SSH
   (`BatchMode=yes`). It holds one session open and reads a stream of frames,
-  falling back to a process per sample if the far end predates `--stream`; a
+  falling back to `--stream`, and then to a process per sample, on a far end
+  that predates each; a
   fetch that does not answer within 15 s is killed rather than left to hang.
-  It applies to the TUI and to `--serve`, which exports a fleet. `--once`,
-  `--stream` and `--watch` sample the host they run on and refuse to be
-  combined with `--remote` or `--replay`.
+  It applies to the TUI, to `--serve`, which exports a fleet, and to `--once`,
+  `--watch`, `--doctor` and `--events`.
 - Temperature sensors depend on the OS exposing them; if none are available the
   panel says so.
 - Alert rules are evaluated in the TUI and, with `--alerts`, under `--serve`

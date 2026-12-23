@@ -5,25 +5,36 @@ pub mod backlight;
 pub mod bsd;
 pub mod cgroup;
 pub mod clock;
+pub mod command;
 pub mod containers;
 pub mod control;
+pub mod custom;
 pub mod deleted;
 pub mod diskstats;
 pub mod exits;
 pub mod fds;
 pub mod gpu;
+pub mod gpuprocs;
+pub mod hardware;
 pub mod identity;
 pub mod ioprio;
 pub mod irq;
 pub mod kmsg;
 pub mod kstack;
 pub mod kstat;
+pub mod limits;
+pub mod listen;
+pub mod loss;
 pub mod meminfo;
+pub mod mounts;
 pub mod netclass;
 pub mod netns;
 pub mod netstat;
 pub mod numa;
+pub mod peers;
+pub mod periodic;
 pub mod power;
+pub mod probe;
 pub mod procdetail;
 pub mod procfs;
 pub mod procgroup;
@@ -36,6 +47,7 @@ pub mod socgpu;
 pub mod sockets;
 pub mod storage;
 pub mod sysinfo_source;
+pub mod timers;
 pub mod units;
 pub mod waits;
 
@@ -219,6 +231,14 @@ pub struct ProcRow {
     /// over the threads. `None` unless the kernel's delay accounting is on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub io_wait: Option<f32>,
+    /// Share of the busiest GPU engine this process keeps busy, percent.
+    /// `None` unless `[procs] gpu` is on, for processes that cannot be looked
+    /// at, and for threads. See `metrics::gpuprocs`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<f32>,
+    /// GPU memory this process holds, bytes; see `gpu`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_mem: Option<u64>,
     /// What the container is called, where the runtime's files say —
     /// `postgres`, or `pod/container` under Kubernetes. Display and
     /// filtering only; `container` stays the identity.
@@ -302,6 +322,19 @@ pub struct NetIface {
     /// True for loopback, bridges, veth pairs, tunnels — excluded from the
     /// aggregate by default so VPN traffic is not counted twice.
     pub virtual_iface: bool,
+    /// What the link runs at, in Mbit/s. `None` where that is not known,
+    /// which is usual for Wi-Fi and tunnels, and where the link is down.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed_mbps: Option<u32>,
+}
+
+impl NetIface {
+    /// The busier direction as a share of the link's speed, 0..=1. Links are
+    /// as fast each way, so the two are not added up.
+    pub fn link_share(&self) -> Option<f64> {
+        let bits = f64::from(self.speed_mbps.filter(|s| *s > 0)?) * 1e6;
+        Some((self.rx_bps.max(self.tx_bps) * 8.0 / bits).clamp(0.0, 1.0))
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -332,9 +365,30 @@ pub struct DiskRow {
     /// Inodes can run out long before bytes do.
     pub inodes_total: u64,
     pub inodes_used: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    /// It stopped accepting writes, which filesystems do after an error.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub turned_read_only: bool,
+    /// Set where the mount no longer answers: how many seconds ago the
+    /// figures were true, or how long it has been silent if it never gave any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_secs: Option<u64>,
 }
 
 impl DiskRow {
+    /// What is wrong with the mount itself, as opposed to how full it is.
+    pub fn trouble(&self) -> Option<String> {
+        if let Some(secs) = self.stale_secs {
+            let age = crate::format::human_duration(secs);
+            return Some(match self.total {
+                0 => format!("not responding for {age}"),
+                _ => format!("not responding, figures {age} old"),
+            });
+        }
+        self.turned_read_only.then(|| "turned read-only".to_string())
+    }
+
     pub fn ratio(&self) -> f64 {
         ratio(self.used, self.total)
     }
@@ -550,10 +604,45 @@ pub struct Snapshot {
     /// Memory and CPU per NUMA node; empty on a machine with one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub numa: Vec<numa::NumaNode>,
+    /// Open files, processes and threads against the kernel's own ceilings.
+    /// `None` off Linux and in frames that predate it, as with those below.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<limits::SystemLimits>,
+    /// Listening sockets, fullest queue first. `None` until first read and
+    /// where `ss` is missing or `[listen]` is off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listeners: Option<Vec<listen::Listener>>,
+    /// Packets lost outside TCP.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loss: Option<loss::PacketLoss>,
+    /// Memory errors, CPU throttling and fans, where the machine reports any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<hardware::Hardware>,
+    /// systemd timers that are late. `None` where they are not watched, which
+    /// is not the same as all being on time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub late_timers: Option<Vec<timers::LateTimer>>,
+    /// What the commands of `[[metric]]` last said.
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "command::at_most::<_, _, { custom::MAX_METRICS }>"
+    )]
+    pub custom: Vec<custom::CustomMetric>,
+    /// How the services of `[[probe]]` last answered.
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "command::at_most::<_, _, { probe::MAX_PROBES }>"
+    )]
+    pub probes: Vec<probe::Probe>,
     /// Notes taken in this sample — from `N`, or `--annotate` on this
     /// machine. Each note is in one frame only.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<crate::notes::Note>,
+    /// Set where processes were left out because nobody was looking at them:
+    /// a fleet host's summary, or the matches of a search. Without it an
+    /// empty process list would read as a machine running nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial: Option<crate::link::Partial>,
     pub taken_at_unix: u64,
 }
 
@@ -593,7 +682,15 @@ impl Snapshot {
             deleted: self.deleted.clone(),
             clock: self.clock.clone(),
             numa: self.numa.clone(),
+            limits: self.limits,
+            listeners: self.listeners.clone(),
+            loss: self.loss,
+            hardware: self.hardware.clone(),
+            late_timers: self.late_timers.clone(),
+            custom: self.custom.clone(),
+            probes: self.probes.clone(),
             notes: self.notes.clone(),
+            partial: self.partial.clone(),
             taken_at_unix: self.taken_at_unix,
         }
     }
@@ -624,6 +721,11 @@ impl Snapshot {
     pub fn processes(&self) -> impl Iterator<Item = &ProcRow> {
         let distinguishable = self.procs.iter().any(|p| p.threads.is_some());
         self.procs.iter().filter(move |p| !distinguishable || p.threads.is_some())
+    }
+
+    /// How many processes there are, also where they were not all sent.
+    pub fn process_count(&self) -> usize {
+        self.partial.as_ref().map_or_else(|| self.processes().count(), |p| p.processes)
     }
 
     /// A unit's health by its id, `nginx.service`.
@@ -710,6 +812,11 @@ pub trait MetricSource {
         None
     }
 
+    /// When each frame of a recording was taken.
+    fn frame_times(&self) -> Option<&[u64]> {
+        None
+    }
+
     /// Jump to a position on the timeline. A no-op for live sources.
     fn seek(&mut self, _position: usize) {}
 
@@ -731,6 +838,22 @@ pub trait MetricSource {
     fn threads_switch(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         None
     }
+
+    /// How long the parts of a sample take, for sources that take them here.
+    fn timings(&self) -> Option<std::sync::Arc<crate::health::Timings>> {
+        None
+    }
+
+    /// What to ask of a far end that takes requests, and what it has said of
+    /// itself. `None` for every source that is not another crabmon.
+    fn demand(&self) -> Option<crate::link::Demand> {
+        None
+    }
+
+    /// What a fleet is to send of the hosts nobody has opened: everything, if
+    /// `everything` is needed of each; else what a search matches, or no
+    /// processes at all.
+    fn ask_fleet(&mut self, _everything: bool, _search: Option<&str>) {}
 
     /// A short description of why this source cannot currently sample, or
     /// `None` when it can.

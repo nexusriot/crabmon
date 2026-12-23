@@ -3,6 +3,8 @@
 //! the one panel that takes `&mut App`: it records the geometry it drew so a
 //! later mouse click can be mapped back to a row or a column header.
 
+pub mod checks;
+pub mod cost;
 pub mod cpu;
 pub mod disks;
 pub mod fleet;
@@ -136,8 +138,8 @@ impl Layout {
 /// reason `ALL_SORTS` and `ALL_ALERT_KINDS` exist: the config validator and
 /// the docs tests both need to know what the real set is, and a name that only
 /// appears inside the draw code is a name nothing can check.
-pub const SIDE_PANELS: [&str; 8] =
-    ["net", "psi", "kernel", "sensors", "disks", "power", "gpu", "cgroup"];
+pub const SIDE_PANELS: [&str; 9] =
+    ["net", "checks", "psi", "kernel", "sensors", "disks", "power", "gpu", "cgroup"];
 
 pub fn is_side_panel(name: &str) -> bool {
     SIDE_PANELS.contains(&name)
@@ -208,7 +210,10 @@ fn draw_popup(f: &mut Frame<'_>, size: Rect, app: &mut App) {
         Mode::Help => popups::help(f, size, app),
         Mode::Alerts => popups::alerts(f, size, app),
         Mode::AuditLog => popups::audit_log(f, size, app),
+        Mode::FleetSearch => popups::fleet_search(f, size, app),
+        Mode::Connections => popups::connections(f, size, app),
         Mode::Exits => popups::exits(f, size, app),
+        Mode::Cost => cost::draw(f, size, app),
         Mode::Profile => popups::profile(f, size, app),
         Mode::Events => popups::events(f, size, app),
         Mode::Seek => popups::seek(f, size, app),
@@ -360,6 +365,9 @@ fn draw_dashboard(f: &mut Frame<'_>, area: Rect, app: &mut App) {
 fn side_panel(app: &App, name: &str) -> Option<(&'static str, Constraint)> {
     Some(match name {
         "net" if app.cfg.panels.net => ("net", Constraint::Length(7)),
+        "checks" if app.cfg.panels.checks && checks::has_content(app) => {
+            ("checks", Constraint::Length(checks::height(app)))
+        }
         "sensors" if app.cfg.panels.sensors => ("sensors", Constraint::Length(7)),
         "disks" if app.cfg.panels.disks => ("disks", Constraint::Min(4)),
         "gpu" if app.cfg.panels.gpu && !app.snap.gpus.is_empty() => {
@@ -446,6 +454,7 @@ fn draw_panel(f: &mut Frame<'_>, area: Rect, app: &mut App, name: &str) {
         }
         "procs" => procs::draw(f, area, app),
         "net" => net::draw_detail(f, area, app),
+        "checks" => checks::draw(f, area, app),
         "sensors" => sensors::draw(f, area, app),
         "disks" => disks::draw(f, area, app),
         "gpu" => gpu::draw(f, area, app),

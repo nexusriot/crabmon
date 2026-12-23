@@ -36,7 +36,7 @@ percentages to mean anything.
 Sort by \fBpid\fR, \fBname\fR, \fBcpu\fR, \fBmem\fR, \fBvirt\fR,
 \fBdisk\fR, \fBtime\fR, \fBuser\fR, \fBstate\fR, \fBthreads\fR, \fBnice\fR,
 \fBfds\fR, \fBpss\fR, \fBgrowth\fR, \fBmajflt\fR, \fBswap\fR, \fBnet\fR,
-\fBwait\fR or \fBiowait\fR.
+\fBwait\fR, \fBiowait\fR, \fBgpu\fR or \fBgpumem\fR.
 .TP
 .BR \-a ", " \-\-ascending
 Sort ascending.
@@ -67,8 +67,8 @@ Do not capture mouse events.
 .TP
 .BR \-1 ", " \-\-once
 Print one snapshot to standard output and exit instead of starting the TUI.
-Always samples the host it runs on; combining it with \fB\-\-remote\fR or
-\fB\-\-replay\fR is refused rather than quietly reporting the wrong machine.
+With \fB\-\-remote\fR, one of each host, which every format names: a
+\fBremote\fR field, a last column or a heading. \fB\-\-replay\fR is refused.
 .TP
 .B \-\-format " " \fIFMT\fR
 Output format for \fB\-\-once\fR and \fB\-\-watch\fR: \fBjson\fR (the default, via \fB[export] format\fR),
@@ -91,7 +91,7 @@ Aggregate the process table: \fBnone\fR, \fBservice\fR, \fBcontainer\fR or
 .B \-\-columns " " \fILIST\fR
 Process-table columns, comma separated, overriding \fB[procs] columns\fR \(em
 e.g. \fBpid,user,cpu,mem,name\fR. Known columns: \fBmark\fR, \fBpid\fR,
-\fBuser\fR, \fBstate\fR, \fBcpu\fR, \fBtrend\fR, \fBwait\fR, \fBiowait\fR, \fBmem\fR, \fBvirt\fR,
+\fBuser\fR, \fBstate\fR, \fBcpu\fR, \fBtrend\fR, \fBwait\fR, \fBiowait\fR, \fBgpu\fR, \fBgpumem\fR, \fBmem\fR, \fBvirt\fR,
 \fBpss\fR, \fBswap\fR, \fBgrowth\fR, \fBmajflt\fR, \fBnet\fR, \fBthr\fR, \fBni\fR, \fBfd\fR,
 \fBdisk\fR, \fBtime\fR, \fBports\fR, \fBname\fR. An unknown name is an error rather than a column quietly missing
 from the table. \fBname\fR is always drawn last.
@@ -143,15 +143,26 @@ those firing on each; hooks and notifications fire for any host, with
 \fBCRABMON_HOST\fR naming it. \fB<\fR, \fB>\fR and \fBs\fR sort the
 table; the \fIalerts\fR key puts hosts that are not answering first, then
 the most rules firing.
+.PP
+Only the host that is open sends its processes; the others send a summary, unless
+a rule reads processes or their crabmon is older than 0.19, which the status
+column says. \fB/\fR in the table searches every host with a filter and says
+which have not answered. A host whose CPU, memory, swap, load or disk is far from
+the rest of its \fB[[fleet]]\fR group, of which at least four must answer, is
+marked \fB\(!=\fR.
+.PP
+\fB\-\-once\fR, \fB\-\-watch\fR, \fB\-\-watch\-rule\fR, \fB\-\-doctor\fR and
+\fB\-\-events\fR ask each host instead, and exit 3 if one could not be asked.
 .TP
 .B \-\-remote\-command " " \fICMD\fR
 Command to run on the remote host. Defaults to
-\fBcrabmon \-\-stream \-\-refresh\fR \fIMS\fR, or, when \fB[remote] stream\fR
-is false or the far end predates \fB\-\-stream\fR,
+\fBcrabmon \-\-feed \-\-refresh\fR \fIMS\fR; to the same with \fB\-\-stream\fR
+on a far end that predates it; and, when \fB[remote] stream\fR is false or the
+far end predates that too, to
 \fBcrabmon \-\-once \-\-refresh 200 \-\-format json \-\-top 0 \-\-filter=''\fR.
-An explicit command is never second-guessed: one containing \fB\-\-stream\fR
-as a word of its own is read as a stream, and anything else must print one
-frame and exit \(em e.g. \fB/opt/crabmon/bin/crabmon \-\-stream\fR for a
+An explicit command is never second-guessed: one containing \fB\-\-feed\fR
+or \fB\-\-stream\fR as a word of its own is read as a stream, and anything else must print one
+frame and exit \(em e.g. \fB/opt/crabmon/bin/crabmon \-\-feed\fR for a
 crabmon that is not on the far end's \fBPATH\fR.
 .TP
 .B \-\-ssh\-option " " \fIOPT\fR
@@ -188,8 +199,13 @@ are handled concurrently and capped; past the cap callers get 503.
 Print one complete JSON snapshot per line, forever. Recording limits do not
 trim transport frames: remote filters and alerts need every process. Command
 arguments follow [export] redact_commands (true by default), so remote cmd:
-filters see redacted arguments unless that setting is disabled remotely. This is what \fB\-\-remote\fR runs on the far end, and it is
+filters see redacted arguments unless that setting is disabled remotely. It is
 usable on its own as a collector. Samples this host only.
+.TP
+.B \-\-feed
+The same for another crabmon: this is what \fB\-\-remote\fR runs on the far
+end. A first line gives the version, and lines on standard input ask for full
+frames, summaries without processes, or only the processes a filter matches.
 .TP
 .B \-\-alerts
 With \fB\-\-serve\fR or \fB\-\-stream\fR, evaluate the \fB[[alert]]\fR rules
@@ -224,6 +240,21 @@ restarted. The page runs no scripts and loads nothing, so it opens offline,
 and it leaves out command lines and environments, so it can be attached to a
 ticket. Long recordings keep each stretch's peak rather than its average.
 .TP
+.BI \-\-test\-rules " PATH"
+Run the config's \fB[[alert]]\fR rules over a recording and print when each
+would have fired, for how long, and how near the others came. A rule the
+recording has no figures for is \(lqnot measured\(rq. No hook runs. Exits 1 if
+any rule fired, 0 if none did, 2 if the recording could not be read.
+\fB\-\-format json\fR prints it as JSON.
+.TP
+.BI \-\-from " TIME" "\fR, \fP" \-\-to " TIME"
+Read only this part of the recording given to \fB\-\-replay\fR,
+\fB\-\-report\fR, \fB\-\-diff\fR or \fB\-\-test\-rules\fR. A time is
+\(lq2026-12-22 03:00\(rq, \fB03:00\fR (the last one before the recording
+ends), \fB@\fIUNIX\fR, or an age such as \fB2h\fR, counted back from its end.
+Times are UTC. Any of the four also takes the directory
+\fB\-\-record\-rotate\fR writes, as one recording.
+.TP
 .BI \-\-annotate " TEXT"
 Leave a note for every crabmon sampling this machine, and exit. It is
 appended to \fI$XDG_STATE_HOME/crabmon/notes\fR, which a running crabmon
@@ -235,7 +266,7 @@ recording. \fBN\fR does the same from the interface.
 Print the events timeline and exit, oldest first, times in UTC. It holds what
 the interface and any headless crabmon with \fB\-\-alerts\fR saw, in earlier
 runs as well as this one. With \fB\-\-format json\fR, one object per line; with
-\fB\-\-remote\fR, only those hosts.
+\fB\-\-remote\fR, what those hosts have kept and what this one saw of them.
 .TP
 .BI \-\-since " AGE"
 With \fB\-\-events\fR: only the last \fIAGE\fR of it, such as \fB90m\fR,
@@ -247,6 +278,11 @@ and exit. \fB\-\-format json\fR is available. Each figure is time in the
 function itself, not in what it called. Needs Linux, and root or a
 \fBkernel.perf_event_paranoid\fR of 2 or less for your own processes, in which
 case kernel functions are left out.
+.TP
+.BI \-\-stacks " FORM"
+With \fB\-\-profile\fR: who called what, as a \fBtree\fR, or \fBfolded\fR for
+flame graph tools. Calls are followed by frame pointers, and the share of
+samples whose callers were lost is stated.
 .TP
 .B \-\-doctor
 Report what this machine will and will not let crabmon see \(em whether
@@ -334,7 +370,13 @@ and its kernel stack (which needs root), taken from a thread in \fBD\fR state
 when there is one.
 .TP
 .B p
-In the detail pane: profile the process, as \fB\-\-profile\fR does.
+In the detail pane: profile the process, as \fB\-\-profile\fR does. Then
+\fBt\fR shows who called what.
+.TP
+.B w
+Connections on this machine by process and peer: how many, in which state, how
+fast, and the slowest round trip. Looked for only while open, and never
+recorded.
 .TP
 .B W
 Show the fleet table, or go back to the dashboard from it. Only meaningful
@@ -407,6 +449,12 @@ which works through SSH and tmux.
 .TP
 .B L
 Show the local log of actions crabmon has taken.
+.TP
+.B D
+Show what crabmon itself costs: how long each part of a sample takes, averaged
+while the popup is open, what sampling half as often would save, and the
+setting that turns a part down. It is elapsed time on the sampling thread;
+drawing and what other threads read are not in it. It changes nothing.
 .TP
 .B X
 List the commands whose processes exited most in the last minute (the
@@ -576,6 +624,8 @@ net>1M             TCP bytes per second (needs [procs] net); rx> tx>
 majflt>10          major page faults per second
 wait>20            % of a CPU queued for one (needs [procs] wait)
 iowait>20          % of a CPU blocked on disk (needs delay accounting)
+gpu>20             % of the busiest GPU engine (needs [procs] gpu)
+gpumem>1G          GPU memory held (needs [procs] gpu)
 .fi
 .PP
 A process that does not report a value never satisfies a comparison on it: a
@@ -607,7 +657,7 @@ Maximum bytes per incoming SSH or recording frame, default 33554432 (32 MiB). Ov
 Refresh interval in milliseconds, clamped to 200\-10000. Default 800.
 .TP
 .B sort_by
-Sort column (pid, name, cpu, mem, virt, disk, time, user, state, threads, nice, fds, pss, growth, majflt, swap, net, wait, iowait). Default cpu.
+Sort column (pid, name, cpu, mem, virt, disk, time, user, state, threads, nice, fds, pss, growth, majflt, swap, net, wait, iowait, gpu, gpumem). Default cpu.
 .TP
 .B sort_desc
 Sort descending. Default true.
@@ -655,7 +705,7 @@ Samples kept per chart, clamped to 16\-4096. Default 240.
 .TP
 .B panel_order
 Draw order of the right-hand column. Default
-.BR net ", " psi ", " kernel ", " sensors ", " disks ", " power ", " gpu ", " cgroup .
+.BR net ", " checks ", " psi ", " kernel ", " sensors ", " disks ", " power ", " gpu ", " cgroup .
 .SS [thresholds]
 .B warn
 and
@@ -668,9 +718,9 @@ are the same, as a fraction of each sensor's critical temperature (0.75 and
 0.9).
 .SS [panels]
 .BR header ", " cpu ", " mem ", " procs ", " net ", " sensors ", " disks ", "
-.BR gpu ", " cgroup ", " psi ", " kernel " and " power
+.BR gpu ", " cgroup ", " psi ", " kernel ", " checks " and " power
 each switch a panel off when set to false. All default to true. The
-.BR psi ", " power ", " gpu " and " cgroup
+.BR psi ", " power ", " gpu ", " checks " and " cgroup
 panels are additionally hidden when the machine has nothing to report.
 .SS [gpu]
 .B enabled
@@ -752,7 +802,7 @@ is where segments go when the flag names no directory.
 .B columns
 fixes the column order instead of fitting the terminal width. Names are
 \fBmark\fR, \fBpid\fR, \fBuser\fR, \fBstate\fR, \fBcpu\fR, \fBtrend\fR,
-\fBwait\fR, \fBiowait\fR, \fBmem\fR, \fBpss\fR, \fBswap\fR, \fBgrowth\fR, \fBmajflt\fR, \fBnet\fR, \fBvirt\fR, \fBthr\fR, \fBni\fR,
+\fBwait\fR, \fBiowait\fR, \fBgpu\fR, \fBgpumem\fR, \fBmem\fR, \fBpss\fR, \fBswap\fR, \fBgrowth\fR, \fBmajflt\fR, \fBnet\fR, \fBvirt\fR, \fBthr\fR, \fBni\fR,
 \fBfd\fR, \fBdisk\fR, \fBtime\fR, \fBports\fR and \fBname\fR; COMMAND is always drawn last and
 unknown names are ignored. Empty (the default) fits as many as will go.
 .B fds_interval_ms
@@ -789,6 +839,13 @@ reads every thread's run-queue wait from \fI/proc/<tid>/schedstat\fR for the
 threads. One small read per thread per sample, so off by default. The
 \fBIOW%\fR column, time blocked on disk, needs no option but the kernel's
 delay accounting (\fBsysctl kernel.task_delayacct=1\fR).
+.B gpu
+measures each process's use of the GPU for the \fBGPU%\fR and \fBGPUMEM\fR
+columns: the share of the busiest engine of the busiest card, and the memory it
+holds there. AMD and Intel cards are read from \fI/proc/<pid>/fdinfo\fR; NVIDIA
+ones from \fBnvidia\-smi pmon\fR, where \fB[gpu] nvidia_smi\fR is on. Every two
+seconds on a thread of its own, and off by default, because it looks at every
+open descriptor. Other users' processes need root. Linux.
 .B exits
 hears every process exit from the kernel's per-exit accounting (taskstats),
 for the \fBX\fR popup, \fBexits\fR alert rules and the exporter's
@@ -817,6 +874,11 @@ happened before crabmon started are not counted toward a loop.
 they are marked \fB(user)\fR and restarted, reset and read through the user
 manager.
 .PP
+.B timer_grace_secs
+(default 900) is how far past its next run a timer has to be to count as late;
+0 stops watching timers. Timers that are disabled or have no next run are left
+out. Needs systemd 249 or later.
+.PP
 .B redact_logs
 (default true) hides credential values in the journal lines units in trouble
 carry, on the unit's own machine before they reach a snapshot: the value
@@ -824,6 +886,12 @@ after a credential-looking \fIkey\fB=\fR, \fIkey\fB:\fR or quoted JSON
 key, the credential after an \fBAuthorization:\fR scheme, bearer tokens,
 and URL user and password. The words around them are kept, since a journal
 line is the reason a unit is down.
+.SS [listen]
+.B enabled
+(default true) reads how full each listening socket's queue is with
+\fBss\fR, every
+.B interval_secs
+seconds (default 5, and at least 5) on a thread of its own. Linux.
 .SS [smart]
 .B enabled
 (default false) reads disk health from SMART through \fBsmartctl\fR
@@ -859,8 +927,8 @@ own processes can be looked at.
 .SS [remote]
 .B stream
 holds one SSH session open and reads a stream of frames instead of starting a
-process per sample, falling back automatically when the far end predates
-\fB\-\-stream\fR. Default true.
+process per sample, falling back automatically when the far end is too old.
+Default true.
 .PP
 .B ssh_options
 is a list of \fBssh_config\fR options passed as \fB\-o\fR on every
@@ -897,6 +965,10 @@ keeps the events timeline across restarts (on by default); \fBpath\fR
 overrides the default, \fIevents.jsonl\fR beside the action log; and
 .B max_bytes
 bounds it as it does the action log.
+.B remember_alerts
+(on by default) keeps what has been announced across restarts too, so that one
+neither pages again about an alert that is still firing nor forgets to say that
+one is over.
 .SS [[filter_preset]]
 Each table binds a
 .B name
@@ -936,6 +1008,46 @@ and
 .BR end ,
 like \fB2026\-11\-20T02:00Z\fR \(em all in UTC. A malformed window
 stops crabmon at start; a reload keeps the old windows instead.
+.SS [[metric]]
+Each table is a command that prints numbers, run through \fBsh \-c\fR on a
+thread of its own.
+.B name
+is what the number is called in the \fBchecks\fR panel, in rules and in the
+exporter: letters, digits, \fB_\fR, \fB\-\fR and \fB.\fR.
+.B command
+prints one number, or lines of \fIname value\fR.
+.B interval_secs
+is the time from the end of one run to the start of the next (default 30), and
+.B timeout_secs
+how long one may take before it is killed with all it started (default 10, at
+most 300).
+.B unit
+is written after the number; \fBB\fR and \fB%\fR are formatted as sizes and
+percentages.
+.PP
+One that fails, hangs, prints more than 64 KiB or prints anything else is
+unavailable, with the reason, and not zero. At most 32 tables, and 32 values of
+each. The command is never in a snapshot, and none is ever taken from one.
+.SS [[probe]]
+Each table is a service to check, on a thread of its own:
+.B tcp
+is \fIhost\fB:\fIport\fR to connect to, or
+.B url
+an \fBhttp://\fR or \fBhttps://\fR address to ask for with \fBcurl\fR, on whose
+standard input it is given. Redirects are not followed.
+.B name
+is what it is called, and the only one of these to appear in a snapshot.
+.B status
+is the HTTP status that counts as up (default 0: any from 200 to 399).
+.B greets
+is for a \fBtcp\fR service that speaks first, as SSH and SMTP do, and waits for
+it to: a program that hangs still has its connections accepted.
+.B interval_secs
+(default 30) and
+.B timeout_secs
+(default 5, at most 60) are as above. The days left on a certificate need curl
+7.88 or later. At most 64 tables. Changes to these and to \fB[[metric]]\fR take
+effect at the next start.
 .SS [[notify]]
 Each table posts every alert transition \(em of every rule, with or without a
 \fBcommand\fR, outside a silence \(em to one destination.
@@ -951,22 +1063,29 @@ is sent as \fBAuthorization: Bearer\fR when set;
 limits it to rules by name (empty: every rule); and
 .B cleared
 posts recoveries too (default true).
+.B min_severity
+limits it to rules of at least that \fIseverity\fR (default \fBinfo\fR, every
+rule), and
+.B group_secs
+collects what happens in that many seconds into one message (default 0, each
+at once).
 .B name
 labels it in messages. The post is made by \fBcurl\fR, which must be
 installed, with the URL, token and body on its standard input rather than its
-command line; a failed post is reported, and one taking over 15 seconds is
+command line; a failed post is tried twice more and then reported, and one taking over 15 seconds is
 abandoned. A target crabmon cannot use stops it at start.
 .SS [[alert]]
 Each table defines one rule:
 .IR name ", " kind ", " threshold ", " hysteresis ", " for_secs ", " over_secs ", " below ", " target ", "
-.IR query ", " command " and " command_clear .
+.IR query ", " each ", " severity ", " repeat_secs ", " command " and " command_clear .
 .I kind
 is one of
 .IR cpu ", " mem ", " swap ", " load ", " disk ", " temp ", " gpu ", " psi ", "
 .IR io ", " net ", " fd ", " proc ", " trend ", " fillin ", " cgroup ", "
 .IR kernel ", " cputime ", " vm ", " throttle ", " oomkill ", " tcp ", " storage ", "
 .IR unit ", " battery ", " soc ", " anomaly ", " exits ", " deleted ", "
-.IR clock " or " numa .
+.IR clock ", " numa ", " mount ", " limits ", " listen ", " loss ", "
+.IR pidlimit ", " hardware ", " timer ", " custom ", " probe ", " latency " or " cert .
 .I deleted
 is the bytes of disk held by files that were deleted and are still in use, on
 the mount \fItarget\fR names or on all of them.
@@ -978,6 +1097,41 @@ be made).
 is the worst node's \fBmem\fR (percent in use, the default), \fBcpu\fR
 (percent) or \fBspill\fR (bytes per second allocated on another node instead);
 \fBmem.1\fR is node 1. It is quiet on a machine with one node.
+.I mount
+counts mounts that have turned read-only or stopped responding; \fItarget\fR
+is a mount point, and empty is all of them.
+.I limits
+is the percentage in use of the kernel's ceiling on \fBfiles\fR, \fBpids\fR
+or \fBthreads\fR; empty takes the highest.
+.I listen
+is how full a listening socket's accept queue is, in percent; \fItarget\fR is
+a port or a program, and empty takes the fullest. At 100 new connections are
+dropped.
+.I loss
+is packets lost per second outside TCP: \fBudp\fR (the socket's buffer was
+full), \fBsoftnet\fR (dropped before any protocol saw them), or both.
+.I pidlimit
+is the percentage of its limit on processes and threads that a container or
+unit is using.
+.I hardware
+is \fBecc\fR (corrected memory errors since boot), \fBuncorrected\fR,
+\fBthrottle\fR (times a CPU slowed for its temperature in the last minute) or
+\fBfan\fR (fans that stopped after being seen turning); empty adds them up.
+.I timer
+counts systemd timers past their next run by more than \fB[units]
+timer_grace_secs\fR; \fItarget\fR names one.
+.I custom
+is a number from a \fB[[metric]]\fR; \fItarget\fR is its name, or
+\fIname\fB/\fIvalue\fR for one of several. Of several it is the highest, or
+with \fBbelow\fR the lowest.
+.I probe
+is 1 while a \fB[[probe]]\fR finds its service up and 0 while it does not, so it
+is written with \fBbelow\fR and a threshold of 1;
+.I latency
+is how many milliseconds the service took to answer; and
+.I cert
+is how many days its certificate has left. \fItarget\fR names the probe, and
+empty is all of them.
 .I exits
 is processes exiting per second over the last minute: \fItarget\fR is
 \fBall\fR (the default), \fBshort\fR (lived under a second) or \fBfailed\fR
@@ -1066,6 +1220,15 @@ processes' series to follow: \fBrss\fR (the default), \fBcpu\fR or
 \fBrss\fR, bytes per second for \fBio\fR, percentage points for \fBcpu\fR
 \(em and a \fItarget\fR naming no series measures nothing rather than
 quietly reporting \fBrss\fR under another name.
+.I each
+keeps every mount, container, unit, sensor, interface or process the rule
+covers apart, with its own hold time and its own messages, instead of watching
+only the worst; a silence can then name one, as \fIrule\fB:\fIsubject\fR.
+It is refused for a kind that has one thing to measure.
+.I severity
+is \fBinfo\fR, \fBwarning\fR (the default) or \fBcritical\fR.
+.I repeat_secs
+says a rule again at that interval while it keeps firing (default 0, never).
 A rule fires only once its condition has held for \fIfor_secs\fR seconds, and
 its \fIcommand\fR runs once per activation. \fIcommand_clear\fR runs once when
 it recovers \(em both only outside a silence (see \fB[[silence]]\fR) \(em and
@@ -1092,7 +1255,12 @@ for the flight recording a firing opened and the readable summary beside it,
 and
 .B CRABMON_DETAIL
 \(em for a \fBunit\fR rule, the failing unit's last journal lines, which
-\fB[[notify]]\fR posts under the message.
+\fB[[notify]]\fR posts under the message \(em
+.BR CRABMON_SEVERITY ,
+.B CRABMON_SUBJECT
+(which one an \fIeach\fR rule is about) and
+.B CRABMON_REMINDER
+(how many seconds a repeated alert has been firing).
 Every one is always set, empty where it does not apply, so a hook written with
 \fBset \-u\fR need not guess which exist. Output goes nowhere and the hook is
 not waited on: one that blocks the sampler is worse than no hook at all.
@@ -1244,6 +1412,10 @@ Invalid command line; a \fB[[notify]]\fR target that cannot deliver; a
 \fB\-\-watch\fR that cannot be run \(em a malformed query or rule, or a
 \fBdisk\fR or \fBfillin\fR rule naming a mount crabmon does not measure, or a
 \fBunit\fR or \fBkernel\fR rule whose source cannot be read here.
+.TP
+.B 3
+With \fB\-\-remote\fR: a host could not be asked. The others' results are
+printed all the same. A watch that matched still exits 1.
 .SH FILES
 .TP
 .I ~/.config/crabmon/config.toml
@@ -1258,6 +1430,14 @@ restarts and \fBreset\-failed\fRs, unless
 .I ~/.local/state/crabmon/events.jsonl
 The events timeline, unless \fB[events] path\fR says otherwise; moved to
 \fIevents.jsonl.1\fR at \fB[events] max_bytes\fR.
+.TP
+.I ~/.local/state/crabmon/alerts-*.json
+Which alerts have been announced, unless \fB[events] remember_alerts\fR is off.
+.SH SIGNALS
+With \fB\-\-alerts\fR, \fBSIGHUP\fR re-reads the configuration and applies its
+rules, silences and notification targets, unless crabmon was started from a
+terminal, whose loss it then means. \fBSIGTERM\fR sends what is waiting to be
+sent and exits.
 .SH SEE ALSO
 .BR htop (1),
 .BR top (1),

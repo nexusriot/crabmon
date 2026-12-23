@@ -1,8 +1,9 @@
 //! Monitoring another machine over SSH.
 //!
 //! `crabmon --remote host` runs `crabmon --once` on the far end and parses its
-//! JSON, so the whole UI works against a remote host with no daemon, no open
-//! port and no protocol of its own. The refresh interval is bounded by the SSH
+//! JSON, so the whole UI works against a remote host with no daemon and no open
+//! port. Where the far end is new enough it runs `crabmon --feed` instead, one
+//! session for as long as it is watched; see `link`. The refresh interval is bounded by the SSH
 //! round trip, not by the sampler.
 
 use crate::frame::{self, Line};
@@ -11,12 +12,18 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
+use crate::link::{Demand, FarEnd};
 use crate::metrics::{MetricSource, SharedSnapshot, Snapshot};
 
-/// Whether a `--remote-command` asks crabmon to stream: `--stream` as a word
-/// of its own, `/opt/bin/crabmon --stream --refresh 1000`.
+/// Whether a `--remote-command` asks crabmon to go on: `--stream` or `--feed`
+/// as a word of its own, `/opt/bin/crabmon --stream --refresh 1000`.
 pub fn command_streams(command: &str) -> bool {
-    command.split_whitespace().any(|w| w == "--stream")
+    command.split_whitespace().any(|w| w == "--stream" || w == "--feed")
+}
+
+/// Whether it also listens, and so is to have a stdin.
+fn command_feeds(command: &str) -> bool {
+    command.split_whitespace().any(|w| w == "--feed")
 }
 
 /// What the far end runs when it is only asked for a single frame.
@@ -39,25 +46,46 @@ pub fn stream_command(refresh_ms: u64) -> String {
     format!("crabmon --stream --refresh {refresh_ms}")
 }
 
-/// Whether an error from the far end means "this crabmon is too old to stream"
-/// rather than something worth reporting.
+/// The same with requests; see `link`.
+pub fn feed_command(refresh_ms: u64) -> String {
+    format!("crabmon --feed --refresh {refresh_ms}")
+}
+
+/// What an older crabmon is asked instead. It has no greeting, so its version
+/// is asked for first; every one has printed `crabmon X.Y.Z` for that.
+fn versioned_stream_command(refresh_ms: u64) -> String {
+    format!("crabmon --version; {}", stream_command(refresh_ms))
+}
+
+/// Whether an error from the far end means "this crabmon is too old for
+/// `flag`" rather than something worth reporting.
 ///
 /// Falling back on *any* failure would paper over a genuinely broken host; this
 /// only matches the argument parser refusing the flag.
-pub fn is_unsupported_flag(stderr: &str) -> bool {
+pub fn is_unsupported_flag(stderr: &str, flag: &str) -> bool {
     let s = stderr.to_lowercase();
     (s.contains("unknown option") || s.contains("unrecognized") || s.contains("unrecognised"))
-        && s.contains("stream")
+        && s.contains(flag)
+}
+
+/// The line of an error output to act on: a refused flag wherever it is, since
+/// ssh may have printed warnings of its own first; else the first there is.
+fn telling_line(stderr: &str) -> Option<&str> {
+    let lines = || stderr.lines().map(str::trim).filter(|l| !l.is_empty());
+    let refused = |l: &&str| is_unsupported_flag(l, "feed") || is_unsupported_flag(l, "stream");
+    lines().find(refused).or_else(|| lines().next())
 }
 
 /// A frame stream from one long-lived SSH session.
 struct Stream {
     child: Child,
     frames: Receiver<Result<Snapshot, String>>,
+    demand: Demand,
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
+        self.demand.disconnect();
         // The reader thread ends when the pipe closes, which killing the child
         // does; without this an abandoned ssh keeps running until the far end
         // notices.
@@ -88,10 +116,15 @@ pub struct RemoteSource {
     remote_command: String,
     /// Read the command's output as a stream of frames rather than one.
     stream_wanted: bool,
-    /// The command was chosen by us and may be swapped for the one-shot form
-    /// when the far end is too old to stream. An explicit `--remote-command`
-    /// is never second-guessed.
-    may_fall_back: bool,
+    /// The command was chosen by us, for this refresh, and may be swapped for
+    /// an older form when the far end is too old for it. An explicit
+    /// `--remote-command` is never second-guessed.
+    fall_back: Option<u64>,
+    /// How often a host that has to be asked for each sample is asked, however
+    /// often this is polled. Zero leaves that to whoever polls.
+    ask_every: Duration,
+    asked: Option<std::time::Instant>,
+    demand: Demand,
     ssh_options: Vec<String>,
     stream: Option<Stream>,
     /// Earliest a dropped stream may be reopened, and how many times in a row
@@ -221,15 +254,26 @@ fn oversized(limit: usize) -> String {
     format!("{TOO_LARGE} ({limit})")
 }
 
-fn forward_frames(mut reader: impl BufRead, tx: mpsc::SyncSender<Frame>, limit: usize) {
+fn forward_frames(
+    mut reader: impl BufRead,
+    tx: mpsc::SyncSender<Frame>,
+    limit: usize,
+    greeted: impl Fn(FarEnd),
+) {
     let mut buf = Vec::new();
     loop {
         let frame = match frame::read_line(&mut reader, &mut buf, limit) {
             Ok(Line::End) => break,
             Ok(Line::Oversized(_)) => Err(oversized(limit)),
             Ok(Line::Data(_)) if buf.iter().all(u8::is_ascii_whitespace) => continue,
-            Ok(Line::Data(_)) => serde_json::from_slice::<Snapshot>(&buf)
-                .map_err(|e| format!("unparseable frame: {e}")),
+            Ok(Line::Data(_)) => {
+                if let Some(far) = FarEnd::parse(&buf) {
+                    greeted(far);
+                    continue;
+                }
+                serde_json::from_slice::<Snapshot>(&buf)
+                    .map_err(|e| format!("unparseable frame: {e}"))
+            }
             Err(e) => {
                 let _ = tx.send(Err(format!("stream read: {e}")));
                 break;
@@ -255,7 +299,10 @@ impl RemoteSource {
             losses: Default::default(),
             remote_command: remote_command.unwrap_or_else(|| ONE_SHOT_COMMAND.to_string()),
             stream_wanted: streams,
-            may_fall_back: false,
+            fall_back: None,
+            ask_every: Duration::ZERO,
+            asked: None,
+            demand: Demand::default(),
             ssh_options,
             stream: None,
             retry_at: None,
@@ -266,15 +313,23 @@ impl RemoteSource {
         }
     }
 
-    /// Hold one SSH session open and read frames from it. Falls back to a
-    /// process per sample if the far end does not understand `--stream`.
+    /// Hold one SSH session open and read frames from it. Falls back to
+    /// `--stream`, and then to a process per sample, if that is all the far
+    /// end understands.
     pub fn streaming(target: &str, refresh_ms: u64, ssh_options: Vec<String>) -> Self {
         RemoteSource {
-            remote_command: stream_command(refresh_ms),
+            remote_command: feed_command(refresh_ms),
             stream_wanted: true,
-            may_fall_back: true,
+            fall_back: Some(refresh_ms),
             ..RemoteSource::new(target, None, ssh_options)
         }
+    }
+
+    /// Poll as often as is useful for frames that arrive by themselves,
+    /// without asking a host that sends none for more than one in `interval`.
+    pub fn asked_every(mut self, interval: Duration) -> Self {
+        self.ask_every = interval;
+        self
     }
 
     pub fn with_frame_limit(mut self, limit: usize) -> Self {
@@ -289,9 +344,10 @@ impl RemoteSource {
     /// Start (or restart) the SSH session behind a stream.
     fn open_stream(&mut self) -> Result<(), String> {
         let args = ssh_args(&self.target, &self.ssh_options, &self.remote_command);
+        let feeds = command_feeds(&self.remote_command);
         let mut child = Command::new("ssh")
             .args(&args)
-            .stdin(Stdio::null())
+            .stdin(if feeds { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -305,19 +361,19 @@ impl RemoteSource {
         let err_tx = tx.clone();
         std::thread::spawn(move || {
             let prefix = read_prefix(stderr, 8192);
-            if let Some(first) =
-                String::from_utf8_lossy(&prefix).lines().map(str::trim).find(|s| !s.is_empty())
-            {
-                let _ = err_tx.send(Err(first.to_owned()));
+            if let Some(line) = telling_line(&String::from_utf8_lossy(&prefix)) {
+                let _ = err_tx.send(Err(line.to_owned()));
             }
         });
 
         let limit = self.max_frame_bytes;
+        let met = self.demand.clone();
         std::thread::spawn(move || {
-            forward_frames(BufReader::new(stdout), tx, limit);
+            forward_frames(BufReader::new(stdout), tx, limit, |far| met.meet(far));
         });
 
-        self.stream = Some(Stream { child, frames: rx });
+        self.demand.connect(child.stdin.take());
+        self.stream = Some(Stream { child, frames: rx, demand: self.demand.clone() });
         Ok(())
     }
 
@@ -326,7 +382,7 @@ impl RemoteSource {
     /// previous frame rather than freezing the interface.
     fn drain_stream(&mut self) -> Option<Snapshot> {
         let mut newest = None;
-        let mut dead = false;
+        let (mut dead, mut fell_back) = (false, false);
         if let Some(stream) = &self.stream {
             loop {
                 match stream.frames.try_recv() {
@@ -346,12 +402,21 @@ impl RemoteSource {
                         break;
                     }
                     Ok(Err(e)) => {
-                        // A stale crabmon on the far end: drop to one frame per
-                        // sample rather than showing nothing at all.
-                        if self.may_fall_back && is_unsupported_flag(&e) {
-                            self.remote_command = ONE_SHOT_COMMAND.to_string();
-                            self.stream_wanted = false;
-                            self.may_fall_back = false;
+                        // An older crabmon on the far end: ask for what it can
+                        // do rather than showing nothing at all.
+                        let refused = |flag| is_unsupported_flag(&e, flag);
+                        if let Some(refresh_ms) = self.fall_back
+                            && (refused("feed") || refused("stream"))
+                        {
+                            fell_back = true;
+                            self.demand.meet(FarEnd::default());
+                            if refused("feed") {
+                                self.remote_command = versioned_stream_command(refresh_ms);
+                            } else {
+                                self.remote_command = ONE_SHOT_COMMAND.to_string();
+                                self.stream_wanted = false;
+                                self.fall_back = None;
+                            }
                         } else {
                             self.last_error = Some(format!("{}: {e}", self.target));
                         }
@@ -369,6 +434,11 @@ impl RemoteSource {
             self.stream = None;
             self.failures = self.failures.saturating_add(1);
             self.retry_at = Some(std::time::Instant::now() + reconnect_delay(self.failures));
+        }
+        if fell_back {
+            // It answered; there is nothing to wait for.
+            self.failures = 0;
+            self.retry_at = None;
         }
         if newest.is_some() {
             // A session that is producing frames is working; the next drop
@@ -466,6 +536,10 @@ impl MetricSource for RemoteSource {
                 return self.last_good.clone().unwrap_or_default();
             }
         }
+        if self.asked.is_some_and(|at| at.elapsed() < self.ask_every) {
+            return self.last_good.clone().unwrap_or_default();
+        }
+        self.asked = Some(std::time::Instant::now());
         match self.fetch() {
             Ok(snap) => {
                 self.last_error = None;
@@ -488,6 +562,10 @@ impl MetricSource for RemoteSource {
 
     fn frame_id(&self) -> Option<u64> {
         Some(self.frames)
+    }
+
+    fn demand(&self) -> Option<Demand> {
+        Some(self.demand.clone())
     }
 
     fn is_local(&self) -> bool {
@@ -677,7 +755,7 @@ mod tests {
     #[test]
     fn a_streaming_source_runs_one_long_lived_command() {
         let src = RemoteSource::streaming("host", 1000, vec![]);
-        assert_eq!(src.command(), "crabmon --stream --refresh 1000");
+        assert_eq!(src.command(), "crabmon --feed --refresh 1000");
         assert!(src.label().unwrap().starts_with("streaming host"));
     }
 
@@ -700,7 +778,7 @@ mod tests {
         tx.send(Err("crabmon: unknown option: --stream".to_string())).unwrap();
         drop(tx);
         let child = Command::new("true").spawn().unwrap();
-        src.stream = Some(Stream { child, frames: rx });
+        src.stream = Some(Stream { child, frames: rx, demand: Demand::default() });
         assert!(src.drain_stream().is_none());
         assert_eq!(src.command(), cmd);
         assert!(src.last_error.is_some(), "and says why it has no frames");
@@ -708,12 +786,12 @@ mod tests {
 
     #[test]
     fn only_the_parser_refusing_the_flag_triggers_a_fallback() {
-        assert!(is_unsupported_flag("crabmon: unknown option: --stream"));
-        assert!(is_unsupported_flag("CRABMON: UNRECOGNIZED OPTION --STREAM"));
+        assert!(is_unsupported_flag("crabmon: unknown option: --stream", "stream"));
+        assert!(is_unsupported_flag("CRABMON: UNRECOGNIZED OPTION --STREAM", "stream"));
         // Everything else is a real failure and must be reported, not hidden.
-        assert!(!is_unsupported_flag("ssh: connect to host x port 22: No route to host"));
-        assert!(!is_unsupported_flag("bash: crabmon: command not found"));
-        assert!(!is_unsupported_flag("crabmon: unknown option: --nonsense"));
+        assert!(!is_unsupported_flag("ssh: connect to host x port 22: No route to host", "stream"));
+        assert!(!is_unsupported_flag("bash: crabmon: command not found", "stream"));
+        assert!(!is_unsupported_flag("crabmon: unknown option: --nonsense", "stream"));
     }
 
     #[test]
@@ -724,12 +802,30 @@ mod tests {
         drop(tx);
         // A child we control, so the test never touches the network.
         let child = Command::new("true").spawn().unwrap();
-        src.stream = Some(Stream { child, frames: rx });
+        src.stream = Some(Stream { child, frames: rx, demand: Demand::default() });
 
         assert!(src.drain_stream().is_none());
         assert!(!src.stream_wanted, "it should stop asking for a stream");
         assert_eq!(src.command(), ONE_SHOT_COMMAND);
         assert!(src.last_error.is_none(), "an expected fallback is not an error");
+    }
+
+    #[test]
+    fn a_far_end_too_old_to_be_asked_is_streamed_from_at_once() {
+        let mut src = RemoteSource::streaming("host", 800, vec![]);
+        let (tx, rx) = mpsc::channel();
+        // ssh prints warnings of its own ahead of what crabmon said.
+        let stderr = "Warning: Permanently added 'host'\ncrabmon: unknown option: --feed\nTry";
+        tx.send(Err(telling_line(stderr).unwrap().to_string())).unwrap();
+        drop(tx);
+        let child = Command::new("true").spawn().unwrap();
+        src.stream = Some(Stream { child, frames: rx, demand: Demand::default() });
+
+        assert!(src.drain_stream().is_none());
+        assert_eq!(src.command(), "crabmon --version; crabmon --stream --refresh 800");
+        assert!(src.stream_wanted && src.last_error.is_none() && src.retry_at.is_none());
+        assert_eq!(src.demand.far_end().unwrap(), FarEnd::default());
+        assert_eq!(telling_line("\n one\ntwo"), Some("one"));
     }
 
     /// A stream that dies for a real reason must not be retried as a one-shot
@@ -745,7 +841,7 @@ mod tests {
         tx.send(Err("ssh: Permission denied (publickey)".to_string())).unwrap();
         drop(tx);
         let child = Command::new("true").spawn().unwrap();
-        src.stream = Some(Stream { child, frames: rx });
+        src.stream = Some(Stream { child, frames: rx, demand: Demand::default() });
 
         let start = std::time::Instant::now();
         let snap = src.snapshot(Duration::ZERO);
@@ -756,7 +852,7 @@ mod tests {
             start.elapsed()
         );
         assert!(src.stream_wanted, "a transport failure is not a reason to stop streaming");
-        assert_eq!(src.command(), stream_command(800), "the command must not be swapped out");
+        assert_eq!(src.command(), feed_command(800), "the command must not be swapped out");
         // The stream's own failure is what gets reported. Falling through to a
         // one-shot overwrote it with whatever that second ssh said, which is
         // how the real cause — a rejected key — came out as a DNS error.
@@ -771,7 +867,7 @@ mod tests {
         tx.send(Err("ssh: Permission denied (publickey)".to_string())).unwrap();
         drop(tx);
         let child = Command::new("true").spawn().unwrap();
-        src.stream = Some(Stream { child, frames: rx });
+        src.stream = Some(Stream { child, frames: rx, demand: Demand::default() });
 
         src.drain_stream();
         let err = src.last_error.clone().expect("the failure must surface");
@@ -782,10 +878,10 @@ mod tests {
     fn a_large_line_reports_loss_then_recovers_on_the_same_stream() {
         let (tx, rx) = frame_channel();
         let input = format!("{}\n{{\"taken_at_unix\":42}}\n", "x".repeat(500_000));
-        forward_frames(BufReader::with_capacity(128, input.as_bytes()), tx, 64);
+        forward_frames(BufReader::with_capacity(128, input.as_bytes()), tx, 64, |_| {});
         let mut source = RemoteSource::streaming("host", 800, vec![]);
         let child = Command::new("true").spawn().unwrap();
-        source.stream = Some(Stream { child, frames: rx });
+        source.stream = Some(Stream { child, frames: rx, demand: Demand::default() });
         assert!(source.drain_stream().is_none());
         assert!(source.error().unwrap().contains("max_frame_bytes"));
         assert_eq!(source.take_losses().skipped_frames, 1);
@@ -835,7 +931,7 @@ mod tests {
         let (tx, rx) = frame_channel();
         let (done, finished) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            forward_frames(reader, tx, frame::DEFAULT_MAX_FRAME_BYTES);
+            forward_frames(reader, tx, frame::DEFAULT_MAX_FRAME_BYTES, |_| {});
             done.send(()).unwrap();
         });
         // No consumer: an unbounded queue would read all 100 frames and finish.
@@ -858,7 +954,7 @@ mod tests {
         }))
         .unwrap();
         let child = Command::new("true").spawn().unwrap();
-        src.stream = Some(Stream { child, frames: rx });
+        src.stream = Some(Stream { child, frames: rx, demand: Demand::default() });
         let mut first = src.shared_snapshot(Duration::ZERO);
         let id = src.frame_id();
         let second = src.shared_snapshot(Duration::ZERO);
@@ -880,7 +976,7 @@ mod tests {
             tx.send(Ok(Snapshot { taken_at_unix: n, ..Default::default() })).unwrap();
         }
         let child = Command::new("sleep").arg("30").spawn().unwrap();
-        src.stream = Some(Stream { child, frames: rx });
+        src.stream = Some(Stream { child, frames: rx, demand: Demand::default() });
 
         assert_eq!(src.drain_stream().unwrap().taken_at_unix, 3);
         assert!(src.drain_stream().is_none(), "nothing new yet");

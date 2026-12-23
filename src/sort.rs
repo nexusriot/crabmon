@@ -40,9 +40,13 @@ pub enum SortBy {
     /// Time blocked on block IO. Always `-` unless the kernel's delay
     /// accounting is on.
     IoWait,
+    /// Share of a GPU. Always `-` unless `[procs] gpu` is on.
+    Gpu,
+    /// GPU memory. Always `-` unless `[procs] gpu` is on.
+    GpuMem,
 }
 
-pub const ALL_SORTS: [SortBy; 19] = [
+pub const ALL_SORTS: [SortBy; 21] = [
     SortBy::Pid,
     SortBy::Name,
     SortBy::Cpu,
@@ -62,6 +66,8 @@ pub const ALL_SORTS: [SortBy; 19] = [
     SortBy::Net,
     SortBy::Wait,
     SortBy::IoWait,
+    SortBy::Gpu,
+    SortBy::GpuMem,
 ];
 
 impl SortBy {
@@ -86,6 +92,8 @@ impl SortBy {
             SortBy::Net => "NET",
             SortBy::Wait => "WAIT%",
             SortBy::IoWait => "IOW%",
+            SortBy::Gpu => "GPU%",
+            SortBy::GpuMem => "GPUMEM",
         }
     }
 
@@ -118,6 +126,8 @@ impl SortBy {
             SortBy::Net => "net",
             SortBy::Wait => "wait",
             SortBy::IoWait => "iowait",
+            SortBy::Gpu => "gpu",
+            SortBy::GpuMem => "gpumem",
         }
     }
 
@@ -178,6 +188,8 @@ pub fn compare(a: &ProcRow, b: &ProcRow, key: SortBy, desc: bool) -> Ordering {
             .unwrap_or(-1.0)
             .partial_cmp(&b.io_wait.unwrap_or(-1.0))
             .unwrap_or(Ordering::Equal),
+        SortBy::Gpu => a.gpu.unwrap_or(-1.0).total_cmp(&b.gpu.unwrap_or(-1.0)),
+        SortBy::GpuMem => a.gpu_mem.cmp(&b.gpu_mem),
     };
     let primary = if desc { primary.reverse() } else { primary };
     primary.then_with(|| a.pid.cmp(&b.pid))

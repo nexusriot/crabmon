@@ -125,10 +125,10 @@ fn a_bad_sort_key_is_rejected_before_any_sampling_happens() {
 
 #[test]
 fn headless_modes_refuse_to_silently_sample_the_wrong_host() {
-    // `crabmon --once --remote prod-db > snap.json` used to print *this*
-    // machine's snapshot with exit 0: plausible data about the wrong host,
-    // and no way for a script to tell.
-    for mode in [vec!["--once"], vec!["--stream"]] {
+    // `crabmon --stream --remote prod-db > snap.json` would print *this*
+    // machine's frames: plausible data about the wrong host, and no way for a
+    // script to tell.
+    for mode in [vec!["--stream"], vec!["--feed"]] {
         let mut args = mode.clone();
         args.extend(["--remote", "somewhere.invalid"]);
         let out = crabmon(&args);
@@ -251,6 +251,28 @@ fn stream_emits_one_parseable_snapshot_per_line() {
     assert!(!frames[0].procs.is_empty());
     // One frame per line: a pretty-printed document would break the reader.
     assert_eq!(text.lines().filter(|l| !l.trim().is_empty()).count(), frames.len());
+}
+
+/// A misspelled setting is ignored, so it has to be said, in every mode, and
+/// `--doctor` has to fail on it: it called a rule watching the wrong disk fine.
+#[test]
+fn a_misspelled_setting_is_named_and_fails_the_doctor() {
+    let dir = scratch("typo");
+    let path = dir.join("config.toml");
+    std::fs::write(
+        &path,
+        "[[alert]]\nname = \"d\"\nkind = \"cpu\"\nthreshold = 1\ntargett = \"/x\"\n",
+    )
+    .unwrap();
+    let config = path.to_str().unwrap();
+    let want = "[[alert]] \"d\".targett (did you mean `target`?)";
+    let once = crabmon(&["--config", config, "--once", "--top", "1"]);
+    assert!(once.status.success(), "a warning must not stop it");
+    let err = String::from_utf8_lossy(&once.stderr).to_string();
+    assert!(err.contains(want) && err.contains(config), "{err}");
+    let doctor = crabmon(&["--config", config, "--doctor"]);
+    assert_eq!(doctor.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&doctor.stdout).contains(want));
 }
 
 /// `--stream` used to sleep the whole refresh interval and *then* sample, so a
@@ -690,8 +712,12 @@ fn events_are_printed_from_the_log_and_since_narrows_them() {
     assert_eq!(recent.lines().count(), 1, "{recent}");
     let v: serde_json::Value = serde_json::from_str(recent.trim()).unwrap();
     assert_eq!(v["text"], "just now");
-    assert!(run(&["--remote", "a"]).contains("yesterday"));
-    assert!(!run(&["--remote", "a"]).contains("just now"));
+    // What was seen of a host is printed also when it cannot be asked.
+    let args = ["--config", config.to_str().unwrap(), "--events", "--remote", "a"];
+    let out = crabmon(&[&args[..], &["--ssh-option", "ProxyCommand=false"]].concat());
+    let seen = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(seen.contains("yesterday") && !seen.contains("just now"), "{seen}");
 
     for bad in [
         vec!["--since", "2h"],

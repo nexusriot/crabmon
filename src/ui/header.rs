@@ -139,6 +139,13 @@ pub fn draw(f: &mut Frame<'_>, area: Rect, app: &App) {
         };
         right_spans.push(Span::styled(format!("{text}  "), Style::default().fg(color)));
     }
+    if let Some(text) = app.snap.limits.and_then(|l| l.trouble()) {
+        right_spans.push(Span::styled(format!("{text}  "), Style::default().fg(app.theme.warn)));
+    }
+    if let Some(n) = app.snap.late_timers.as_ref().map(Vec::len).filter(|n| *n > 0) {
+        let text = format!("{n} timer{} late  ", if n == 1 { "" } else { "s" });
+        right_spans.push(Span::styled(text, Style::default().fg(app.theme.warn)));
+    }
     if app.snap.clock.as_ref().is_some_and(|c| !c.synchronized) {
         right_spans.push(Span::styled("clock unsynced  ", Style::default().fg(app.theme.warn)));
     }
@@ -192,11 +199,15 @@ pub fn draw(f: &mut Frame<'_>, area: Rect, app: &App) {
 /// The recording squeezed into `width` cells: where the replay is, and
 /// where the markers are — `!` an alert firing, `k` a kernel event — so an
 /// hour of recording shows at a glance which minutes are worth reading.
-/// A cell covering both kinds shows the alert.
+/// A cell covering both kinds shows the alert. `┊` is where nothing was
+/// recorded for a while.
 pub fn timeline_bar<'a>(app: &App, pos: usize, len: usize, width: usize) -> Vec<Span<'a>> {
     let width = width.min(len.max(1));
     let cell_of = |frame: usize| (frame * width / len.max(1)).min(width.saturating_sub(1));
     let mut cells = vec![' '; width];
+    for frame in &app.replay_gaps {
+        cells[cell_of(*frame)] = '┊';
+    }
     if let Some(t) = &app.replay_timeline {
         for m in &t.markers {
             let cell = &mut cells[cell_of(m.position)];
@@ -217,12 +228,23 @@ pub fn timeline_bar<'a>(app: &App, pos: usize, len: usize, width: usize) -> Vec<
                 (false, '!') => {
                     ('!', Style::default().fg(app.theme.crit).add_modifier(Modifier::BOLD))
                 }
+                (false, '┊') => ('┊', Style::default().fg(app.theme.warn)),
                 (false, 'k') => ('k', Style::default().fg(app.theme.warn)),
                 _ => ('─', Style::default().fg(app.theme.dim)),
             };
             Span::styled(text.to_string(), style)
         })
         .collect()
+}
+
+/// Red for critical, yellow for a warning, and the accent for what is only
+/// worth knowing.
+pub fn severity_colour(app: &App, severity: crate::alerts::Severity) -> ratatui::style::Color {
+    match severity {
+        crate::alerts::Severity::Critical => app.theme.crit,
+        crate::alerts::Severity::Warning => app.theme.warn,
+        crate::alerts::Severity::Info => app.theme.accent,
+    }
 }
 
 /// The firing rules: the ones paging somebody in the red banner, and the
@@ -232,11 +254,18 @@ fn alert_spans<'a>(app: &App) -> Vec<Span<'a>> {
     let (muted, paging): (Vec<_>, Vec<_>) =
         app.active_alerts.iter().partition(|a| a.silenced.is_some());
     let mut spans = Vec::new();
-    if !paging.is_empty() {
-        let msg = paging.iter().map(|a| a.message.clone()).collect::<Vec<_>>().join("  •  ");
+    // The engine hands them over worst first, so what is cut off by a narrow
+    // terminal is what matters least.
+    for group in paging.chunk_by(|a, b| a.severity == b.severity) {
+        let severity = group[0].severity;
+        let msg = group.iter().map(|a| a.message.clone()).collect::<Vec<_>>().join("  •  ");
+        let word = if severity == crate::alerts::Severity::Info { "NOTE" } else { "ALERT" };
         spans.push(Span::styled(
-            format!(" ALERT  {msg} "),
-            Style::default().fg(app.theme.sel_fg).bg(app.theme.crit).add_modifier(Modifier::BOLD),
+            format!(" {word}  {msg} "),
+            Style::default()
+                .fg(app.theme.sel_fg)
+                .bg(severity_colour(app, severity))
+                .add_modifier(Modifier::BOLD),
         ));
     }
     match (paging.is_empty(), muted.as_slice()) {
@@ -248,7 +277,7 @@ fn alert_spans<'a>(app: &App) -> Vec<Span<'a>> {
         (true, m) => {
             let names = m
                 .iter()
-                .map(|a| format!("{} ({})", a.name, a.silenced.clone().unwrap_or_default()))
+                .map(|a| format!("{} ({})", a.key(), a.silenced.clone().unwrap_or_default()))
                 .collect::<Vec<_>>()
                 .join("  •  ");
             spans.push(Span::styled(

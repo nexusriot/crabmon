@@ -82,10 +82,26 @@ impl<T: Copy> Sweep<T> {
 
 pub struct SysinfoSource {
     health: Option<BTreeMap<&'static str, crate::health::Collector>>,
+    /// Kept for the exporter, not only while somebody watches `timings`.
+    keep_health: bool,
+    timings: std::sync::Arc<crate::health::Timings>,
     sys: System,
     /// `None` where the platform cannot list them; everything else still works.
     networks: Option<Networks>,
+    /// Not used on Linux, where one mount that does not answer would hold
+    /// this up; see `mounts`.
     disks: Option<Disks>,
+    mounts: super::mounts::MountReader,
+    limits: super::limits::LimitReader,
+    loss: super::loss::LossReader,
+    listeners: Option<super::periodic::Periodic<Option<Vec<super::listen::Listener>>>>,
+    hardware: Option<super::periodic::Periodic<Option<super::hardware::Hardware>>>,
+    timers: Option<super::periodic::Periodic<Option<Vec<super::timers::LateTimer>>>>,
+    custom: Option<super::custom::Commands>,
+    gpu_procs: Option<super::gpuprocs::GpuProcs>,
+    probes: Option<super::probe::Checks>,
+    /// Each interface's link speed, read again at every relist.
+    link_speeds: HashMap<String, Option<u32>>,
     components: Option<Components>,
     users: Option<Users>,
     last_relist: Instant,
@@ -205,7 +221,7 @@ pub struct SysinfoSource {
 /// figures once per container, in the panel, the diff and the exporter.
 /// An overlay mounted *as* `/` is kept: that is crabmon running inside a
 /// container, or a live system, and it is the only root there is.
-fn is_container_overlay(mount: &str, fs: &str) -> bool {
+pub(crate) fn is_container_overlay(mount: &str, fs: &str) -> bool {
     fs == "overlay" && mount != "/"
 }
 
@@ -311,7 +327,7 @@ fn io_rates(
     }
 }
 
-fn now_unix() -> u64 {
+pub(crate) fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -342,7 +358,10 @@ impl SysinfoSource {
         // or sensors (sysinfo marks iOS networks unsupported, for one) still
         // has a process table worth showing.
         let networks = Networks::new_with_refreshed_list().ok();
-        let disks = Disks::new_with_refreshed_list().ok();
+        let disks = match cfg!(target_os = "linux") {
+            true => None,
+            false => Disks::new_with_refreshed_list().ok(),
+        };
         let components = Components::new_with_refreshed_list().ok();
         let users = Users::new_with_refreshed_list().ok();
 
@@ -395,7 +414,19 @@ impl SysinfoSource {
             sys,
             networks,
             disks,
+            mounts: Default::default(),
+            limits: Default::default(),
+            loss: Default::default(),
+            listeners: None,
+            hardware: None,
+            timers: None,
+            custom: None,
+            gpu_procs: None,
+            probes: None,
+            link_speeds: HashMap::new(),
             health: None,
+            keep_health: false,
+            timings: Default::default(),
             components,
             users,
             last_relist: Instant::now(),
@@ -493,6 +524,70 @@ impl SysinfoSource {
         self
     }
 
+    /// Watch how full each listener's queue is; see `[listen]`.
+    pub fn with_listeners(mut self, every: Option<Duration>) -> SysinfoSource {
+        self.listeners = every
+            .filter(|_| cfg!(target_os = "linux"))
+            .map(|every| super::periodic::Periodic::spawn("listen", every, super::listen::read));
+        self
+    }
+
+    /// Watch memory errors, throttling and fans. A thread of its own, because
+    /// some sensor chips take milliseconds a reading.
+    pub fn with_hardware(mut self) -> SysinfoSource {
+        if cfg!(target_os = "linux") {
+            let mut reader = super::hardware::HardwareReader::default();
+            let read = move || reader.read();
+            let every = super::hardware::INTERVAL;
+            self.hardware = Some(super::periodic::Periodic::spawn("hardware", every, read));
+        }
+        self
+    }
+
+    /// Measure each process's use of the GPU; see `[procs] gpu`. `nvidia` is
+    /// whether `nvidia-smi` may be asked.
+    pub fn with_gpu_procs(mut self, read: bool, nvidia: bool) -> SysinfoSource {
+        self.gpu_procs =
+            (read && cfg!(target_os = "linux")).then(|| super::gpuprocs::GpuProcs::start(nvidia));
+        self
+    }
+
+    /// Run the commands of `[[metric]]`. They come from this machine's own
+    /// config and from nowhere else.
+    pub fn with_metrics(mut self, metrics: &[super::custom::MetricConfig]) -> SysinfoSource {
+        self.custom = (!metrics.is_empty()).then(|| super::custom::Commands::start(metrics));
+        self
+    }
+
+    /// Check the services of `[[probe]]`.
+    pub fn with_probes(mut self, probes: &[super::probe::ProbeConfig]) -> SysinfoSource {
+        self.probes = (!probes.is_empty()).then(|| super::probe::Checks::start(probes));
+        self
+    }
+
+    /// Wait for every command and probe to have answered once, for at most
+    /// `limit`. For `--once`, which has no later sample to show them in.
+    pub fn wait_for_checks(&self, limit: Duration) {
+        let end = Instant::now() + limit;
+        let answered = || {
+            self.custom.as_ref().is_none_or(|c| c.all_answered())
+                && self.probes.as_ref().is_none_or(|p| p.all_answered())
+        };
+        while !answered() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Watch for systemd timers that are late; see `[units]`.
+    pub fn with_timers(mut self, settings: Option<super::timers::TimerSettings>) -> SysinfoSource {
+        self.timers = settings.filter(|_| cfg!(target_os = "linux")).map(|settings| {
+            let mut tracker = super::timers::TimerTracker::default();
+            let read = move || super::timers::read(&mut tracker, settings);
+            super::periodic::Periodic::spawn("timers", super::timers::INTERVAL, read)
+        });
+        self
+    }
+
     pub fn with_pss(mut self, read_pss: bool) -> SysinfoSource {
         self.read_pss = read_pss;
         self
@@ -550,7 +645,24 @@ impl SysinfoSource {
     }
 
     pub fn enable_health(&mut self) {
+        self.keep_health = true;
         self.health.get_or_insert_with(BTreeMap::new);
+    }
+
+    /// Time the sample about to be taken, if anyone wants to know.
+    fn begin_timing(&mut self) {
+        if self.keep_health {
+            return;
+        }
+        self.health = self.timings.is_watched().then(BTreeMap::new);
+    }
+
+    fn end_timing(&self) {
+        if self.timings.is_watched()
+            && let Some(health) = &self.health
+        {
+            self.timings.add(health.iter().map(|(part, c)| (*part, c.duration)));
+        }
     }
 
     pub fn collectors(
@@ -767,6 +879,9 @@ impl SysinfoSource {
                 cmd
             };
             rows.push(ProcRow {
+                // Filled in once every row is there; see `gpu_procs`.
+                gpu: None,
+                gpu_mem: None,
                 pid: pid_u,
                 ppid: p.parent().map(|p| p.as_u32()),
                 name,
@@ -889,6 +1004,9 @@ impl SysinfoSource {
         if let Some(n) = &mut self.networks {
             n.refresh(relist);
         }
+        if relist {
+            self.link_speeds.clear();
+        }
         if let Some(d) = &mut self.disks {
             d.refresh(relist);
         }
@@ -932,6 +1050,10 @@ impl SysinfoSource {
                 errors_tx: d.total_errors_on_transmitted(),
                 drops_rx: netclass::sysfs_stat(name, "rx_dropped").unwrap_or(0),
                 drops_tx: netclass::sysfs_stat(name, "tx_dropped").unwrap_or(0),
+                speed_mbps: *self
+                    .link_speeds
+                    .entry(name.to_string())
+                    .or_insert_with(|| netclass::link_speed(name)),
                 virtual_iface: netclass::is_virtual(name, &self.virtual_prefixes),
             });
         }
@@ -958,29 +1080,37 @@ impl SysinfoSource {
         if stats.is_empty() {
             io.extend(diskstats::read_rates_freebsd());
         }
-        let mounted_from = diskstats::read_mount_devices();
-
         // `disks` is borrowed immutably below, so resolve device keys first.
-        let listed: Vec<(String, String, String, String, bool, u64, u64)> = self
-            .disks
-            .iter()
-            .flat_map(|d| d.iter())
-            .map(|d| {
-                (
-                    d.mount_point().to_string_lossy().to_string(),
-                    d.name().to_string_lossy().to_string(),
-                    d.file_system().to_string_lossy().to_string(),
-                    format!("{:?}", d.kind()),
-                    d.is_removable(),
-                    d.total_space(),
-                    d.available_space(),
-                )
-            })
-            .collect();
+        let listed = match self.mounts.sample() {
+            Some(mounts) => mounts.into_iter().map(disk_row).collect(),
+            None => self.listed_by_sysinfo(),
+        };
+        let mut out = Vec::with_capacity(listed.len());
+        for row in listed {
+            let kernel_name = self.device_key(&row.device, &stats).unwrap_or_default();
+            let rates = io.get(&kernel_name).copied().unwrap_or_default();
+            out.push(DiskRow {
+                kernel_name,
+                read_bps: rates.read_bps,
+                write_bps: rates.write_bps,
+                util: rates.util,
+                await_ms: rates.await_ms,
+                in_flight: rates.in_flight,
+                ..row
+            });
+        }
+        self.prev_diskstats = stats;
+        out
+    }
 
+    /// The filesystems where there is no `/proc/self/mounts` to list them.
+    fn listed_by_sysinfo(&self) -> Vec<DiskRow> {
+        let mounted_from = diskstats::read_mount_devices();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for (mount, device, fs, kind, removable, total, avail) in listed {
+        for d in self.disks.iter().flat_map(|d| d.iter()) {
+            let mount = d.mount_point().to_string_lossy().to_string();
+            let device = d.name().to_string_lossy().to_string();
             // `sysinfo` calls a FreeBSD root filesystem `root`; the mount table
             // knows the device.
             let device = match mounted_from.get(&mount) {
@@ -989,31 +1119,24 @@ impl SysinfoSource {
                 }
                 _ => device,
             };
+            let fs = d.file_system().to_string_lossy().to_string();
             if is_container_overlay(&mount, &fs) || !seen.insert(mount.clone()) {
                 continue;
             }
-            let kernel_name = self.device_key(&device, &stats).unwrap_or_default();
-            let rates = io.get(&kernel_name).copied().unwrap_or_default();
             let (inodes_total, inodes_used) = inode_usage(&mount);
             out.push(DiskRow {
-                mount,
                 device,
-                kernel_name,
                 fs,
-                kind,
-                removable,
-                total,
-                used: total.saturating_sub(avail),
-                read_bps: rates.read_bps,
-                write_bps: rates.write_bps,
-                util: rates.util,
-                await_ms: rates.await_ms,
-                in_flight: rates.in_flight,
+                kind: format!("{:?}", d.kind()),
+                removable: d.is_removable(),
+                total: d.total_space(),
+                used: d.total_space().saturating_sub(d.available_space()),
                 inodes_total,
                 inodes_used,
+                mount,
+                ..Default::default()
             });
         }
-        self.prev_diskstats = stats;
         out
     }
 
@@ -1116,7 +1239,12 @@ impl MetricSource for SysinfoSource {
         Some(self.threads_wanted.clone())
     }
 
+    fn timings(&self) -> Option<std::sync::Arc<crate::health::Timings>> {
+        Some(self.timings.clone())
+    }
+
     fn snapshot(&mut self, dt: Duration) -> Snapshot {
+        self.begin_timing();
         let total = self.start_timer();
         let relist = self.relist_if_due();
         self.kmsg.drain();
@@ -1139,6 +1267,7 @@ impl MetricSource for SysinfoSource {
         let secs = effective_interval(self.last_sampled, started, dt).as_secs_f64();
         self.last_sampled = Some(started);
 
+        let start = self.start_timer();
         let mut host = self.host.clone();
         host.uptime_secs = System::uptime().unwrap_or(host.uptime_secs);
         // Windows has no load average and says so since sysinfo 0.40.
@@ -1170,8 +1299,11 @@ impl MetricSource for SysinfoSource {
         };
 
         let (cpu_time, vm) = self.kstat.sample(secs);
+        self.observe("cpu_memory", start, cpu_time.is_some());
         let start = self.start_timer();
         let tcp = self.tcp.sample(secs);
+        let loss = self.loss.sample(self.tcp.snmp(), secs);
+        let limits = self.limits.sample();
         self.observe("tcp", start, tcp.is_some());
         let start = self.start_timer();
         let irq = self.irq.sample();
@@ -1184,8 +1316,8 @@ impl MetricSource for SysinfoSource {
         self.pss_sweep.begin(started, self.read_pss);
         let mut procs = self.collect_procs(secs);
         self.observe("processes", start, !procs.is_empty());
-        let churn = self.churn.update(&procs);
         let start = self.start_timer();
+        let churn = self.churn.update(&procs);
         let names: HashMap<u32, &str> = procs
             .iter()
             .filter(|r| r.threads.is_some())
@@ -1195,16 +1327,23 @@ impl MetricSource for SysinfoSource {
             self.exits.sample(secs, &|pid| names.get(&pid).map(|n| n.to_string()));
         drop(names);
         self.observe("exits", start, exits.is_some());
-        let notes = self.notes.as_mut().map(|n| n.poll()).unwrap_or_default();
         let start = self.start_timer();
+        let notes = self.notes.as_mut().map(|n| n.poll()).unwrap_or_default();
         let netns = self.collect_netns(&procs, secs);
         let mut cgroups = self.collect_cgroups(secs);
         self.name_containers(&mut procs, &mut cgroups);
+        if let Some(found) = self.gpu_procs.as_ref().map(|w| w.latest()) {
+            for p in procs.iter_mut().filter(|p| p.threads.is_some()) {
+                let used = found.of(p.pid);
+                (p.gpu, p.gpu_mem) = (used.percent, used.mem);
+            }
+        }
         self.observe("groups", start, !cgroups.is_empty() || !netns.is_empty());
 
         // Not watched is said as such, so a `unit` rule stays quiet and the
         // exporter leaves the series out rather than reporting zero failures
         // about units nobody looked at.
+        let start = self.start_timer();
         let units_now = match &self.units {
             Some(w) => w.latest(),
             None if cfg!(target_os = "linux") => {
@@ -1224,10 +1363,12 @@ impl MetricSource for SysinfoSource {
             }
             None => None,
         };
+        self.observe("units_storage", start, units_now.1.is_none());
         let start = self.start_timer();
         let daemon = procs.iter().find_map(|p| super::clock::daemon_named(&p.name));
         let clock = self.clock.sample(daemon);
         self.observe("clock", start, clock.is_some());
+        let start = self.start_timer();
         // By number, not by place: an offline CPU leaves a gap.
         let by_number: Vec<(u32, f32)> = self
             .sys
@@ -1236,6 +1377,7 @@ impl MetricSource for SysinfoSource {
             .filter_map(|c| Some((c.name().strip_prefix("cpu")?.parse().ok()?, c.usage())))
             .collect();
         let numa = self.numa.sample(&by_number, secs);
+        self.observe("numa", start, !numa.is_empty());
         let start = self.start_timer();
         let deleted = self.deleted.as_ref().and_then(|w| w.latest());
         self.observe("deleted", start, deleted.is_some());
@@ -1244,28 +1386,44 @@ impl MetricSource for SysinfoSource {
         self.observe("interfaces", start, self.networks.is_some());
         let start = self.start_timer();
         let disks = self.collect_disks(secs);
-        self.observe("disks", start, self.disks.is_some());
+        self.observe("disks", start, self.disks.is_some() || !disks.is_empty());
         let start = self.start_timer();
         let sensors = self.collect_sensors();
         self.observe("sensors", start, !sensors.is_empty());
         let start = self.start_timer();
         let gpus = self.collect_gpus();
         self.observe("gpu", start, !gpus.is_empty());
+        let start = self.start_timer();
+        let cgroup = cgroup::read().filter(|c| c.is_interesting());
+        let psi = psi::read();
+        self.observe("pressure", start, psi.is_available());
+        let start = self.start_timer();
+        let power = power::read(&mut self.prev_rapl_uj, secs);
+        self.observe("power", start, power.is_available());
+        // What threads of their own have found, which is only picked up here.
+        let start = self.start_timer();
+        let listeners = self.listeners.as_ref().and_then(|w| w.latest()).flatten();
+        let hardware = self.hardware.as_ref().and_then(|w| w.latest()).flatten();
+        let late_timers = self.timers.as_ref().and_then(|w| w.latest()).flatten();
+        let custom = self.custom.as_ref().map(|c| c.latest()).unwrap_or_default();
+        let probes = self.probes.as_ref().map(|p| p.latest()).unwrap_or_default();
+        self.observe("workers", start, true);
         let snapshot = Snapshot {
+            partial: None,
             fds_age_ms: self.fd_sweep.age_ms,
             pss_age_ms: self.pss_sweep.age_ms,
             host,
             cpu,
             mem,
-            cgroup: cgroup::read().filter(|c| c.is_interesting()),
+            cgroup,
             cgroups,
             procs,
             nets,
             disks,
             sensors,
             gpus,
-            psi: psi::read(),
-            power: power::read(&mut self.prev_rapl_uj, secs),
+            psi,
+            power,
             netns,
             kernel: self.kmsg.events().to_vec(),
             kernel_unreadable: self.kmsg.error.clone(),
@@ -1283,10 +1441,18 @@ impl MetricSource for SysinfoSource {
             deleted,
             clock,
             numa,
+            limits,
+            loss,
+            listeners,
+            hardware,
+            late_timers,
+            custom,
+            probes,
             notes,
             taken_at_unix: now_unix(),
         };
-        self.observe("snapshot", total, true);
+        self.observe(crate::health::TOTAL, total, true);
+        self.end_timing();
         if let Some(health) = &mut self.health
             && let Some(inbox) = &self.notes
         {
@@ -1374,6 +1540,25 @@ pub fn set_affinity(pid: u32, cpus: &[usize]) -> std::io::Result<()> {
 #[cfg(not(target_os = "linux"))]
 pub fn set_affinity(_pid: u32, _cpus: &[usize]) -> std::io::Result<()> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "affinity is Linux-only"))
+}
+
+/// A mount as the panel shows it, before its device's throughput is added.
+fn disk_row(m: super::mounts::Mount) -> DiskRow {
+    DiskRow {
+        mount: m.entry.mount,
+        device: m.entry.device,
+        fs: m.entry.fs,
+        kind: m.kind,
+        removable: m.removable,
+        total: m.space.total,
+        used: m.space.total.saturating_sub(m.space.available),
+        inodes_total: m.space.inodes,
+        inodes_used: m.space.inodes.saturating_sub(m.space.inodes_free),
+        read_only: m.entry.read_only,
+        turned_read_only: m.turned_read_only,
+        stale_secs: m.stale_secs,
+        ..Default::default()
+    }
 }
 
 /// Inode totals for a mount point. Linux/Unix only; zeroes elsewhere.

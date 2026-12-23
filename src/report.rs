@@ -13,11 +13,12 @@
 //! lines and environments are left out entirely — the page is made to be
 //! passed around, and those are where credentials live.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::Path;
 
 use crate::format::{human_bps, human_bytes, human_duration};
+use crate::metrics::command::printable;
 use crate::metrics::{HostInfo, Snapshot};
 use crate::record::MarkerKind;
 
@@ -25,6 +26,12 @@ use crate::record::MarkerKind;
 /// which no chart is wide enough for; buckets keep their maximum, because
 /// the spike is what the report is for.
 pub const MAX_POINTS: usize = 720;
+
+/// Lines one chart has colours for.
+const LINES_PER_CHART: usize = 3;
+
+/// Charts drawn for probes and metrics of the user's own.
+const MAX_NAMED_CHARTS: usize = 100;
 
 /// Processes listed in each "peaked" table.
 pub const TOP_PROCESSES: usize = 10;
@@ -35,6 +42,8 @@ pub enum Unit {
     Percent,
     BytesPerSec,
     PerSec,
+    Bytes,
+    Millis,
     Plain,
 }
 
@@ -44,8 +53,10 @@ impl Unit {
             Unit::Percent => format!("{v:.0}%"),
             Unit::BytesPerSec => human_bps(v),
             Unit::PerSec => format!("{}/s", crate::ui::irq::rate_text(v)),
+            Unit::Bytes => crate::format::human_bytes(v.max(0.0) as u64),
+            Unit::Millis => format!("{} ms", crate::metrics::custom::number_text(v)),
             Unit::Plain => {
-                if v >= 10.0 {
+                if v.abs() >= 10.0 {
                     format!("{v:.0}")
                 } else {
                     format!("{v:.1}")
@@ -58,9 +69,9 @@ impl Unit {
 /// One chart: a title, a unit, and up to a few lines over the frames.
 #[derive(Debug, Clone)]
 struct Chart {
-    title: &'static str,
+    title: Cow<'static, str>,
     unit: Unit,
-    lines: Vec<(&'static str, Vec<Option<f64>>)>,
+    lines: Vec<(Cow<'static, str>, Vec<Option<f64>>)>,
 }
 
 /// Something to mark on every chart.
@@ -94,6 +105,8 @@ pub struct ReportBuilder {
     host: Option<HostInfo>,
     times: Vec<u64>,
     charts: Vec<Chart>,
+    /// The charts of `[[probe]]` and `[[metric]]`, made as they turn up.
+    named: Vec<Chart>,
     notes: Vec<Mark>,
     kernel: Vec<(u64, String)>,
     kernel_seen: HashSet<u64>,
@@ -104,10 +117,10 @@ pub struct ReportBuilder {
 
 impl ReportBuilder {
     pub fn new(rules: Vec<crate::alerts::AlertRule>) -> Self {
-        let chart = |title, unit, names: &[&'static str]| Chart {
-            title,
+        let chart = |title: &'static str, unit, names: &[&'static str]| Chart {
+            title: title.into(),
             unit,
-            lines: names.iter().map(|n| (*n, Vec::new())).collect(),
+            lines: names.iter().map(|n| (Cow::from(*n), Vec::new())).collect(),
         };
         ReportBuilder {
             scan: crate::record::TimelineScan::new(rules),
@@ -124,6 +137,7 @@ impl ReportBuilder {
                 chart("Interrupts", Unit::PerSec, &["hard", "soft"]),
                 chart("Process exits", Unit::PerSec, &["all", "failed"]),
             ],
+            named: Vec::new(),
             notes: Vec::new(),
             kernel: Vec::new(),
             kernel_seen: HashSet::new(),
@@ -185,6 +199,27 @@ impl ReportBuilder {
             }
         }
 
+        for p in &s.probes {
+            if let Some(ms) = p.latency_ms {
+                self.track("Probe latency", Unit::Millis, &p.name, ms);
+            }
+        }
+        for m in &s.custom {
+            let unit = match m.unit.as_str() {
+                "%" => Unit::Percent,
+                "B" | "bytes" => Unit::Bytes,
+                _ => Unit::Plain,
+            };
+            let title = match (unit, m.unit.as_str()) {
+                (Unit::Plain, u) if !u.is_empty() => format!("{} ({u})", m.name),
+                _ => m.name.clone(),
+            };
+            for v in &m.values {
+                let line = if v.name.is_empty() { &m.name } else { &v.name };
+                self.track(&title, unit, line, v.value);
+            }
+        }
+
         for note in &s.notes {
             self.notes.push(Mark { position, kind: "note", label: note.text.clone() });
         }
@@ -222,8 +257,46 @@ impl ReportBuilder {
         }
     }
 
+    /// Add a point for the frame being read to a line named by the recording.
+    /// How many there can be is capped here too: a recording is only a file,
+    /// and need not have been written by a crabmon that kept to its limits.
+    fn track(&mut self, title: &str, unit: Unit, line: &str, value: f64) {
+        let position = self.times.len() - 1;
+        let (title, line) = (printable(title, 80), printable(line, 64));
+        let has_line = |c: &Chart| c.lines.iter().any(|(n, _)| *n == line);
+        let same = |c: &Chart| c.title == title && c.unit == unit;
+        let at = match self.named.iter().position(|c| same(c) && has_line(c)) {
+            Some(at) => at,
+            None => {
+                let room = |c: &Chart| same(c) && c.lines.len() < LINES_PER_CHART;
+                let at = match self.named.iter().position(room) {
+                    Some(at) => at,
+                    None if self.named.len() < MAX_NAMED_CHARTS => {
+                        let title = title.clone().into();
+                        self.named.push(Chart { title, unit, lines: Vec::new() });
+                        self.named.len() - 1
+                    }
+                    None => return,
+                };
+                self.named[at].lines.push((line.clone().into(), Vec::new()));
+                at
+            }
+        };
+        let Some((_, points)) = self.named[at].lines.iter_mut().find(|(n, _)| *n == line) else {
+            return;
+        };
+        if points.len() <= position {
+            points.resize(position, None);
+            points.push(Some(value).filter(|v| v.is_finite()));
+        }
+    }
+
     /// The finished page. `source` is how the recording is named in it.
-    pub fn finish(self, source: &str) -> String {
+    pub fn finish(mut self, source: &str) -> String {
+        for (_, points) in self.named.iter_mut().flat_map(|c| &mut c.lines) {
+            points.resize(self.times.len(), None);
+        }
+        self.charts.append(&mut self.named);
         let timeline = self.scan.finish();
         let mut marks: Vec<Mark> = timeline
             .markers
@@ -255,16 +328,18 @@ impl ReportBuilder {
 
 /// Build the report for a recording file.
 pub fn from_file(
-    path: &Path,
+    recording: impl Into<crate::segments::Recording>,
     rules: Vec<crate::alerts::AlertRule>,
     limit: usize,
 ) -> Result<String, String> {
+    let rec = recording.into();
+    let (name, nothing) = (rec.path.display().to_string(), rec.nothing_there());
     let mut b = ReportBuilder::new(rules);
-    crate::record::for_each_frame(path, limit, |s| b.push(s))?;
+    crate::record::for_each_frame(rec, limit, |s| b.push(s))?;
     if b.host.is_none() {
-        return Err(format!("{}: no frames to report on", path.display()));
+        return Err(nothing);
     }
-    Ok(b.finish(&path.display().to_string()))
+    Ok(b.finish(&name))
 }
 
 struct Page<'a> {
@@ -334,7 +409,7 @@ fn nice_ceiling(v: f64, unit: Unit) -> f64 {
     }
     // Byte rates are labelled in KiB and MiB, so their axis rounds to a power
     // of two: 1.0 MiB/s and 512.0 KiB/s, not 976.6 KiB/s and 488.3 KiB/s.
-    if unit == Unit::BytesPerSec {
+    if matches!(unit, Unit::BytesPerSec | Unit::Bytes) {
         return 2f64.powf(v.log2().ceil());
     }
     let mag = 10f64.powf(v.log10().floor());
@@ -353,7 +428,7 @@ fn chart_svg(chart: &Chart, times: &[u64], marks: &[Mark]) -> Option<String> {
         .lines
         .iter()
         .filter(|(_, v)| v.iter().any(Option::is_some))
-        .map(|(name, v)| (*name, downsample(v, MAX_POINTS)))
+        .map(|(name, v)| (name.as_ref(), downsample(v, MAX_POINTS)))
         .collect();
     if lines.is_empty() {
         return None;
@@ -362,18 +437,29 @@ fn chart_svg(chart: &Chart, times: &[u64], marks: &[Mark]) -> Option<String> {
     let peak =
         lines.iter().flat_map(|(_, pts)| pts.iter().filter_map(|p| p.1)).fold(0.0f64, f64::max);
     let top = nice_ceiling(peak, chart.unit);
+    // Below zero only where something was: a metric of the user's own.
+    let low =
+        lines.iter().flat_map(|(_, pts)| pts.iter().filter_map(|p| p.1)).fold(0.0f64, f64::min);
+    let bottom = if low < 0.0 { -nice_ceiling(-low, chart.unit) } else { 0.0 };
     let x = |i: usize| LEFT + (W - LEFT - RIGHT) * i as f64 / (n - 1) as f64;
-    let y = |v: f64| TOP + (H - TOP - BOTTOM) * (1.0 - (v / top).clamp(0.0, 1.0));
+    let y =
+        |v: f64| TOP + (H - TOP - BOTTOM) * (1.0 - ((v - bottom) / (top - bottom)).clamp(0.0, 1.0));
+
+    // Frames are evenly spaced whatever time is between them, so a stretch
+    // that was not recorded has no width of its own and is ruled off instead.
+    let mut gaps = crate::segments::Gaps::default();
+    let gaps: Vec<(usize, u64)> =
+        times.iter().enumerate().filter_map(|(i, t)| Some((i, gaps.next(*t)?))).collect();
 
     let mut svg = String::new();
     let _ = write!(
         svg,
         r#"<svg viewBox="0 0 {W} {H}" role="img" aria-label="{}">"#,
-        escape(chart.title)
+        escape(&chart.title)
     );
     // Gridlines and the axis labels on them.
     for frac in [0.0, 0.5, 1.0] {
-        let v = top * frac;
+        let v = bottom + (top - bottom) * frac;
         let _ = write!(
             svg,
             r#"<line class="grid" x1="{LEFT}" x2="{}" y1="{y:.1}" y2="{y:.1}"/><text class="axis" x="{}" y="{:.1}" text-anchor="end">{}</text>"#,
@@ -395,6 +481,15 @@ fn chart_svg(chart: &Chart, times: &[u64], marks: &[Mark]) -> Option<String> {
             );
         }
     }
+    for (i, secs) in &gaps {
+        let _ = write!(
+            svg,
+            r#"<rect class="gap" x="{:.1}" width="4" y="{TOP}" height="{}"><title>not recorded for {}</title></rect>"#,
+            x(*i) - 4.0,
+            H - TOP - BOTTOM,
+            human_duration(*secs),
+        );
+    }
     for m in marks {
         let _ = write!(
             svg,
@@ -414,7 +509,15 @@ fn chart_svg(chart: &Chart, times: &[u64], marks: &[Mark]) -> Option<String> {
         // A gap in the data is a gap in the line, not a slope across it.
         let mut segments: Vec<String> = Vec::new();
         let mut current = String::new();
+        let mut gaps = gaps.iter().map(|(at, _)| *at).peekable();
         for (i, v) in pts {
+            // Or a stretch that was not recorded, with a frame either side.
+            if gaps.next_if(|at| at <= i).is_some() {
+                while gaps.next_if(|at| at <= i).is_some() {}
+                if !current.is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                }
+            }
             match v {
                 Some(v) => {
                     let _ = write!(current, "{:.1},{:.1} ", x(*i), y(*v));
@@ -449,7 +552,7 @@ fn chart_svg(chart: &Chart, times: &[u64], marks: &[Mark]) -> Option<String> {
     }
     Some(format!(
         "<section class=\"chart\"><h3>{}</h3><div class=\"legend\">{legend}</div>{svg}</section>\n",
-        escape(chart.title)
+        escape(&chart.title)
     ))
 }
 
@@ -472,6 +575,7 @@ polyline.s0 { stroke:var(--s0); } polyline.s1 { stroke:var(--s1); } polyline.s2 
 .key::before { content:""; display:inline-block; width:.8em; height:.25em; margin-right:.3em;
   vertical-align:middle; background:currentColor; }
 .key.s0 { color:var(--s0); } .key.s1 { color:var(--s1); } .key.s2 { color:var(--s2); }
+.gap { fill:var(--grid); }
 .mark { stroke-width:1; stroke-dasharray:3 3; vector-effect:non-scaling-stroke; }
 .mark.alert { stroke:var(--alert); } .mark.kernel { stroke:var(--kernel); } .mark.note { stroke:var(--note); }
 table { border-collapse:collapse; width:100%; margin:.4rem 0; }
@@ -638,6 +742,58 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn numbers_and_services_of_ones_own_get_charts_with_gaps_where_unknown() {
+        use crate::metrics::{custom::*, probe::*};
+        let frame = |at: u64, queue: Option<f64>, ms: Option<f64>| Snapshot {
+            taken_at_unix: at,
+            custom: vec![CustomMetric {
+                name: "queue<b>".into(),
+                unit: "jobs".into(),
+                values: queue
+                    .map(|value| Value { name: "high".into(), value })
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            }],
+            probes: vec![Probe { name: "api".into(), latency_ms: ms, ..Default::default() }],
+            ..Default::default()
+        };
+        let mut b = ReportBuilder::new(Vec::new());
+        b.push(Some(&frame(1, None, Some(12.0))));
+        b.push(None);
+        b.push(Some(&frame(3, Some(-5.0), None)));
+        b.push(Some(&frame(4, Some(7.0), None)));
+        let points = |b: &ReportBuilder, title: &str| {
+            b.named.iter().find(|c| c.title == title).unwrap().lines[0].1.clone()
+        };
+        assert_eq!(points(&b, "queue<b> (jobs)"), [None, None, Some(-5.0), Some(7.0)]);
+        let html = b.finish("x");
+        assert!(html.contains("queue&lt;b&gt; (jobs)") && !html.contains("queue<b>"));
+        assert!(html.contains("Probe latency") && html.contains("12 ms"));
+        assert!(html.contains(">-5.0<"), "the axis reaches below zero");
+    }
+
+    #[test]
+    fn a_recording_cannot_ask_for_charts_without_end() {
+        use crate::metrics::custom::*;
+        let mut b = ReportBuilder::new(Vec::new());
+        let many = |n: usize| -> Vec<CustomMetric> {
+            let value = |i: usize| Value { name: format!("v{i}"), value: 1e308 * i as f64 };
+            let values: Vec<Value> = (0..20).map(value).collect();
+            let named = |i: usize| CustomMetric {
+                name: format!("m{i}"),
+                values: values.clone(),
+                ..Default::default()
+            };
+            (0..n).map(named).collect()
+        };
+        b.push(Some(&Snapshot { custom: many(500), ..Default::default() }));
+        assert_eq!(b.named.len(), MAX_NAMED_CHARTS);
+        assert!(b.named.iter().all(|c| c.lines.len() <= LINES_PER_CHART));
+        assert!(b.finish("x").len() < 2_000_000);
     }
 
     #[test]

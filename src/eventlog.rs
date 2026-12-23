@@ -97,6 +97,11 @@ pub fn read(path: &Path) -> Vec<Event> {
                 .filter_map(|line| serde_json::from_slice::<Event>(line).ok()),
         );
     }
+    once_each(events)
+}
+
+/// Several logs' events as one timeline, oldest first and each once.
+pub fn once_each(mut events: Vec<Event>) -> Vec<Event> {
     events.sort_by_key(|e| e.at_unix);
     let mut out: Vec<Event> = Vec::with_capacity(events.len());
     // The kernel numbers its messages, so one read again after a restart is

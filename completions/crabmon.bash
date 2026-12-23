@@ -8,29 +8,32 @@ _crabmon() {
           -t --tree -l --layout --theme --no-color --no-mouse -1 --once --format
           -n --top -c --config -g --group --columns --record --record-rotate
           --replay --remote
-          --remote-command --ssh-option --serve --stream --alerts --diff --report --doctor --annotate --events --since --profile --watch --watch-rule
+          --remote-command --ssh-option --serve --stream --feed --alerts --diff --report --test-rules --from --to --doctor --annotate --events --since --profile --stacks --watch --watch-rule
           --watch-for --watch-timeout -h --help -V --version"
 
     case "$prev" in
         -s|--sort)
-            COMPREPLY=($(compgen -W "pid name cpu mem virt disk time user state threads nice fds pss growth majflt swap net wait iowait" -- "$cur"))
+            COMPREPLY=($(compgen -W "pid name cpu mem virt disk time user state threads nice fds pss growth majflt swap net wait iowait gpu gpumem" -- "$cur"))
             return 0 ;;
         -g|--group)
             COMPREPLY=($(compgen -W "none service container user" -- "$cur"))
             return 0 ;;
         --columns)
-            COMPREPLY=($(compgen -W "mark pid user state cpu trend wait iowait mem pss swap growth majflt net virt thr ni fd disk time ports name" -- "$cur"))
+            COMPREPLY=($(compgen -W "mark pid user state cpu trend wait iowait gpu gpumem mem pss swap growth majflt net virt thr ni fd disk time ports name" -- "$cur"))
             return 0 ;;
-        --record|--replay|--diff|--report)
+        --record|--replay|--diff|--report|--test-rules)
             COMPREPLY=($(compgen -f -- "$cur"))
             return 0 ;;
         --record-rotate)
             COMPREPLY=($(compgen -d -- "$cur"))
             return 0 ;;
+        --stacks)
+            COMPREPLY=($(compgen -W "tree folded" -- "$cur"))
+            return 0 ;;
         --profile)
             COMPREPLY=($(compgen -W "$(ps -eo pid= 2>/dev/null)" -- "$cur"))
             return 0 ;;
-        --since|--watch|--watch-rule|--watch-for|--watch-timeout)
+        --since|--from|--to|--watch|--watch-rule|--watch-for|--watch-timeout)
             return 0 ;;
         --remote|--remote-command|--ssh-option|--serve)
             return 0 ;;

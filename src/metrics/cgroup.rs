@@ -120,6 +120,28 @@ pub struct CgroupStat {
     /// OOM kills inside the group over its lifetime, from `memory.events`.
     /// The host can be fine while a container is killed at its own limit.
     pub oom_kills: Option<u64>,
+    /// Processes and threads in the group, where it has a limit on them, and
+    /// that limit. A container out of PIDs cannot fork, on a host with
+    /// millions to spare.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pids: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pids_max: Option<u64>,
+    /// How much of `mem_current` the kernel can take back when the group
+    /// needs it: file cache and reclaimable slab. A group at its limit that
+    /// is mostly this is using memory well; one that is not is about to be
+    /// killed. Read only for groups with a memory limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_reclaimable: Option<u64>,
+    /// Times a second the group was held back for going over `memory.high`,
+    /// which slows it down instead of killing it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mem_high_ps: Option<f64>,
+    /// Bytes read from and written to disks, per second.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub io_read_bps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub io_write_bps: Option<f64>,
     /// The group's own pressure stall, from its `*.pressure` files.
     pub psi: crate::metrics::psi::PsiSample,
 }
@@ -130,6 +152,9 @@ pub struct CgroupCounters {
     pub usage_usec: Option<u64>,
     pub nr_periods: Option<u64>,
     pub nr_throttled: Option<u64>,
+    pub mem_high: Option<u64>,
+    pub io_read: Option<u64>,
+    pub io_write: Option<u64>,
 }
 
 impl CgroupStat {
@@ -151,6 +176,19 @@ impl CgroupStat {
             (Some(c), Some(m)) if m > 0 => Some((c as f64 / m as f64).clamp(0.0, 1.0)),
             _ => None,
         }
+    }
+
+    /// The same, not counting what the kernel can take back.
+    pub fn mem_pinned_ratio(&self) -> Option<f64> {
+        let (used, max) = (self.mem_current?, self.mem_max.filter(|m| *m > 0)?);
+        let pinned = used.saturating_sub(self.mem_reclaimable?);
+        Some((pinned as f64 / max as f64).clamp(0.0, 1.0))
+    }
+
+    /// How close the group is to its limit on processes and threads, 0..=1.
+    pub fn pids_ratio(&self) -> Option<f64> {
+        let max = self.pids_max.filter(|m| *m > 0)?;
+        Some((self.pids? as f64 / max as f64).clamp(0.0, 1.0))
     }
 
     /// How close it is to its CPU quota, 0..=1.
@@ -188,6 +226,7 @@ pub fn parse_cpu_counters(content: &str) -> CgroupCounters {
         usage_usec: flat_key(content, "usage_usec"),
         nr_periods: flat_key(content, "nr_periods"),
         nr_throttled: flat_key(content, "nr_throttled"),
+        ..Default::default()
     }
 }
 
@@ -200,24 +239,77 @@ pub fn throttled_ratio(prev: &CgroupCounters, cur: &CgroupCounters) -> Option<f6
     (periods > 0).then(|| (throttled as f64 / periods as f64).clamp(0.0, 1.0))
 }
 
+/// What of a group's memory can be taken back, from `memory.stat`. Memory
+/// shared through tmpfs is counted under `file` and has nowhere to go.
+pub fn parse_reclaimable(content: &str) -> Option<u64> {
+    let file = flat_key(content, "file")?;
+    let shmem = flat_key(content, "shmem").unwrap_or(0);
+    Some(file.saturating_sub(shmem) + flat_key(content, "slab_reclaimable").unwrap_or(0))
+}
+
+/// Total bytes read and written, from `io.stat`.
+///
+/// A write to LVM is charged to the logical volume and again to the disk
+/// under it, so `stacked` majors are left out unless there is nothing else.
+pub fn parse_io_stat(content: &str, stacked: &[u32]) -> (u64, u64) {
+    let (mut real, mut all, mut any_real) = ((0, 0), (0, 0), false);
+    for line in content.lines() {
+        let Some((device, rest)) = line.split_once(' ') else { continue };
+        let Some(major) = device.split(':').next().and_then(|m| m.parse().ok()) else { continue };
+        let value = |key: &str| {
+            rest.split(' ').find_map(|f| f.strip_prefix(key)?.parse::<u64>().ok()).unwrap_or(0)
+        };
+        let (r, w) = (value("rbytes="), value("wbytes="));
+        all = (all.0 + r, all.1 + w);
+        if !stacked.contains(&major) {
+            any_real = true;
+            real = (real.0 + r, real.1 + w);
+        }
+    }
+    if any_real { real } else { all }
+}
+
+/// Majors of devices made out of other devices, from `/proc/devices`.
+fn stacked_majors() -> &'static [u32] {
+    static MAJORS: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    MAJORS.get_or_init(|| {
+        fs::read_to_string("/proc/devices")
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().split_once(' '))
+            .filter(|(_, name)| matches!(*name, "device-mapper" | "md" | "loop" | "bcache"))
+            .filter_map(|(major, _)| major.parse().ok())
+            .collect()
+    })
+}
+
 /// Cgroups read per sample. A machine running hundreds of containers would
 /// otherwise turn a panel into a few hundred file reads every refresh.
 pub const MAX_CGROUPS: usize = 128;
 
-/// A cgroup's configured ceilings: `memory.max` and `cpu.max`. Settings
-/// rather than measurements, so a sampler can read them less often than the
-/// counters; see `read_stat`.
+/// A cgroup's configured ceilings: `memory.max`, `cpu.max` and `pids.max`.
+/// Settings rather than measurements, so a sampler can read them less often
+/// than the counters; see `read_stat`. What its memory is made of comes with
+/// them: that changes slowly, and is one more file.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct CgroupLimits {
     pub mem_max: Option<u64>,
     pub cpu_quota_cores: Option<f64>,
+    pub pids_max: Option<u64>,
+    pub mem_reclaimable: Option<u64>,
 }
 
 fn read_limits(base: &Path) -> CgroupLimits {
     let read = |name: &str| super::procfs::read(base.join(name)).ok();
+    let mem_max = read("memory.max").and_then(|s| parse_mem_max(&s));
     CgroupLimits {
-        mem_max: read("memory.max").and_then(|s| parse_mem_max(&s)),
+        mem_max,
         cpu_quota_cores: read("cpu.max").and_then(|s| parse_cpu_max(&s)),
+        pids_max: read("pids.max").and_then(|s| s.trim().parse().ok()),
+        // Only a group with a limit can be near it.
+        mem_reclaimable: mem_max
+            .and_then(|_| read("memory.stat"))
+            .and_then(|s| parse_reclaimable(&s)),
     }
 }
 
@@ -246,7 +338,16 @@ pub fn read_stat(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(_) => None,
     };
-    let counters = cpu_stat.as_deref().map(parse_cpu_counters).unwrap_or_default();
+    let mut counters = cpu_stat.as_deref().map(parse_cpu_counters).unwrap_or_default();
+    let events = read("memory.events");
+    counters.mem_high = events.as_deref().and_then(|s| flat_key(s, "high"));
+    if let Some(io) = read("io.stat").map(|s| parse_io_stat(&s, stacked_majors())) {
+        (counters.io_read, counters.io_write) = (Some(io.0), Some(io.1));
+    }
+    let per_sec = |pick: fn(&CgroupCounters) -> Option<u64>| {
+        let (was, now) = (prev.as_ref().and_then(pick)?, pick(&counters)?);
+        (secs > 0.0).then(|| super::rate(was, now, secs))
+    };
     let usage = counters.usage_usec;
     let cpu_cores = match (prev.and_then(|p| p.usage_usec), usage) {
         // Microseconds of CPU per second of wall clock is cores.
@@ -273,7 +374,16 @@ pub fn read_stat(
         cpu_quota_cores: limits.cpu_quota_cores,
         container_name: None,
         throttled_ratio: prev.and_then(|p| throttled_ratio(&p, &counters)),
-        oom_kills: read("memory.events").and_then(|s| flat_key(&s, "oom_kill")),
+        oom_kills: events.as_deref().and_then(|s| flat_key(s, "oom_kill")),
+        pids: limits
+            .pids_max
+            .and_then(|_| read("pids.current"))
+            .and_then(|s| s.trim().parse().ok()),
+        pids_max: limits.pids_max,
+        mem_reclaimable: limits.mem_reclaimable,
+        mem_high_ps: per_sec(|c| c.mem_high),
+        io_read_bps: per_sec(|c| c.io_read),
+        io_write_bps: per_sec(|c| c.io_write),
         psi: crate::metrics::psi::PsiSample {
             cpu: read("cpu.pressure").and_then(|s| crate::metrics::psi::parse_pressure(&s)),
             memory: read("memory.pressure").and_then(|s| crate::metrics::psi::parse_pressure(&s)),
@@ -336,14 +446,41 @@ throttled_usec 4567890
     fn throttling_is_a_share_of_the_periods_in_the_interval() {
         let a = parse_cpu_counters(CPU_STAT);
         assert_eq!((a.nr_periods, a.nr_throttled), (Some(1000), Some(120)));
-        let b =
-            CgroupCounters { usage_usec: Some(0), nr_periods: Some(1010), nr_throttled: Some(124) };
+        let b = CgroupCounters {
+            usage_usec: Some(0),
+            nr_periods: Some(1010),
+            nr_throttled: Some(124),
+            ..Default::default()
+        };
         assert_eq!(throttled_ratio(&a, &b), Some(0.4));
         // No period elapsed: idle, or no quota. Not "never throttled".
         assert_eq!(throttled_ratio(&a, &a), None);
         // No cpu controller: the counters are absent, and so is the ratio.
         let bare = parse_cpu_counters("usage_usec 5\n");
         assert_eq!(throttled_ratio(&bare, &bare), None);
+    }
+
+    #[test]
+    fn cache_near_a_limit_is_told_apart_from_memory_that_cannot_be_freed() {
+        let stat = "anon 100\nfile 850\nshmem 50\nslab_reclaimable 20\n";
+        let group = |reclaimable| CgroupStat {
+            mem_current: Some(950),
+            mem_max: Some(1000),
+            mem_reclaimable: reclaimable,
+            ..Default::default()
+        };
+        let cached = group(parse_reclaimable(stat));
+        assert_eq!((cached.mem_ratio(), cached.mem_pinned_ratio()), (Some(0.95), Some(0.13)));
+        assert_eq!(group(None).mem_pinned_ratio(), None);
+    }
+
+    #[test]
+    fn a_disk_and_the_volume_on_it_are_not_added_up() {
+        let stat = "259:2 rbytes=100 wbytes=7 rios=1 wios=0 dbytes=0 dios=0\n\
+                    252:0 rbytes=100 wbytes=7 rios=1 wios=0 dbytes=0 dios=0\n";
+        assert_eq!(parse_io_stat(stat, &[252]), (100, 7));
+        assert_eq!(parse_io_stat("252:0 rbytes=5 wbytes=6\n", &[252]), (5, 6));
+        assert_eq!(parse_io_stat("", &[]), (0, 0));
     }
 
     #[test]
@@ -461,7 +598,11 @@ throttled_usec 4567890
             (limits.mem_max, limits.cpu_quota_cores)
         );
         // Handed limits are used as they are, not read again.
-        let made_up = CgroupLimits { mem_max: Some(12345), cpu_quota_cores: Some(0.25) };
+        let made_up = CgroupLimits {
+            mem_max: Some(12345),
+            cpu_quota_cores: Some(0.25),
+            ..Default::default()
+        };
         let (second, _, kept) = read_stat(&path, Some(counters), 1.0, Some(made_up)).unwrap();
         assert_eq!((second.mem_max, second.cpu_quota_cores), (Some(12345), Some(0.25)));
         assert_eq!(kept, made_up);

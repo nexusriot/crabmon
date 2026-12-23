@@ -55,12 +55,18 @@ impl RecordingReader {
         matches!(self, RecordingReader::Gzip(_))
     }
 
-    /// Where the text stopped, if it stopped inside a member: the recorder
-    /// was killed mid-write.
-    pub(crate) fn cut_at(&self) -> Option<u64> {
+    /// Where each member starts, in the text and in the file: found by reading
+    /// the recording, or given back with `know_members` to save doing that.
+    pub(crate) fn members(&self) -> Vec<(u64, u64)> {
         match self {
-            RecordingReader::Gzip(m) if m.cut => Some(m.pos),
-            _ => None,
+            RecordingReader::Plain(_) => Vec::new(),
+            RecordingReader::Gzip(m) => m.starts.clone(),
+        }
+    }
+
+    pub(crate) fn know_members(&mut self, starts: Vec<(u64, u64)>) {
+        if let RecordingReader::Gzip(m) = self {
+            m.starts = starts;
         }
     }
 

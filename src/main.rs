@@ -1,6 +1,8 @@
 //! Terminal setup/teardown and the event loop.
 
 use std::io::{self, Write};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -20,9 +22,18 @@ use crabmon::metrics::{MetricSource, SysinfoSource};
 use crabmon::record::{FlightRecorder, ReplaySource};
 use crabmon::remote::RemoteSource;
 use crabmon::sampler::{Pacer, ThreadedSource};
+use crabmon::segments::Recording;
 use crabmon::supervisor;
 
 fn main() -> Result<()> {
+    // Some supervisors start their children with this ignored, and then how a
+    // program ended cannot be asked: every one would seem to have succeeded.
+    #[cfg(unix)]
+    // SAFETY: the default action, set before there is another thread.
+    unsafe {
+        use nix::sys::signal::{SigHandler, Signal, signal};
+        let _ = signal(Signal::SIGCHLD, SigHandler::SigDfl);
+    }
     match run() {
         // A reader that stopped reading — `crabmon --once | head`, a
         // `--stream` consumer that went away — is the ordinary end of a
@@ -64,12 +75,21 @@ fn run() -> Result<()> {
         eprintln!("crabmon: {}: {e}", path.display());
         eprintln!("crabmon: using built-in defaults; nothing from that file was applied");
     }
+    // Said and carried on from: a config from a newer crabmon must not stop an
+    // older one from monitoring.
+    let unknown = config::unknown_keys_in(&path);
+    for key in &unknown {
+        eprintln!("crabmon: {}: unknown setting ignored: {key}", path.display());
+    }
     let cfg = apply_args(loaded, &args);
 
     // Before everything else that samples: the whole question is what this
     // machine will let crabmon see, and the answer must not depend on having
     // got far enough to take a sample.
     if args.doctor {
+        if args.remote.is_some() {
+            return print_remote_doctor(&cfg, &args);
+        }
         return print_doctor(&cfg, &args);
     }
     if let Some(text) = &args.annotate {
@@ -86,29 +106,25 @@ fn run() -> Result<()> {
     if let Some(pid) = args.profile {
         return print_profile(pid, &args);
     }
-    // A notification target that cannot deliver is refused here, by name,
-    // rather than discovered by the alert it failed to send.
-    if let Err(e) = crabmon::notify::validate(&cfg.notify) {
+    // Refused here, by name, rather than discovered at three in the morning by
+    // the alert it failed to send.
+    if let Err(e) = cfg.validate() {
         eprintln!("crabmon: {}: {e}", path.display());
         std::process::exit(2);
     }
-    // A maintenance window that can never open would let the pager go off
-    // in the middle of the maintenance it was written for.
-    if let Err(e) = crabmon::silence::validate(&cfg.silences) {
-        eprintln!("crabmon: {}: {e}", path.display());
-        std::process::exit(2);
-    }
-    // The headless modes. `cli::parse` refuses to combine `--once`,
-    // `--stream` and `--watch` with `--remote` or `--replay`, so those sample
-    // this host; `--serve` may take `--remote` and exports a fleet.
+    // The headless modes. `cli::parse` refuses to combine those that sample
+    // this host with `--remote` or `--replay`.
     if let Some((a, b)) = &args.diff {
         return print_diff(a, b.as_deref(), &args, cfg.max_frame_bytes);
+    }
+    if let Some(path) = &args.test_rules {
+        return test_rules(path, &cfg, &args);
     }
     if let Some(path) = &args.report {
         // Today's rules, run over the recording on its own clock — the same
         // markers a replay's timeline shows.
         let html = crabmon::report::from_file(
-            std::path::Path::new(path),
+            find_recording(path, &cfg, &args)?,
             cfg.alerts.clone(),
             cfg.max_frame_bytes,
         )
@@ -122,6 +138,19 @@ fn run() -> Result<()> {
     }
     if args.stream {
         return stream_frames(&cfg, &args);
+    }
+    if args.feed {
+        let mut source = live_source(&cfg)?;
+        source.prime();
+        let refresh = Duration::from_millis(cfg.refresh_ms);
+        let redact = cfg.export.redact_commands;
+        return Ok(crabmon::link::feed(
+            &mut source,
+            refresh,
+            redact,
+            io::stdin(),
+            io::stdout().lock(),
+        )?);
     }
     let hold = args.watch_for.unwrap_or(0);
     if let Some(query) = &args.watch {
@@ -145,13 +174,18 @@ fn run() -> Result<()> {
         };
         return watch_for(rule, &cfg, &args).or_else(|e| fail_watch(&e.to_string()));
     }
+    if args.once && args.remote.is_some() {
+        return print_remote_once(&cfg, &args);
+    }
     if args.once {
         let mut source = live_source(&cfg)?;
         return print_once(&cfg, &args, &mut source);
     }
 
-    let source = build_source(&cfg, &args)?;
-    run_tui(cfg, source, &args, path, cfg_error.is_none())
+    let mut recording =
+        args.replay.as_ref().map(|path| find_recording(path, &cfg, &args)).transpose()?;
+    let source = build_source(&cfg, &args, recording.as_mut())?;
+    run_tui(cfg, source, recording, &args, path, cfg_error.is_none(), &unknown)
 }
 
 fn live_source(cfg: &Config) -> Result<SysinfoSource> {
@@ -164,11 +198,49 @@ fn live_source(cfg: &Config) -> Result<SysinfoSource> {
     .with_scan_intervals(cfg.procs.fds_interval_ms, cfg.procs.pss_interval_ms)
     .with_net(cfg.procs.net)
     .with_wait(cfg.procs.wait)
+    .with_gpu_procs(cfg.procs.gpu, cfg.gpu.enabled && cfg.gpu.nvidia_smi)
     .with_exits(cfg.procs.exits)
     .with_notes(Some(crabmon::notes::default_path()))
     .with_units(cfg.units.settings())
     .with_smart(cfg.smart.settings())
-    .with_deleted(cfg.deleted.settings()))
+    .with_deleted(cfg.deleted.settings())
+    .with_listeners(cfg.listen.settings())
+    .with_timers(cfg.units.timers())
+    .with_metrics(&cfg.metrics)
+    .with_probes(&cfg.probes)
+    .with_hardware())
+}
+
+/// The recording at `path`, and the part of it `--from` and `--to` ask for.
+fn find_recording(path: &str, cfg: &Config, args: &Args) -> Result<Recording> {
+    let path = std::path::Path::new(path);
+    Recording::find(path, args.from, args.to, cfg.max_frame_bytes)
+        .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// `--test-rules`: exits 1 if any rule would have fired, 2 if there was
+/// nothing to try them on.
+fn test_rules(path: &str, cfg: &Config, args: &Args) -> Result<()> {
+    let outcome = find_recording(path, cfg, args)
+        .map_err(|e| e.to_string())
+        .and_then(|rec| crabmon::backtest::run(rec, cfg.alerts.clone(), cfg.max_frame_bytes));
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            eprintln!("crabmon: {e}");
+            std::process::exit(2);
+        }
+    };
+    let text = match args.format {
+        Some(export::ExportFormat::Json) => outcome.to_json(),
+        _ => outcome.to_text(),
+    };
+    print!("{text}");
+    io::stdout().flush()?;
+    if outcome.fired() {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 /// Where snapshots come from: a recording, another host, or this one.
@@ -176,17 +248,24 @@ fn live_source(cfg: &Config) -> Result<SysinfoSource> {
 /// Everything but a replay is sampled on a worker thread. A replay is already
 /// instant and needs `seek`/`peek` for the scrub keys, which only make sense
 /// synchronously.
-fn build_source(cfg: &Config, args: &Args) -> Result<Box<dyn MetricSource>> {
-    if let Some(path) = &args.replay {
-        let source = ReplaySource::open_with_limit(std::path::Path::new(path), cfg.max_frame_bytes)
+fn build_source(
+    cfg: &Config,
+    args: &Args,
+    recording: Option<&mut Recording>,
+) -> Result<Box<dyn MetricSource>> {
+    if let Some(rec) = recording {
+        let source = ReplaySource::open_recording(rec, cfg.max_frame_bytes)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
+        for notice in &rec.notices {
+            eprintln!("crabmon: {notice}");
+        }
         if source.skipped_oversized > 0 {
             eprintln!(
                 "crabmon: skipped {} frames exceeding max_frame_bytes ({})",
                 source.skipped_oversized, cfg.max_frame_bytes
             );
         }
-        eprintln!("crabmon: replaying {} frames from {path}", source.len());
+        eprintln!("crabmon: replaying {} frames from {}", source.len(), rec.path.display());
         return Ok(Box::new(source));
     }
     if let Some(spec) = &args.remote {
@@ -264,17 +343,38 @@ fn stream_frames(cfg: &Config, args: &Args) -> Result<()> {
     // The interval the rates are divided by has to be the one that actually
     // passed, not the one that was asked for — see `Pacer`.
     let mut pacer = Pacer::new(Duration::from_millis(cfg.refresh_ms));
-    let mut sup = args.alerts.then(|| supervisor::Supervisor::new(cfg).with_event_log(cfg));
+    let mut watch = args.alerts.then(|| Headless::new(cfg, args, "stream"));
+    let mut sup = watch.as_ref().map(|w| w.supervisor(None));
     let mut recordings = open_recordings(cfg, args)?;
     let mut out = io::stdout().lock();
     loop {
-        let dt = pacer.wait();
+        let dt = match &mut watch {
+            None => pacer.wait(),
+            Some(watch) => match watch.wait(&mut pacer) {
+                Wake::Sample(dt) => dt,
+                Wake::Reload => {
+                    if watch.reload()
+                        && let Some(sup) = sup.as_mut()
+                    {
+                        sup.reconfigure(&watch.cfg);
+                    }
+                    continue;
+                }
+                Wake::Stop => {
+                    if let Some(note) = recordings.summary() {
+                        eprintln!("crabmon: {note}");
+                    }
+                    return Ok(());
+                }
+            },
+        };
         let mut snap = source.snapshot(dt);
         for note in recordings.write(&snap) {
             eprintln!("crabmon: {note}");
         }
-        if let Some(sup) = sup.as_mut() {
-            report(sup.observe(&snap), &cfg.notify);
+        if let (Some(sup), Some(watch)) = (sup.as_mut(), watch.as_mut()) {
+            let seen = sup.observe(&snap);
+            watch.deliver(seen, sup);
         }
         export::redact_in_place(&mut snap, cfg.export.redact_commands);
         let line = serde_json::to_string(&snap)?;
@@ -286,6 +386,9 @@ fn stream_frames(cfg: &Config, args: &Args) -> Result<()> {
         {
             if let Some(note) = recordings.summary() {
                 eprintln!("crabmon: {note}");
+            }
+            if let Some(watch) = &mut watch {
+                watch.finish();
             }
             return Ok(());
         }
@@ -305,14 +408,26 @@ fn print_events(cfg: &Config, args: &Args) -> Result<()> {
     let mut events = crabmon::eventlog::read(&path);
     // "Nothing happened" and "nobody was writing it down" must not look the
     // same.
-    if events.is_empty() {
+    if events.is_empty() && args.remote.is_none() {
         let why = if cfg.events.persist { "" } else { "; [events] persist is off" };
         eprintln!("crabmon: no events in {}{why}", path.display());
     }
-    if let Some(spec) = &args.remote {
-        let hosts = crabmon::fleet::expand_targets(spec, &cfg.fleet_groups)
-            .map_err(|e| anyhow::anyhow!("--remote: {e}"))?;
+    let mut unreachable = false;
+    if args.remote.is_some() {
+        let (hosts, road) = remote_hosts(cfg, args)?;
+        // What each has kept of itself, and what was seen of it from here:
+        // only this machine knows when it could not be reached.
         events.retain(|e| hosts.contains(&e.host));
+        for (host, answer) in crabmon::ask::each(&hosts, |h| road.events(h, args.since)) {
+            match answer {
+                Ok(theirs) => events.extend(theirs),
+                Err(e) => {
+                    unreachable = true;
+                    eprintln!("crabmon: {host}: {e}");
+                }
+            }
+        }
+        events = crabmon::eventlog::once_each(events);
     }
     if let Some(secs) = args.since {
         let from = unix_now().saturating_sub(secs);
@@ -328,13 +443,20 @@ fn print_events(cfg: &Config, args: &Args) -> Result<()> {
         _ => out.write_all(crabmon::eventlog::to_text(&events).as_bytes())?,
     }
     out.flush()?;
+    if unreachable {
+        std::process::exit(crabmon::ask::UNREACHABLE);
+    }
     Ok(())
 }
 
 /// `--profile`: what a process is spending its CPU time on.
 fn print_profile(pid: u32, args: &Args) -> Result<()> {
     eprintln!("crabmon: sampling {pid} for {} s", crabmon::profile::DURATION.as_secs());
-    let profile = match crabmon::profile::run(pid, crabmon::profile::DURATION) {
+    let run = match args.stacks {
+        Some(_) => crabmon::profile::run_with_stacks,
+        None => crabmon::profile::run,
+    };
+    let profile = match run(pid, crabmon::profile::DURATION) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("crabmon: {e}");
@@ -343,7 +465,11 @@ fn print_profile(pid: u32, args: &Args) -> Result<()> {
     };
     let text = match args.format {
         Some(export::ExportFormat::Json) => serde_json::to_string_pretty(&profile)? + "\n",
-        _ => profile.to_text(),
+        _ => match args.stacks {
+            Some(cli::Stacks::Tree) => profile.to_tree(),
+            Some(cli::Stacks::Folded) => profile.to_folded(),
+            None => profile.to_text(),
+        },
     };
     let mut out = io::stdout().lock();
     out.write_all(text.as_bytes())?;
@@ -383,7 +509,8 @@ fn print_doctor(cfg: &Config, args: &Args) -> Result<()> {
 fn print_diff(a: &str, b: Option<&str>, args: &Args, limit: usize) -> Result<()> {
     let load = |path: &str| -> Result<_> {
         let (first, last, skipped) =
-            crabmon::diff::load_ends_with_limit(std::path::Path::new(path), limit)
+            Recording::find(std::path::Path::new(path), args.from, args.to, limit)
+                .and_then(|rec| crabmon::diff::load_ends_with_limit(rec, limit))
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
         if skipped > 0 {
             eprintln!(
@@ -414,6 +541,9 @@ fn print_diff(a: &str, b: Option<&str>, args: &Args, limit: usize) -> Result<()>
 /// same here, in `[[alert]]` and in `--serve --alerts`. The exit code is what
 /// a shell is waiting on: 1 when it happened, 0 when it did not.
 fn watch_for(rule: crabmon::alerts::AlertRule, cfg: &Config, args: &Args) -> Result<()> {
+    if args.remote.is_some() {
+        return watch_remote(rule, cfg, args);
+    }
     // The rows to print on a match. A `proc` rule has a query to show them
     // from; the other kinds are about the machine as a whole and print no
     // process list at all.
@@ -473,54 +603,7 @@ fn watch_for(rule: crabmon::alerts::AlertRule, cfg: &Config, args: &Args) -> Res
 
     let exit_code = outcome.exit_code();
     if let crabmon::watch::Outcome::Matched(rows) = outcome {
-        let format = args
-            .format
-            .or_else(|| export::ExportFormat::parse(&cfg.export.format))
-            .unwrap_or(export::ExportFormat::Json);
-        let mut out = io::stdout().lock();
-        // Processes when there are processes to show, which is what makes
-        // `--watch nginx | jq` work. A rule about the machine — or a `below`
-        // rule, which fires precisely because nothing matches — has no rows,
-        // and an empty snapshot full of zeroes would be a worse answer than
-        // the condition that actually fired.
-        let text = match (rows.is_empty(), &fired) {
-            (false, _) => {
-                // The machine as it was when the rule fired, with only the
-                // processes that matched: a default snapshot around the rows
-                // printed `localhost up 00:00 … mem 0 B / 0 B` above them.
-                let mut snap = crabmon::Snapshot { procs: rows, ..last };
-                export::redact_in_place(&mut snap, cfg.export.redact_commands);
-                export::render(&snap, format)
-            }
-            (true, Some(alert)) => match format {
-                export::ExportFormat::Json => {
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "rule": alert.name,
-                        "message": alert.message,
-                        "value": alert.value,
-                        "threshold": alert.threshold,
-                    }))? + "\n"
-                }
-                export::ExportFormat::Csv => {
-                    format!(
-                        "rule,value,threshold\n{},{},{}\n",
-                        alert.name, alert.value, alert.threshold
-                    )
-                }
-                export::ExportFormat::Text => {
-                    format!(
-                        "{}\n{} against a threshold of {}\n",
-                        alert.message,
-                        // Not `{}`: that printed `41.20071049646773`.
-                        crabmon::alerts::hook_number(alert.value),
-                        crabmon::alerts::hook_number(alert.threshold)
-                    )
-                }
-            },
-            (true, None) => String::new(),
-        };
-        out.write_all(text.as_bytes())?;
-        out.flush()?;
+        print_match(rows, fired, last, None, cfg, args)?;
     }
     // Before `exit`, which runs no destructors: every frame is flushed as it
     // is written, so the recording is already complete, but the line saying
@@ -531,34 +614,341 @@ fn watch_for(rule: crabmon::alerts::AlertRule, cfg: &Config, args: &Args) -> Res
     std::process::exit(exit_code);
 }
 
+/// What a watch saw when its condition came true, and on which remote host.
+fn print_match(
+    rows: Vec<crabmon::metrics::ProcRow>,
+    fired: Option<crabmon::alerts::ActiveAlert>,
+    last: crabmon::Snapshot,
+    target: Option<&str>,
+    cfg: &Config,
+    args: &Args,
+) -> Result<()> {
+    let format = output_format(cfg, args);
+    // Processes when there are processes to show, which is what makes
+    // `--watch nginx | jq` work. A rule about the machine — or a `below`
+    // rule, which fires precisely because nothing matches — has no rows,
+    // and an empty snapshot full of zeroes would be a worse answer than
+    // the condition that actually fired.
+    let text = match (rows.is_empty(), &fired) {
+        (false, _) => {
+            // The machine as it was when the rule fired, with only the
+            // processes that matched: a default snapshot around the rows
+            // printed `localhost up 00:00 … mem 0 B / 0 B` above them.
+            let mut snap = crabmon::Snapshot { procs: rows, ..last };
+            export::redact_in_place(&mut snap, cfg.export.redact_commands);
+            match target {
+                Some(target) => export::render_from(&snap, format, target),
+                None => export::render(&snap, format),
+            }
+        }
+        (true, Some(alert)) => match format {
+            export::ExportFormat::Json => {
+                let text = serde_json::to_string_pretty(&serde_json::json!({
+                    "rule": alert.name,
+                    "message": alert.message,
+                    "value": alert.value,
+                    "threshold": alert.threshold,
+                }))? + "\n";
+                target.map_or(text.clone(), |t| export::name_in_json(&text, t))
+            }
+            export::ExportFormat::Csv => {
+                let (name, host) = match target {
+                    Some(target) => (",remote", format!(",{target}")),
+                    None => ("", String::new()),
+                };
+                format!(
+                    "rule,value,threshold{name}\n{},{},{}{host}\n",
+                    alert.name, alert.value, alert.threshold
+                )
+            }
+            export::ExportFormat::Text => {
+                format!(
+                    "{}{}\n{} against a threshold of {}\n",
+                    target.map(crabmon::ask::heading).unwrap_or_default(),
+                    alert.message,
+                    // Not `{}`: that printed `41.20071049646773`.
+                    crabmon::alerts::hook_number(alert.value),
+                    crabmon::alerts::hook_number(alert.threshold)
+                )
+            }
+        },
+        (true, None) => String::new(),
+    };
+    let mut out = io::stdout().lock();
+    out.write_all(text.as_bytes())?;
+    out.flush()?;
+    Ok(())
+}
+
+fn output_format(cfg: &Config, args: &Args) -> export::ExportFormat {
+    args.format
+        .or_else(|| export::ExportFormat::parse(&cfg.export.format))
+        .unwrap_or(export::ExportFormat::Json)
+}
+
+/// The hosts `--remote` names, and how to ask them something.
+fn remote_hosts(cfg: &Config, args: &Args) -> Result<(Vec<String>, crabmon::ask::Road)> {
+    let spec = args.remote.as_deref().unwrap_or_default();
+    let targets = crabmon::fleet::expand_targets(spec, &cfg.fleet_groups)
+        .map_err(|e| anyhow::anyhow!("--remote: {e}"))?;
+    if targets.is_empty() {
+        anyhow::bail!("--remote names no hosts");
+    }
+    let road = crabmon::ask::Road {
+        ssh: ssh_options(cfg, args)?,
+        command: args.remote_command.clone(),
+        max_bytes: cfg.max_frame_bytes,
+    };
+    Ok((targets, road))
+}
+
+/// Print an answer per host, each naming its host, with a host that gave none
+/// saying so in its place; exits 3 if there was one, else `status`.
+fn print_answers(
+    answers: Vec<(String, std::result::Result<String, String>)>,
+    json: bool,
+    status: i32,
+) -> Result<()> {
+    let mut out = io::stdout().lock();
+    let mut unreachable = false;
+    for (target, answer) in answers {
+        match answer {
+            Ok(text) => out.write_all(text.as_bytes())?,
+            Err(e) => {
+                unreachable = true;
+                if json {
+                    out.write_all(crabmon::ask::failure_json(&target, &e).as_bytes())?;
+                }
+                // In order with what the others printed, on one terminal.
+                out.flush()?;
+                eprintln!("crabmon: {target}: {e}");
+            }
+        }
+    }
+    out.flush()?;
+    match if unreachable { crabmon::ask::UNREACHABLE } else { status } {
+        0 => Ok(()),
+        status => std::process::exit(status),
+    }
+}
+
+/// `--once --remote`: a snapshot of each host.
+fn print_remote_once(cfg: &Config, args: &Args) -> Result<()> {
+    let (targets, road) = remote_hosts(cfg, args)?;
+    let filter =
+        crabmon::filter::parse(&cfg.filter).map_err(|e| anyhow::anyhow!("bad filter: {e}"))?;
+    if filter.needs_ports() {
+        anyhow::bail!("port: can only be asked about this machine");
+    }
+    let format = output_format(cfg, args);
+    let mut headed = false;
+    let answers = crabmon::ask::each(&targets, |target| {
+        let mut snap = road.snapshot(target)?;
+        snap.procs.retain(|p| filter.matches(p));
+        present(&mut snap, format, cfg);
+        Ok(match format {
+            export::ExportFormat::Text => crabmon::ask::heading(target) + &once_text(&snap, cfg),
+            other => export::render_from(&snap, other, target),
+        })
+    });
+    // One table, not one per host: the header is said once.
+    let answers = answers.into_iter().map(|(target, answer)| {
+        let answer = answer.map(|text| match format {
+            export::ExportFormat::Json => text + "\n",
+            export::ExportFormat::Csv if std::mem::replace(&mut headed, true) => {
+                text.split_once('\n').map_or(String::new(), |(_, rows)| rows.to_string())
+            }
+            export::ExportFormat::Csv => text,
+            export::ExportFormat::Text => text + "\n",
+        });
+        (target, answer)
+    });
+    print_answers(answers.collect(), format == export::ExportFormat::Json, 0)
+}
+
+/// `--doctor --remote`: what each host lets its own crabmon see.
+fn print_remote_doctor(cfg: &Config, args: &Args) -> Result<()> {
+    let (targets, road) = remote_hosts(cfg, args)?;
+    let json = args.format == Some(export::ExportFormat::Json);
+    let mut problems = false;
+    let answers = crabmon::ask::each(&targets, |target| road.doctor(target, json));
+    let answers = answers.into_iter().map(|(target, answer)| {
+        let answer = answer.and_then(|(text, found)| {
+            problems |= found;
+            if !json {
+                return Ok(format!("{}{}\n\n", crabmon::ask::heading(&target), text.trim_end()));
+            }
+            let doctor: serde_json::Value =
+                serde_json::from_str(&text).map_err(|e| format!("unparseable response: {e}"))?;
+            let both = serde_json::json!({ "remote": target, "doctor": doctor });
+            Ok(both.to_string() + "\n")
+        });
+        (target, answer)
+    });
+    let answers: Vec<_> = answers.collect();
+    print_answers(answers, json, i32::from(problems))
+}
+
+/// How long a host that was answering may say nothing before a watch counts
+/// it as lost; how long one that never has may keep failing; and how long it
+/// may take with nothing wrong, which an old crabmon needs three sessions for.
+const WATCH_LOST_AFTER: Duration = Duration::from_secs(30);
+const WATCH_CONNECT_WITHIN: Duration = Duration::from_secs(8);
+const WATCH_ANSWER_WITHIN: Duration = Duration::from_secs(20);
+/// How often to look for frames, which come at the refresh interval.
+const WATCH_POLL: Duration = Duration::from_millis(250);
+
+/// `--watch` and `--watch-rule` on other hosts: the first on which the
+/// condition holds ends it. Exits 3 once no host is left to watch, or at the
+/// timeout if any was not watched to the end: "it never happened" may only be
+/// said by somebody who looked.
+fn watch_remote(rule: crabmon::alerts::AlertRule, cfg: &Config, args: &Args) -> Result<()> {
+    struct Watched {
+        target: String,
+        source: ThreadedSource,
+        engine: crabmon::alerts::AlertEngine,
+        recordings: crabmon::record::Recordings,
+        last_id: Option<u64>,
+        heard: Option<Instant>,
+        lost: bool,
+    }
+    let (targets, road) = remote_hosts(cfg, args)?;
+    let rows_of = match rule.query.is_empty() {
+        true => None,
+        false => crabmon::filter::parse(&rule.query).ok(),
+    };
+    if rows_of.as_ref().is_some_and(|f| f.needs_ports()) {
+        fail_watch("port: can only be asked about this machine");
+    }
+    let interval = crabmon::watch::interval(cfg.refresh_ms);
+    let labels = crabmon::record::unique_labels(&targets);
+    let mut hosts = Vec::new();
+    for (target, label) in targets.iter().zip(&labels) {
+        let remote = match (&args.remote_command, cfg.remote.stream) {
+            (None, true) => {
+                RemoteSource::streaming(target, interval.as_millis() as u64, road.ssh.clone())
+            }
+            (command, _) => RemoteSource::new(target, command.clone(), road.ssh.clone()),
+        };
+        let recordings = crabmon::record::Recordings::for_host(
+            args.record.as_deref(),
+            args.record_rotate.as_deref(),
+            &cfg.record,
+            label,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        for note in recordings.notices() {
+            eprintln!("crabmon: {target}: {note}");
+        }
+        hosts.push(Watched {
+            target: target.clone(),
+            source: ThreadedSource::free_running(
+                Box::new(remote.with_frame_limit(cfg.max_frame_bytes).asked_every(interval)),
+                interval.min(WATCH_POLL),
+            ),
+            engine: crabmon::alerts::AlertEngine::new(vec![rule.clone()]),
+            recordings,
+            last_id: None,
+            heard: None,
+            lost: false,
+        });
+    }
+    let started = Instant::now();
+    let timeout = args.watch_timeout.unwrap_or(0);
+    let status = 'watching: loop {
+        for host in &mut hosts {
+            let why = host.source.error();
+            let view = host.source.poll_latest();
+            let now = Instant::now();
+            // Before a first frame there is an empty one, which has no id
+            // that a host gave it.
+            let new = view.reachable && view.snapshot.taken_at_unix > 0 && view.id != host.last_id;
+            if !new {
+                let silent = match host.heard {
+                    Some(at) => now - at >= WATCH_LOST_AFTER,
+                    None if why.is_some() => now - started >= WATCH_CONNECT_WITHIN,
+                    None => now - started >= WATCH_ANSWER_WITHIN,
+                };
+                if silent && !host.lost {
+                    host.lost = true;
+                    host.engine.interrupt();
+                    let why = why.unwrap_or_else(|| "no answer".into());
+                    // The source names the host already.
+                    let named = why.starts_with(&host.target);
+                    let name = if named { String::new() } else { format!("{}: ", host.target) };
+                    eprintln!("crabmon: {name}{why}");
+                }
+                continue;
+            }
+            host.last_id = view.id;
+            let first = host.heard.replace(now).is_none();
+            host.lost = false;
+            let snap = view.snapshot;
+            for note in host.recordings.write(snap) {
+                eprintln!("crabmon: {}: {note}", host.target);
+            }
+            if first && let Some(e) = crabmon::watch::unmeasured_mount(&rule, snap) {
+                fail_watch(&format!("{}: {e}", host.target));
+            }
+            let active = host.engine.evaluate(snap, now.duration_since(started).as_secs());
+            if let Some(alert) = active.into_iter().next() {
+                let rows = rows_of.as_ref().map_or_else(Vec::new, |f| {
+                    snap.processes().filter(|p| f.matches(p)).cloned().collect()
+                });
+                print_match(rows, Some(alert), snap.clone(), Some(&host.target), cfg, args)?;
+                break 'watching crabmon::watch::MATCHED;
+            }
+        }
+        if hosts.iter().all(|h| h.lost) {
+            break crabmon::ask::UNREACHABLE;
+        }
+        if crabmon::watch::timed_out(started, timeout, Instant::now()) {
+            let unwatched: Vec<&str> = hosts
+                .iter()
+                .filter(|h| h.lost || h.heard.is_none())
+                .map(|h| h.target.as_str())
+                .collect();
+            if unwatched.is_empty() {
+                break 0;
+            }
+            eprintln!("crabmon: not watched to the end: {}", unwatched.join(", "));
+            break crabmon::ask::UNREACHABLE;
+        }
+        std::thread::sleep(interval.min(Duration::from_millis(200)));
+    };
+    for host in &hosts {
+        if let Some(note) = host.recordings.summary() {
+            eprintln!("crabmon: {}: {note}", host.target);
+        }
+    }
+    // Hang up on every host before `exit`, which runs no destructors.
+    drop(hosts);
+    std::thread::sleep(Duration::from_millis(50));
+    std::process::exit(status);
+}
+
 /// Headless Prometheus exporter.
 ///
-/// With `--alerts` the rules are evaluated on every scrape and exported
-/// alongside the metrics, and their hooks and flight recordings run from here.
-/// Evaluating on the scrape rather than on a timer of its own is deliberate:
-/// it is the only moment a fresh sample exists, and a second sampler would
-/// double this process's cost to measure the same machine twice.
+/// A scrape takes the sample it returns, so an exporter nobody asks costs
+/// nothing. With `--alerts` it is the other way round, in `serve_alerting`.
 fn serve_metrics(addr: &str, cfg: &Config, args: &Args) -> Result<()> {
-    let alerts = args.alerts;
     if let Some(spec) = &args.remote {
         return serve_fleet(addr, cfg, args, spec);
     }
     // The exporter's per-process series are processes; a thread row is never
     // exported, so none is sampled.
     let mut source = live_source(cfg)?.with_threads(false);
-    let interval = Duration::from_millis(cfg.refresh_ms);
     let collector_metrics = cfg.serve.collector_metrics;
     if collector_metrics {
         source.enable_health();
     }
+    if args.alerts {
+        return serve_alerting(addr, cfg, args, source);
+    }
     // Prime the counters so the first scrape carries real rates.
     source.prime();
-    std::thread::sleep(interval);
+    std::thread::sleep(Duration::from_millis(cfg.refresh_ms));
     let top = cfg.serve.top_procs;
-    let mut sup = alerts.then(|| supervisor::Supervisor::new(cfg).with_event_log(cfg));
-    if alerts {
-        eprintln!("crabmon: evaluating {} alert rules on every scrape", cfg.alerts.len());
-    }
     // Recording an exporter records what it *measured*, so the cadence is the
     // scrape's rather than `refresh_ms`. That is the honest timeline to keep:
     // a recording of samples nobody took would not line up with the series
@@ -569,20 +959,12 @@ fn serve_metrics(addr: &str, cfg: &Config, args: &Args) -> Result<()> {
     }
     // `serve` measures the gap between scrapes and hands it over; the rates are
     // deltas over that interval, not over the configured refresh.
-    let notify = cfg.notify.clone();
     crabmon::serve::serve_rendered(addr, cfg.serve_token(), move |elapsed| {
         let snap = source.snapshot(elapsed);
         for note in recordings.write(&snap) {
             eprintln!("crabmon: {note}");
         }
-        let states = match sup.as_mut() {
-            None => Vec::new(),
-            Some(sup) => {
-                report(sup.observe(&snap), &notify);
-                sup.alerts.states(&snap)
-            }
-        };
-        let mut body = crabmon::serve::render_with_alerts(&snap, top, &states);
+        let mut body = crabmon::serve::render_with_alerts(&snap, top, &[]);
         if collector_metrics {
             body.push_str(&crabmon::serve::render_collectors(source.collectors()));
             body.push_str(&crabmon::serve::render_scan_ages(&snap));
@@ -590,6 +972,297 @@ fn serve_metrics(addr: &str, cfg: &Config, args: &Args) -> Result<()> {
         body
     })?;
     Ok(())
+}
+
+/// `--serve --alerts` on this machine: sample and judge every `refresh_ms`,
+/// and hand a scrape the latest of it.
+///
+/// The rules used to run on the scrape, so they stopped when the scraper did,
+/// and a Prometheus that is down is a likely part of the incident they were
+/// written for. It also made `for_secs` as coarse as the scrape interval.
+fn serve_alerting(addr: &str, cfg: &Config, args: &Args, mut source: SysinfoSource) -> Result<()> {
+    let server = crabmon::serve::Server::bind(addr, cfg.serve_token())?;
+    let mut watch = Headless::new(cfg, args, "serve");
+    watch.socket = server.socket();
+    let mut sup = watch.supervisor(None);
+    let mut recordings = open_recordings(cfg, args)?;
+    let every = Duration::from_millis(cfg.refresh_ms);
+    eprintln!("crabmon: evaluating {} alert rules every {every:?}", cfg.alerts.len());
+    if !recordings.is_empty() {
+        eprintln!("crabmon: recording one frame every {every:?}");
+    }
+    let top = cfg.serve.top_procs;
+    let collector_metrics = cfg.serve.collector_metrics;
+    source.prime();
+
+    let latest: Arc<Mutex<Option<Latest>>> = Arc::default();
+    let shared = Arc::clone(&latest);
+    serve_aside(server, move |_| {
+        let latest = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(Latest { snap, states, collectors, at }) = latest.as_ref() else {
+            return crabmon::serve::render_never_sampled();
+        };
+        let mut body = crabmon::serve::render_with_alerts(snap, top, states);
+        // A sampler that is stuck keeps serving its last figures, and this is
+        // what says how old they are.
+        body.push_str(&crabmon::serve::render_freshness(Some(at.elapsed().as_secs_f64()), true));
+        body.push_str(collectors);
+        body
+    });
+
+    let mut pacer = Pacer::new(every);
+    loop {
+        let dt = match watch.wait(&mut pacer) {
+            Wake::Sample(dt) => dt,
+            Wake::Reload => {
+                if watch.reload() {
+                    sup.reconfigure(&watch.cfg);
+                }
+                continue;
+            }
+            Wake::Stop => break,
+        };
+        let snap = source.snapshot(dt);
+        for note in recordings.write(&snap) {
+            eprintln!("crabmon: {note}");
+        }
+        let seen = sup.observe(&snap);
+        watch.deliver(seen, &sup);
+        let mut collectors = String::new();
+        if collector_metrics {
+            collectors.push_str(&crabmon::serve::render_collectors(source.collectors()));
+            collectors.push_str(&crabmon::serve::render_scan_ages(&snap));
+        }
+        let states = sup.alerts.states(&snap);
+        let next = Latest { snap, states, collectors, at: Instant::now() };
+        *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
+    }
+    if let Some(note) = recordings.summary() {
+        eprintln!("crabmon: {note}");
+    }
+    Ok(())
+}
+
+/// What a scrape of `--serve --alerts` is rendered from.
+struct Latest {
+    snap: crabmon::Snapshot,
+    states: Vec<crabmon::alerts::RuleState>,
+    collectors: String,
+    at: Instant,
+}
+
+/// Serve on a thread of its own. If that ever ends, so does the process: an
+/// exporter that has quietly stopped listening is worse than one that exited.
+fn serve_aside(
+    server: crabmon::serve::Server,
+    body: impl FnMut(Duration) -> String + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        if let Err(e) = server.run(body) {
+            eprintln!("crabmon: {e}");
+        }
+        std::process::exit(1);
+    });
+}
+
+/// What the headless loops wait for.
+enum Wake {
+    /// Take a sample; the time since the last one.
+    Sample(Duration),
+    Reload,
+    Stop,
+}
+
+/// What every headless mode with `--alerts` shares: the config as last
+/// loaded, delivering what the rules decide, and answering signals.
+struct Headless {
+    cfg: Config,
+    args: Args,
+    path: std::path::PathBuf,
+    pager: crabmon::pager::Pager,
+    stop: Arc<AtomicBool>,
+    reload: Arc<AtomicBool>,
+    /// Removed on the way out.
+    socket: Option<String>,
+}
+
+impl Headless {
+    fn new(cfg: &Config, args: &Args, role: &str) -> Headless {
+        let (stop, reload) = headless_signals();
+        Headless {
+            cfg: cfg.clone(),
+            args: args.clone(),
+            path: config_path(args),
+            pager: open_pager(cfg, args, role, true),
+            stop,
+            reload,
+            socket: None,
+        }
+    }
+
+    /// The rules for one host, or this machine, taking up what was announced
+    /// before a restart.
+    fn supervisor(&self, host: Option<&str>) -> supervisor::Supervisor {
+        let sup = supervisor::Supervisor::new(&self.cfg);
+        let mut sup = match host {
+            Some(host) => sup.for_host(host),
+            None => sup,
+        }
+        .with_event_log(&self.cfg);
+        self.pager.restore(&state_host(host), &mut sup.alerts);
+        sup
+    }
+
+    /// Print what an alert pass produced, run its hooks and post its
+    /// notifications.
+    ///
+    /// stderr, not stdout: `--stream`'s stdout is a frame per line that
+    /// something else is parsing, and a recording notice in the middle of it
+    /// would break the reader on the far end of an SSH pipe.
+    fn deliver(&mut self, obs: supervisor::Observation, sup: &supervisor::Supervisor) {
+        // Only what changed: a rule starting to fire, its silence beginning or
+        // ending (a silenced rule is said as silenced), and its recovery.
+        for line in obs.notes.iter().chain(&obs.changes) {
+            eprintln!("crabmon: {line}");
+        }
+        let host = Some(sup.host()).filter(|h| !h.is_empty());
+        self.pager.note(&state_host(host), &sup.alerts);
+        let now = Instant::now();
+        for err in self.pager.send(&self.cfg.notify, &obs.commands, &obs.notices, now) {
+            eprintln!("crabmon: {err}");
+        }
+    }
+
+    /// Wait for the next sample to be due, or for a signal. In short sleeps,
+    /// because a signal does not cut one short, and because a grouped or
+    /// retried notification may come due before the sample does.
+    fn wait(&mut self, pacer: &mut Pacer) -> Wake {
+        use std::sync::atomic::Ordering;
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                self.finish();
+                return Wake::Stop;
+            }
+            if self.reload.swap(false, Ordering::Relaxed) {
+                return Wake::Reload;
+            }
+            for note in self.pager.tick(Instant::now()) {
+                eprintln!("crabmon: {note}");
+            }
+            let left = pacer.remaining(Instant::now());
+            if left.is_zero() {
+                return Wake::Sample(pacer.mark(Instant::now()));
+            }
+            std::thread::sleep(left.min(Duration::from_millis(100)));
+        }
+    }
+
+    /// Send what is still waiting, and leave nothing behind.
+    fn finish(&mut self) {
+        for note in self.pager.finish() {
+            eprintln!("crabmon: {note}");
+        }
+        if let Some(socket) = self.socket.take() {
+            let _ = std::fs::remove_file(socket);
+        }
+    }
+
+    /// Re-read the config on SIGHUP. Rules, silences and notification targets
+    /// are what changes; everything else belongs to sources and files that
+    /// are already open. A file that a start would refuse changes nothing.
+    fn reload(&mut self) -> bool {
+        let refused = |why: String| {
+            eprintln!("crabmon: config not reloaded, the old one stays in force: {why}");
+            false
+        };
+        // Missing is a first run at a start, and a mistake here: it would drop
+        // every rule there is.
+        if !self.path.exists() {
+            return refused(format!("{} is not there", self.path.display()));
+        }
+        let (loaded, error) = config::load_checked(&self.path);
+        if let Some(e) = error {
+            return refused(format!("{}: {e}", self.path.display()));
+        }
+        if let Err(e) = loaded.validate() {
+            return refused(format!("{}: {e}", self.path.display()));
+        }
+        for key in config::unknown_keys_in(&self.path) {
+            eprintln!("crabmon: {}: unknown setting ignored: {key}", self.path.display());
+        }
+        self.cfg = apply_args(loaded, &self.args);
+        eprintln!(
+            "crabmon: reloaded {}: {} alert rules, {} silences, {} notification targets",
+            self.path.display(),
+            self.cfg.alerts.len(),
+            self.cfg.silences.len(),
+            self.cfg.notify.len()
+        );
+        true
+    }
+}
+
+/// The name a host's announced alerts are remembered under.
+fn state_host(host: Option<&str>) -> String {
+    host.map(str::to_string).unwrap_or_else(crabmon::eventlog::local_host)
+}
+
+/// Whatever `[events] remember_alerts` asks for. `first_run_too` also says
+/// when there was nothing to take up, which only a log has room for.
+fn open_pager(cfg: &Config, args: &Args, role: &str, first_run_too: bool) -> crabmon::pager::Pager {
+    if !cfg.events.remember_alerts {
+        return Default::default();
+    }
+    let identity = format!(
+        "{}\n{}\n{}",
+        config_path(args).display(),
+        args.serve.as_deref().unwrap_or_default(),
+        args.remote.as_deref().unwrap_or_default()
+    );
+    let path = crabmon::alertstate::path(&cfg.events, role, &identity);
+    let first_run = !path.exists();
+    let (store, note) = crabmon::alertstate::AlertStore::open(&path);
+    if let Some(note) = note.filter(|_| first_run_too || !first_run) {
+        eprintln!("crabmon: {note}");
+    }
+    crabmon::pager::Pager::with_store(store)
+}
+
+/// Flags for "stop" (SIGTERM, SIGINT) and "reload" (SIGHUP).
+///
+/// SIGHUP keeps its usual meaning when there is a terminal: there it says the
+/// terminal is gone, and an exporter started by hand has to end with it.
+#[cfg(unix)]
+fn headless_signals() -> (Arc<AtomicBool>, Arc<AtomicBool>) {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let (stop, reload) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    for signal in [SIGTERM, SIGINT] {
+        // A second one ends it at once, for whoever will not wait.
+        let _ = signal_hook::flag::register_conditional_shutdown(signal, 1, Arc::clone(&stop));
+        let _ = signal_hook::flag::register(signal, Arc::clone(&stop));
+    }
+    let on_terminal = (0..=2).any(|fd| terminal_state(fd).is_some());
+    let _ = signal_hook::flag::register(
+        SIGHUP,
+        if on_terminal { Arc::clone(&stop) } else { Arc::clone(&reload) },
+    );
+    // A sample stuck in the kernel must not make the process impossible to
+    // stop: past the time the last messages may take, it just ends.
+    let watched = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        while !watched.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        std::thread::sleep(crabmon::pager::LAST_POSTS + Duration::from_secs(3));
+        // SAFETY: `_exit` only ends the process; it touches no Rust state.
+        unsafe { libc::_exit(0) };
+    });
+    (stop, reload)
+}
+
+#[cfg(not(unix))]
+fn headless_signals() -> (Arc<AtomicBool>, Arc<AtomicBool>) {
+    Default::default()
 }
 
 /// Headless exporter for a fleet.
@@ -610,8 +1283,14 @@ fn serve_fleet(addr: &str, cfg: &Config, args: &Args, spec: &str) -> Result<()> 
     let ssh = ssh_options(cfg, args)?;
     let top = cfg.serve.top_procs;
     eprintln!("crabmon: exporting {} hosts: {}", targets.len(), targets.join(", "));
+    let every = Duration::from_millis(cfg.refresh_ms);
     if alerts {
-        eprintln!("crabmon: evaluating {} alert rules per host on every scrape", cfg.alerts.len());
+        eprintln!("crabmon: evaluating {} alert rules per host every {every:?}", cfg.alerts.len());
+    }
+    let server = crabmon::serve::Server::bind(addr, cfg.serve_token())?;
+    let mut watch = alerts.then(|| Headless::new(cfg, args, "serve"));
+    if let Some(watch) = &mut watch {
+        watch.socket = server.socket();
     }
 
     // One source and one supervisor per host. The sources are threaded, so a
@@ -650,73 +1329,53 @@ fn serve_fleet(addr: &str, cfg: &Config, args: &Args, spec: &str) -> Result<()> 
                 Box::new(remote.with_frame_limit(cfg.max_frame_bytes)),
                 Duration::from_millis(cfg.refresh_ms),
             ),
-            sup: alerts
-                .then(|| supervisor::Supervisor::new(cfg).for_host(target).with_event_log(cfg)),
+            sup: watch.as_ref().map(|w| w.supervisor(Some(target))),
             freshness: supervisor::RemoteFreshness::new(Duration::from_millis(cfg.refresh_ms)),
             recordings,
+            reachable: false,
+            health: Default::default(),
         });
     }
 
-    let notify = cfg.notify.clone();
     let collector_metrics = cfg.serve.collector_metrics;
-    crabmon::serve::serve_rendered(addr, cfg.serve_token(), move |_| {
-        let parts: Vec<(String, String)> = hosts
-            .iter_mut()
-            .map(|host| {
-                let view = host.source.poll_latest();
-                let snap = view.snapshot;
-                let (fresh, reachable) = host.freshness.update_sampled(
-                    snap,
-                    view.id,
-                    view.reachable,
-                    Instant::now(),
-                    view.received,
-                    view.longest_gap,
-                    host.sup.as_mut().map(|s| &mut s.alerts),
-                );
-                // Only a frame that actually arrived: re-recording the last
-                // good one on every scrape would fill the file with an
-                // outage drawn as measurement.
-                if fresh {
-                    for note in host.recordings.write(snap) {
-                        eprintln!("crabmon: {}: {note}", host.name);
-                    }
-                }
-                let states = match host.sup.as_mut() {
-                    None => Vec::new(),
-                    Some(sup) => {
-                        // Not before it has answered once: that is still
-                        // connecting, which is not news.
-                        if host.freshness.sample_age(Instant::now()).is_some() {
-                            sup.host_live(reachable, unix_now());
-                        }
-                        if fresh {
-                            report(sup.observe(snap), &notify);
-                        }
-                        if reachable { sup.alerts.states(snap) } else { Vec::new() }
-                    }
-                };
-                // A host that cannot be reached is not up, whatever its
-                // last good frame still says; one that has never answered has
-                // no frame at all, only zeros, and exports none of them.
-                let age = host.freshness.sample_age(Instant::now());
-                let mut rendered = match age {
-                    None => crabmon::serve::render_never_sampled(),
-                    Some(_) => crabmon::serve::render_host(snap, top, &states, reachable),
-                };
-                rendered.push_str(&crabmon::serve::render_freshness(age, reachable));
-                if collector_metrics {
-                    rendered.push_str(&crabmon::serve::render_scan_ages(snap));
-                    let mut health = view.health;
-                    health.available &= reachable;
-                    rendered.push_str(&crabmon::serve::render_collectors([("remote", health)]));
-                }
-                (host.name.clone(), rendered)
-            })
-            .collect();
+    let render = move |hosts: &[Host]| {
+        let parts: Vec<(String, String)> =
+            hosts.iter().map(|h| (h.name.clone(), h.render(top, collector_metrics))).collect();
         crabmon::serve::merge_hosts(&parts)
-    })?;
-    Ok(())
+    };
+    let Some(mut watch) = watch else {
+        // Nothing is waiting on these frames but a scrape.
+        server.run(move |_| {
+            for host in &mut hosts {
+                host.poll();
+            }
+            render(&hosts)
+        })?;
+        return Ok(());
+    };
+
+    // Judged on their own clock, for the same reasons as `serve_alerting`.
+    let hosts = Arc::new(Mutex::new(hosts));
+    let shared = Arc::clone(&hosts);
+    serve_aside(server, move |_| render(&shared.lock().unwrap_or_else(|e| e.into_inner())));
+    // Several looks per refresh, so a frame is judged soon after it arrives
+    // and none is replaced by the next before it has been.
+    let mut pacer = Pacer::new((every / 4).clamp(Duration::from_millis(50), MAX_POLL));
+    loop {
+        let reloaded = match watch.wait(&mut pacer) {
+            Wake::Sample(_) => false,
+            Wake::Reload => watch.reload(),
+            Wake::Stop => return Ok(()),
+        };
+        for host in hosts.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+            if reloaded && let Some(sup) = &mut host.sup {
+                sup.reconfigure(&watch.cfg);
+            }
+            if let (Some(seen), Some(sup)) = (host.poll(), &host.sup) {
+                watch.deliver(seen, sup);
+            }
+        }
+    }
 }
 
 /// One machine of a fleet export: where its frames come from, what its rules
@@ -727,27 +1386,66 @@ struct Host {
     sup: Option<supervisor::Supervisor>,
     freshness: supervisor::RemoteFreshness,
     recordings: crabmon::record::Recordings,
+    /// As of the last poll.
+    reachable: bool,
+    health: crabmon::health::Collector,
 }
 
-/// Print what a headless alert pass produced, and run its hooks.
-///
-/// stderr, not stdout: `--stream`'s stdout is a frame per line that something
-/// else is parsing, and a recording notice in the middle of it would break the
-/// reader on the far end of an SSH pipe.
-fn report(obs: crabmon::supervisor::Observation, notify: &[crabmon::notify::NotifyTarget]) {
-    for note in obs.notes {
-        eprintln!("crabmon: {note}");
+impl Host {
+    /// Take the newest frame, record it and run the rules over it. Returns
+    /// what they made of it, if it was one they had not seen.
+    fn poll(&mut self) -> Option<supervisor::Observation> {
+        let view = self.source.poll_latest();
+        let snap = view.snapshot;
+        let (fresh, reachable) = self.freshness.update_sampled(
+            snap,
+            view.id,
+            view.reachable,
+            Instant::now(),
+            view.received,
+            view.longest_gap,
+            self.sup.as_mut().map(|s| &mut s.alerts),
+        );
+        self.reachable = reachable;
+        self.health = view.health;
+        // Only a frame that actually arrived: re-recording the last good one
+        // every time would fill the file with an outage drawn as measurement.
+        if fresh {
+            for note in self.recordings.write(snap) {
+                eprintln!("crabmon: {}: {note}", self.name);
+            }
+        }
+        let sup = self.sup.as_mut()?;
+        // Not before it has answered once: that is still connecting, which is
+        // not news.
+        if self.freshness.sample_age(Instant::now()).is_some() {
+            sup.host_live(reachable, unix_now());
+        }
+        fresh.then(|| sup.observe(snap))
     }
-    // Only what changed: a rule starting to fire, its silence beginning or
-    // ending (a silenced rule is said as silenced), and its recovery.
-    for line in obs.changes {
-        eprintln!("crabmon: {line}");
-    }
-    for err in supervisor::spawn_hooks(&obs.commands) {
-        eprintln!("crabmon: {err}");
-    }
-    for err in crabmon::notify::send(notify, &obs.notices) {
-        eprintln!("crabmon: {err}");
+
+    fn render(&self, top: usize, collector_metrics: bool) -> String {
+        let snap = self.source.current();
+        let states = match &self.sup {
+            Some(sup) if self.reachable => sup.alerts.states(snap),
+            _ => Vec::new(),
+        };
+        // A host that cannot be reached is not up, whatever its last good
+        // frame still says; one that has never answered has no frame at all,
+        // only zeros, and exports none of them.
+        let age = self.freshness.sample_age(Instant::now());
+        let mut rendered = match age {
+            None => crabmon::serve::render_never_sampled(),
+            Some(_) => crabmon::serve::render_host(snap, top, &states, self.reachable),
+        };
+        rendered.push_str(&crabmon::serve::render_freshness(age, self.reachable));
+        if collector_metrics {
+            rendered.push_str(&crabmon::serve::render_scan_ages(snap));
+            let mut health = self.health;
+            health.available &= self.reachable;
+            rendered.push_str(&crabmon::serve::render_collectors([("remote", health)]));
+        }
+        rendered
     }
 }
 
@@ -802,6 +1500,10 @@ fn apply_args(mut cfg: Config, args: &Args) -> Config {
 /// `--once`: sample twice so CPU percentages are real, then print and exit.
 fn print_once(cfg: &Config, args: &Args, source: &mut SysinfoSource) -> Result<()> {
     let interval = Duration::from_millis(cfg.refresh_ms.max(crabmon::MIN_REFRESH_MS));
+    // Each keeps its own time limit; this only has to outlast the longest.
+    let limits = cfg.metrics.iter().map(|m| m.timeout_secs + 1);
+    let limits = limits.chain(cfg.probes.iter().map(|p| 2 * p.timeout_secs + 5));
+    source.wait_for_checks(Duration::from_secs(limits.max().unwrap_or(0)));
     source.prime();
     // Not `interval`: the priming sample costs real time, and the rates in the
     // printed snapshot are counter deltas over the gap between the two reads.
@@ -824,10 +1526,20 @@ fn print_once(cfg: &Config, args: &Args, source: &mut SysinfoSource) -> Result<(
     };
     let cx = crabmon::filter::Context { ports: ports.as_ref(), ..Default::default() };
     snap.procs.retain(|p| filter.matches_in(p, cx));
-    let format = args
-        .format
-        .or_else(|| export::ExportFormat::parse(&cfg.export.format))
-        .unwrap_or(export::ExportFormat::Json);
+    let format = output_format(cfg, args);
+    present(&mut snap, format, cfg);
+    let mut out = io::stdout().lock();
+    let text = match format {
+        export::ExportFormat::Text => once_text(&snap, cfg),
+        other => export::render(&snap, other),
+    };
+    out.write_all(text.as_bytes())?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Sort, trim and redact the processes of a snapshot about to be printed.
+fn present(snap: &mut crabmon::Snapshot, format: export::ExportFormat, cfg: &Config) {
     // Linux reports every thread as a task, carrying its process's memory,
     // run time and IO. The text report is the TUI's table on paper, and the
     // TUI hides threads by default; a `--top` limit is a budget for
@@ -842,32 +1554,26 @@ fn print_once(cfg: &Config, args: &Args, source: &mut SysinfoSource) -> Result<(
     if cfg.export.top_n > 0 {
         snap.procs.truncate(cfg.export.top_n);
     }
-    export::redact_in_place(&mut snap, cfg.export.redact_commands);
+    export::redact_in_place(snap, cfg.export.redact_commands);
+}
 
-    let mut out = io::stdout().lock();
-    // The text table is laid out for whoever is reading it: the terminal's
-    // width when there is a terminal, and a fixed width when the output is
-    // going into a file or a pipe, so a dump is not reflowed by the window
-    // that happened to produce it.
-    let text = match format {
-        export::ExportFormat::Text => export::to_text_with(
-            &snap,
-            &cfg.procs.columns,
-            crossterm::terminal::size().map(|(w, _)| w.max(60)).unwrap_or(export::TEXT_WIDTH),
-        ),
-        other => export::render(&snap, other),
-    };
-    out.write_all(text.as_bytes())?;
-    out.flush()?;
-    Ok(())
+/// The text table is laid out for whoever is reading it: the terminal's width
+/// when there is a terminal, and a fixed width when the output is going into
+/// a file or a pipe, so a dump is not reflowed by the window that happened to
+/// produce it.
+fn once_text(snap: &crabmon::Snapshot, cfg: &Config) -> String {
+    let width = crossterm::terminal::size().map(|(w, _)| w.max(60)).unwrap_or(export::TEXT_WIDTH);
+    export::to_text_with(snap, &cfg.procs.columns, width)
 }
 
 fn run_tui(
     cfg: Config,
     source: Box<dyn MetricSource>,
+    recording: Option<Recording>,
     args: &Args,
     config_path: std::path::PathBuf,
     config_ok: bool,
+    unknown: &[String],
 ) -> Result<()> {
     let mouse = !args.no_mouse;
     // What the file itself says about the filter, before `apply_args` folded a
@@ -898,10 +1604,15 @@ fn run_tui(
     if !config_ok {
         app.set_status("config could not be parsed; defaults in use and not saving");
     }
+    // Not saved either: writing the file back would delete the line the
+    // warning is about, or a newer version's setting.
+    app.note_unknown_settings(unknown);
     app.audit_path = audit_path(&app.cfg);
     app.open_event_log(args.remote.as_deref());
-    if let Some(path) = &args.replay {
-        app.scan_replay(std::path::PathBuf::from(path));
+    let pager = open_pager(&app.cfg, args, "tui", false);
+    app.open_alert_state(pager, &state_host(args.remote.as_deref()));
+    if let Some(rec) = recording {
+        app.scan_replay(rec);
     }
 
     // The same resolution every headless mode does, through the same type:
@@ -946,6 +1657,9 @@ fn run_tui(
     // persists; only what the file itself said about the filter is written.
     app.cfg.filter = file_filter;
     app.persist();
+    for note in app.pager.finish() {
+        eprintln!("crabmon: {note}");
+    }
     if let Some(note) = recordings.summary() {
         eprintln!("crabmon: {note}");
     }
@@ -1025,7 +1739,9 @@ fn event_loop(
             // same measurement twice, and a replay would hold that moment on
             // screen for two refreshes as though nothing had changed. The
             // flight ring is a recording too, so it is skipped the same way.
-            let fresh = !app.is_stale();
+            // A host just opened may still be showing its summary, which would
+            // replay as a machine with no processes.
+            let fresh = !app.is_stale() && app.snap.partial.is_none();
             if fresh {
                 // On screen rather than on stderr: stderr is behind the
                 // alternate screen and nobody would ever see it.

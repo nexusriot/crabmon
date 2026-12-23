@@ -221,15 +221,23 @@ pub fn count_close_wait(table: &str) -> u64 {
 #[derive(Debug, Default)]
 pub struct TcpReader {
     prev: Option<TcpCounters>,
+    /// `/proc/net/snmp` as last read, which has UDP's figures as well.
+    snmp: Option<String>,
 }
 
 impl TcpReader {
     pub fn new() -> Self {
-        Self { prev: read_counters() }
+        let snmp = read_snmp();
+        Self { prev: snmp.as_deref().and_then(read_counters), snmp }
+    }
+
+    pub fn snmp(&self) -> Option<&str> {
+        self.snmp.as_deref()
     }
 
     pub fn sample(&mut self, secs: f64) -> Option<TcpHealth> {
-        let cur = read_counters();
+        self.snmp = read_snmp();
+        let cur = self.snmp.as_deref().and_then(read_counters);
         let out = match (&self.prev, &cur) {
             (Some(p), Some(c)) => {
                 let sockstat = read_sockstat();
@@ -247,13 +255,16 @@ impl TcpReader {
     }
 }
 
-fn read_counters() -> Option<TcpCounters> {
+fn read_snmp() -> Option<String> {
     if !cfg!(target_os = "linux") {
         return None;
     }
-    let snmp = super::procfs::read("/proc/net/snmp").ok()?;
+    super::procfs::read("/proc/net/snmp").ok()
+}
+
+fn read_counters(snmp: &str) -> Option<TcpCounters> {
     let netstat = super::procfs::read("/proc/net/netstat").ok();
-    parse_counters(&snmp, netstat.as_deref())
+    parse_counters(snmp, netstat.as_deref())
 }
 
 fn read_sockstat() -> Sockstat {

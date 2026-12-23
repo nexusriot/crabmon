@@ -21,12 +21,17 @@ docs/
   crabmon.1          the man page
   DESIGN.md          this document
   CHANGELOG.md       the release history
-  PERFORMANCE.md     resource review, benchmark procedure and roadmap
+  PERFORMANCE.md     resource review and benchmark procedure
+  ROADMAP.md         what to build next, in tiers, with acceptance criteria
   crabmon.png        the mascot the README leads with
 completions/         bash, zsh and fish
+contrib/             a sample systemd unit
 scripts/build.sh     the build driver; build-deb.sh is an alias CI still uses
 scripts/embed-snapshot.py  puts a captured frame into README.md
 scripts/e2e-ssh.py   opt-in checks against a real SSH host
+scripts/cost-gate.py  fails if one build costs over 5% more CPU or frame size per sample
+                     than another, or 2% more system calls
+scripts/e2e-mounts.py  makes a real mount hang, recover and turn read-only
 scripts/cost-probe.sh  system calls, CPU and frame size per sample, for comparing builds
 src/                 the library, plus a thin binary
 tests/               eight integration suites, including local and container E2E
@@ -56,14 +61,21 @@ src/
   tree.rs            process-tree flattening
   history.rs         bounded time-series buffers
   alerts.rs          threshold rules and their state machine
+  subjects.rs        what an `each` rule watches one by one
+  alertstate.rs      which alerts have been announced, kept across a restart
   export.rs          JSON/CSV snapshot rendering
   app.rs             all state and input handling
+  segments.rs        a directory of segments as one recording, time ranges, and the
+                     index kept beside each finished segment
+  backtest.rs        the alert rules run over a recording, `--test-rules`
   record.rs          JSONL recording, rotation, the replay source and
                      `Recordings`, which every mode records through
   gzip.rs            gzip recordings, a member per frame, and seeking in them
   frame.rs           bounded JSON Lines reader for SSH and recording inputs
   health.rs          collection timings, last success and loss counters
   remote.rs          monitoring another host over SSH
+  link.rs            what two crabmons say to each other, `--feed`
+  ask.rs             one question to several hosts: `--once --remote` and others
   sampler.rs         sampling on a worker thread
   diff.rs            comparing two snapshots
   report.rs          a recording as one self-contained HTML page, `--report`
@@ -76,6 +88,7 @@ src/
   supervisor.rs      alert rules and the flight recorder, outside the TUI
   fleet.rs           several hosts behind one metric source, host groups, sorting
   notify.rs          `[[notify]]`: alert transitions posted via curl
+  pager.rs           delivery: hooks, grouped messages, and what was announced
   silence.rs         `[[silence]]` windows and `S` silences, in UTC
   serve.rs           the Prometheus exporter
   incident.rs        the readable summary written beside a flight dump
@@ -88,6 +101,10 @@ src/
     diskstats.rs     /proc/diskstats: bytes, saturation and service times
     netclass.rs      virtual-interface classification
     gpu.rs           /sys/class/drm and nvidia-smi
+    gpuprocs.rs      GPU use per process, from DRM fdinfo and `nvidia-smi pmon`
+    command.rs       runs a program with limits on time, output and what it leaves
+    custom.rs        numbers from `[[metric]]` commands
+    probe.rs         whether `[[probe]]` services answer
     cgroup.rs        cgroup v1/v2 limits
     psi.rs           /proc/pressure stall information
     irq.rs           /proc/interrupts and /proc/softirqs as per-CPU rates, busiest sources
@@ -96,6 +113,14 @@ src/
     netstat.rs       TCP health from /proc/net/snmp, netstat and sockstat
     containers.rs    container names from the runtimes' own files
     deleted.rs       disk space held by deleted files still open or mapped
+    periodic.rs      runs one slow collector on a thread of its own
+    peers.rs         connections by process and peer, while their popup is open
+    mounts.rs        each mount measured with a deadline, and read-only turns
+    limits.rs        open files, pids and threads against the kernel's ceilings
+    listen.rs        accept queues of listening sockets, from `ss`
+    loss.rs          UDP and softnet drops
+    hardware.rs      memory errors, CPU throttling and fans
+    timers.rs        systemd timers past their next run
     clock.rs         whether the clock is kept (adjtimex), and when it was set
     numa.rs          memory, CPU and spilled allocations per NUMA node
     storage.rs       md RAID, ZFS pool and btrfs device health
@@ -132,6 +157,8 @@ src/
     numa.rs          the NUMA node table
     psi.rs           pressure gauges
     irq.rs           where interrupts land, under the CPU layout's cores
+    checks.rs        the user's own probes and metrics
+    cost.rs          the `D` popup: time per part of a sample
     kernel.rs        what the kernel has complained about
     power.rs         battery and package power
     net.rs           interface table and RX/TX chart
@@ -141,7 +168,7 @@ src/
     fleet.rs         one row per host, when several are being watched
     popups.rs        signal, confirm, renice, affinity, ionice, seek, unit,
                      silence, detail, help, alerts, audit log, events, exits,
-                     profile
+                     profile, connections
 ```
 
 ## The metric boundary
@@ -522,6 +549,28 @@ and one under — shared a `fired` flag, each clearing what the other had just
 set, so the hook command re-spawned on every refresh for as long as the
 condition held.
 
+An `each` rule keeps a map of these states by subject, where an ordinary one
+has a single entry under the empty name. `subjects::measure` returns the
+readings `alerts::measure` would fold into their maximum. An entry exists only
+while its subject is over the threshold, firing, or owed a message, so a rule
+about processes costs what is wrong rather than what is running, and
+`MAX_SUBJECTS` bounds even that. A subject missing from a list that was read is
+resolved as gone; a list that was not read, or a subject with no reading,
+changes nothing. Units are the exception: only those in trouble are listed, so
+one that left the list has recovered.
+
+What outlives the process is `AlertEngine::saved`: fired, announced, and when,
+by `AlertRule::fingerprint`, which hashes only what differs from a default rule
+so that a new setting does not make every old rule look edited. `AlertStore`
+writes it with a rename, and only when no grouped message is still waiting:
+after a crash it is better to say something twice than never. `reconfigure`
+moves the same states across a reload.
+
+Under `--serve --alerts` the main thread samples and evaluates on `refresh_ms`
+and the HTTP server has a thread of its own that renders the latest result. If
+that thread ends the process exits, since an exporter that has stopped
+listening looks healthy to everything but its scraper.
+
 `proc` rules count the processes matching a filter query, parsed once at
 construction. A query that fails to parse leaves the rule inert rather than
 counting zero, because counting zero would make every `below` rule fire for
@@ -555,7 +604,7 @@ Every transition is also queued, hook or no hook, as a *notice* — the same
 consumes. `notify.rs` turns one into a `curl --config` file and hands it to
 `supervisor::spawn_curl`, which runs `curl --config -` under the hook
 machinery (own process group, lazy reaping, `HOOK_TIMEOUT`) and, unlike a
-hook, reports a non-zero exit. The config travels on stdin because a Slack or
+hook, tries again twice after a non-zero exit and then reports it. The config travels on stdin because a Slack or
 Discord webhook URL is a credential, and argv is readable by every user;
 every value in it is quoted, and header values lose control characters, so a
 rule name cannot inject a second `url` or header. The engine bounds the
@@ -694,6 +743,85 @@ Three details:
   file. A flapping rule would otherwise leave a file per refresh, each one
   mostly the same frames.
 
+## Mounts measured with a deadline
+
+`statvfs` on a mount whose server has gone does not fail, it waits, and the
+thread it waits in cannot be killed. `mounts::MountReader` therefore asks from a
+worker thread and waits 100 ms for each mount and 400 ms for all of them. A mount that
+misses the deadline keeps its worker, is not asked again until that worker
+returns, and has its last figures shown with their age; the others get a new
+worker. So there is one blocked thread per dead mount, however long it is dead,
+and it recovers when the kernel lets the call go. A mount is said not to
+respond only after two seconds, since a disk that is merely busy can miss one
+deadline.
+
+The figures of such a mount are old, not current, so no rule reads them and the
+exporter leaves them out. `scripts/e2e-mounts.py` does this to a real mount.
+
+`periodic::Periodic` is the shape shared by the other slow collectors (deleted
+files, listeners, hardware, timers): a thread that reads every so often, and a
+sample that takes the latest reading without waiting for it.
+
+## Commands and probes of the user's own
+
+`[[metric]]` and `[[probe]]` run programs crabmon did not write and talk to
+services that may be broken, so what they can do is bounded in one place,
+`metrics::command::run`: a time limit, an output limit, no standard input
+unless given one, and a process group of its own. The group is killed at the end
+of every run, not only of one that overran, or a command that leaves a child
+behind would leave one more each time. The child is looked at with `WNOWAIT` and
+reaped only after its group has been killed, so the number killed cannot have
+been given to anyone else. The lock on the list of running groups is never held while waiting for one to
+end: a process blocked in the kernel on a dead file server ignores `SIGKILL`, and
+would hold up every other command and crabmon's own exit. Such a run stays with
+its `Runner`, which starts nothing beside it. `atexit` kills what is running when crabmon leaves,
+and `PR_SET_PDEATHSIG` covers its being killed outright (Linux, and only the
+direct child).
+
+Each has a `Periodic` of its own and the sample only looks (`peek`), so nothing
+here can delay one. `--once` waits for the first answers before it samples.
+
+The trust boundary is the config file. `SysinfoSource::with_metrics` and
+`with_probes`, called from `live_source`, are the only ways in; `CustomMetric`
+and `Probe`, which travel in snapshots, have no field for a command or an address.
+What comes *from* a snapshot is by a stranger, so it is made harmless as it is
+decoded: no more entries than the config could have asked for
+(`command::at_most`), and no control or direction characters in the text
+(`command::text`). That leaves a host that renames everything in every frame, so
+that all of it is always new: its events have a budget in the shared log, and the
+hooks and messages of an `each` rule have one too (`alerts::Budget`). The exporter escapes labels and the report limits its charts
+besides.
+
+An address goes to `curl` as `--config` on standard input, quoted, with
+`-q` first so no `.curlrc` changes the measurement. When a certificate does not
+verify, a second request, for the headers of `/`, reads its dates; the address it
+is given has only the host and port, since whoever answers is not who they
+claim to be. The date is taken from the last such line before the certificate's
+text, because its extensions are printed first and can hold any line.
+
+An answer that could not be had is `None`, and `missing` keeps the names of the
+values a failing command used to give, so that an `each` rule holds its state
+rather than taking them for gone. `Outcome::Unknown` stands in for outcomes a
+later version adds.
+
+## GPU use per process
+
+`gpuprocs::FdinfoReader` walks every process's descriptors for ones under
+`/dev/dri` and reads the driver's tally of each. A DRM client is known by its
+device and `drm-client-id`: `dup` and descriptor passing make one client show up
+many times, and it is counted once. Held by two processes, it is counted for the
+later one. A display server opens a device for a program and a browser for its GPU
+process, and in both the later process is the one drawing.
+
+GPU% is the busiest engine, not a sum over engines, since video decoding and 3D
+are separate hardware. `xe` counts cycles against a total rather than
+nanoseconds. Memory is what is resident, on the card where there is a card;
+buffers shared by two clients are in both. For NVIDIA, `pmon`'s columns are found
+by name because they differ between drivers.
+
+A process that could not be looked at has neither figure. Where one GPU says
+"nothing" and the other cannot be asked, the answer is unknown too.
+
 ## Sampling off the draw thread
 
 `App::tick()` called the metric source directly from the event loop, so anything
@@ -724,7 +852,7 @@ need `seek`/`peek` to be synchronous.
 
 `--remote` used to run `crabmon --once` over SSH for every sample, paying a TCP
 handshake, a key exchange and a full crabmon startup per frame. It now starts
-`crabmon --stream` once and reads JSON Lines from the session for as long as it
+`crabmon --feed` once and reads JSON Lines from the session for as long as it
 lasts, with the reader on its own thread and stderr drained on another — a full
 stderr pipe would otherwise block the far end mid-frame and stall the stream
 with nothing to show for it. The frame channel holds at most two snapshots;
@@ -743,11 +871,27 @@ existing reads and adds a fixed set of series. A failed attempt preserves
 the previous success timestamp. Before the first success that series is
 absent. See [the resource review](PERFORMANCE.md) for measurement scope.
 
+`--feed` is `--stream` with a line in front and a stdin that is listened to. The
+line gives the version and what it can be asked for; the near end then writes
+`{"send":"full"}`, `"summary"` or `"search"` with a query. A summary is a frame
+with no processes and `partial` set, which says how many there are, so nothing
+reads it as an idle machine. The far end answers a changed wish at once from its
+last sample, which is why an opened host has its processes by the next refresh.
+It is a flag of its own because scripts read `--stream`, where a first line that
+is not a frame would break them. Hanging up ends it, so switching hosts and
+quitting leave nothing behind. `App::ask_fleet` decides what is needed: full
+frames of the open host, and of all of them if a rule reads processes.
+
+A frame must stay readable by an older near end, which refuses the whole frame
+over one enum value it does not know. Kernel event kinds added since are
+therefore written as the nearest old one, with `exact` beside it.
+
 Falling back to the old behaviour is deliberately narrow: only the far end's
-argument parser refusing `--stream` triggers it. Falling back on any failure
+argument parser refusing `--feed` or `--stream` triggers it, `--stream` after the
+first and a process per sample after the second. Falling back on any failure
 would paper over a genuinely broken host, and an explicit `--remote-command` is
 never second-guessed at all. It is, however, *read* according to what it asks
-for: one with `--stream` as a word of its own (`remote::command_streams`) is a
+for: one with `--feed` or `--stream` as a word of its own (`remote::command_streams`) is a
 stream with no fallback, anything else a one-shot. Every explicit command used
 to be a one-shot, so the only way to reach a crabmon off the far end's `PATH`
 gave up streaming, and a streaming one waited out `FETCH_TIMEOUT` on every
@@ -1029,10 +1173,11 @@ exporter the most expensive thing on the box.
 
 Without `--remote`, it samples the local host. `--serve --remote` exports a
 fleet with a `host` label on every series and honors `--remote-command` for
-nonstandard binary locations. `--serve --replay` is refused. The local-only
-`--once`, `--stream` and `--watch` modes refuse both `--remote` and `--replay`: `crabmon --once --remote prod-db` used to print the *local* machine's
-snapshot with exit 0, which is a worse failure than an error, because a script
-gets plausible data about the wrong host and never finds out.
+nonstandard binary locations. `--serve --replay` is refused. `--stream`,
+`--feed` and `--profile` refuse `--remote`: `crabmon --once --remote prod-db`
+used to print the *local* machine's snapshot with exit 0, which is a worse
+failure than an error, because a script gets plausible data about the wrong host
+and never finds out. Now it asks the host, and every format says which one.
 
 `serve` measures the gap between scrapes and passes it to the source, because
 rates are deltas of monotonic counters divided by the interval they are handed.
@@ -1161,6 +1306,15 @@ reads as a quiet machine.
 
 ## Known limitations
 
+- A command under `[[metric]]` that starts a process in a session of its own
+  (`setsid`) escapes the group kill, and is left running. So is one that cannot
+  be killed and has closed the output it was given.
+- `probe` name lookups for `tcp` are made by the system resolver, which has time
+  limits of its own; `timeout_secs` starts once there is an address.
+- The `D` popup's parts are elapsed time, so a part that waits for a disk looks
+  as costly as one that computes.
+- NVIDIA's per-process figures need a driver whose `nvidia-smi pmon` works;
+  under vGPU and WSL it often does not, and those processes read as unknown.
 - Process CPU percentages are relative to a single core, as `sysinfo` reports
   them, so a busy multi-threaded process can exceed 100%. `[procs] cpu_scale =
   "machine"` (`%`) divides by the logical cores for display and for `cpu>`;
@@ -1178,7 +1332,7 @@ reads as a quiet machine.
   process exits mid-sample; the sample runs with stderr muted
   (`bsd::MuteStderr`), or the line would land inside the table.
 - `--remote` streams by default (`[remote] stream`, on): one SSH session and
-  one `crabmon --stream` for the whole session. The one-shot fallback, taken
+  one `crabmon --feed` for the whole session. The one-shot fallback, taken
   when the far end is too old to understand the flag, does re-run
   `crabmon --once` per sample, and there the refresh rate is bounded by the
   round trip and the far end pays a full startup each time.
@@ -1189,7 +1343,12 @@ reads as a quiet machine.
   from about 5 ms to 1 ms in a release build; it is no longer where a refresh
   goes. Per-process history is a double buffer that drains half when full,
   rather than a `Vec::remove(0)` per sample.
-- Notes from `--annotate` reach a `--remote` viewer through `--stream`, which
+- A fleet search sends at most 200 matches a host, busiest first, and says how
+  many it left out. The odd-host mark compares figures of one moment, so a host
+  doing its nightly backup is as odd as a broken one.
+- `--watch --remote` reads the hosts' full frames and judges them here, so the
+  query means the same on every host whatever its crabmon can parse.
+- Notes from `--annotate` reach a `--remote` viewer through the stream, which
   is a long-lived sampler reading the far end's inbox. The one-shot fallback
   (a far end too old for `--stream`, or a `--remote-command` without it)
   starts a fresh `crabmon --once` per sample, which reads the inbox from its
@@ -1251,7 +1410,7 @@ reads as a quiet machine.
   loop already under way at start is reported as restarting at once
   (`SubState=auto-restart`) and as a crash loop after `[units] crash_loop`
   more restarts. `--once` therefore never reports a crash loop, only failed
-  and restarting units. User units are not read.
+  and restarting units.
 - `[smart]` needs smartmontools 7.0+ (for `--json`) and the privilege to
   open the disks — root, or a sudoers rule behind `command`. Disks behind a
   RAID controller are read only where `smartctl --scan` lists them with a
@@ -1269,11 +1428,17 @@ reads as a quiet machine.
   which are marked "at start" because the moment itself was missed. Two
   crabmons logging one event within ten seconds count as one. A replay neither
   reads nor writes the log: it rebuilds the timeline from the recording.
-- `--profile` gives time in each function itself, not in what it called: there
-  are no call stacks, which most programs are built without the frame pointers
-  for. An interpreted program shows the interpreter's functions unless its
+- `--profile` gives time in each function itself, not in what it called.
+  `--stacks` follows frame pointers, which many programs are built without. A
+  function that sets up no frame hides its caller while the rest of the chain
+  looks sound, so the code of each function on the way is looked at for one,
+  on x86-64 and arm64; one with no symbol cannot be checked, and that share is
+  stated apart. An interpreted program shows the interpreter's functions unless its
   runtime writes a `/tmp/perf-PID.map`. Only the 64 busiest threads are
   sampled, and big-endian machines are not supported.
+- The connections popup is this machine's only, and leaves UDP sockets that
+  are not connected out: they have no peer. Which side connected is judged by
+  the listening ports, or by the lower port once the listener is gone.
 - Deleted files are found through `/proc/<pid>/fd`, `exe` and `maps`. A file
   that is only mapped needs root to be measured, and one held by nothing but a
   loop device or swap is held by the kernel and not found. btrfs and ZFS may

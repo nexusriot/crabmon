@@ -14,6 +14,7 @@
 
 use std::time::Duration;
 
+use crate::link::{Demand, Want};
 use crate::metrics::{MetricSource, Snapshot};
 
 /// One host's latest state, as the fleet table draws it.
@@ -32,6 +33,8 @@ pub struct FleetHost {
     /// host has been unreachable from the start. Distinguished from an error
     /// so a row can say "connecting" rather than drawing a machine at 0%.
     pub waiting: bool,
+    /// What the crabmon there has said of itself, once it has.
+    pub far: Option<crate::link::FarEnd>,
 }
 
 impl FleetHost {
@@ -66,6 +69,7 @@ struct Host {
     source: Box<dyn MetricSource>,
     latest: crate::metrics::SharedSnapshot,
     seen: bool,
+    demand: Option<Demand>,
 }
 
 /// Several hosts behind one `MetricSource`.
@@ -83,6 +87,9 @@ pub struct FleetSource {
     /// count used to move on every poll, so a host that had gone quiet was
     /// charted as flat measurement instead of showing the `sampling…` notice.
     last_frame: Option<(usize, Option<u64>)>,
+    /// What was last asked of the hosts nobody has opened.
+    everything: bool,
+    search: Option<String>,
 }
 
 impl FleetSource {
@@ -93,6 +100,7 @@ impl FleetSource {
             hosts: sources
                 .into_iter()
                 .map(|(target, source)| Host {
+                    demand: source.demand(),
                     target,
                     source,
                     latest: Default::default(),
@@ -102,6 +110,21 @@ impl FleetSource {
             selected: 0,
             frames: 0,
             last_frame: None,
+            everything: true,
+            search: None,
+        }
+    }
+
+    /// Tell each host what is wanted of it. Every one is told on each change
+    /// and only those it is news to are written to.
+    fn ask(&self) {
+        for (i, host) in self.hosts.iter().enumerate() {
+            let Some(demand) = &host.demand else { continue };
+            demand.set(match &self.search {
+                _ if self.everything || i == self.selected => Want::Full,
+                Some(query) => Want::Search { query: query.clone() },
+                None => Want::Summary,
+            });
         }
     }
 
@@ -171,6 +194,7 @@ impl MetricSource for FleetSource {
                 snapshot: h.latest.clone(),
                 error: h.source.error(),
                 waiting: !h.seen,
+                far: h.demand.as_ref().and_then(|d| d.far_end()),
             })
             .collect()
     }
@@ -182,7 +206,16 @@ impl MetricSource for FleetSource {
     fn select_host(&mut self, index: usize) {
         if index < self.hosts.len() {
             self.selected = index;
+            self.ask();
         }
+    }
+
+    fn ask_fleet(&mut self, everything: bool, search: Option<&str>) {
+        self.everything = everything;
+        if self.search.as_deref() != search {
+            self.search = search.map(String::from);
+        }
+        self.ask();
     }
 
     fn selected_host(&self) -> usize {
@@ -286,6 +319,134 @@ pub fn expand_targets(spec: &str, groups: &[FleetGroup]) -> Result<Vec<String>, 
     Ok(out)
 }
 
+/// A figure of one host that its peers do not share.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outlier {
+    pub figure: &'static str,
+    /// In percent, or per CPU for load.
+    pub value: f64,
+    /// The middle of its group's.
+    pub usual: f64,
+    pub group: String,
+}
+
+impl Outlier {
+    /// `cpu 92% against 11% in @db`.
+    pub fn describe(&self) -> String {
+        let show = |v: f64| match self.figure {
+            "load" => format!("{v:.1}"),
+            _ => format!("{v:.0}%"),
+        };
+        let (value, usual) = (show(self.value), show(self.usual));
+        format!("{} {value} against {usual} in @{}", self.figure, self.group)
+    }
+}
+
+/// Fewest live hosts of a group that say what is usual in it. Of three, one
+/// that differs is a third of them.
+const ENOUGH_PEERS: usize = 4;
+
+/// The hosts that differ from the others of their `[[fleet]]` group, by
+/// `FleetHost::index`, each with the figure furthest off.
+///
+/// Machines in one group do one job, so a figure is judged against the
+/// middle of the group's and how far they usually are from it, which one odd
+/// host cannot shift. It must also differ by enough to matter: among idle
+/// machines at 1%, one at 3% is far off and of no interest.
+pub fn outliers(
+    hosts: &[FleetHost],
+    groups: &[FleetGroup],
+) -> std::collections::HashMap<usize, Outlier> {
+    type Figure = fn(&Snapshot) -> Option<f64>;
+    let figures: [(&'static str, f64, Figure); 5] = [
+        ("cpu", 25.0, |s| Some(s.cpu.avg())),
+        ("mem", 20.0, |s| Some(s.mem.ratio() * 100.0)),
+        ("swap", 20.0, |s| Some(s.mem.swap_ratio() * 100.0)),
+        ("load", 0.75, |s| Some(s.host.load[0] / s.cpu.per_core.len().max(1) as f64)),
+        ("disk", 20.0, |s| s.disk_util_max().map(|u| u * 100.0)),
+    ];
+    let middle = |values: &mut Vec<f64>| {
+        values.sort_by(f64::total_cmp);
+        (values[(values.len() - 1) / 2] + values[values.len() / 2]) / 2.0
+    };
+    let mut found: std::collections::HashMap<usize, (f64, Outlier)> = Default::default();
+    for group in groups {
+        let named = |h: &&FleetHost| group.hosts.iter().any(|g| g.trim() == h.target);
+        let live: Vec<&FleetHost> = hosts.iter().filter(|h| h.is_live()).filter(named).collect();
+        for (figure, least, read) in figures {
+            let values: Vec<(usize, f64)> =
+                live.iter().filter_map(|h| Some((h.index, read(&h.snapshot)?))).collect();
+            if values.len() < ENOUGH_PEERS {
+                continue;
+            }
+            let usual = middle(&mut values.iter().map(|v| v.1).collect());
+            // 1.4826 makes it the standard deviation of ordinary figures.
+            let spread = 1.4826 * middle(&mut values.iter().map(|v| (v.1 - usual).abs()).collect());
+            let limit = (4.0 * spread).max(least);
+            for (index, value) in values {
+                let off = (value - usual).abs() / limit;
+                if off > 1.0 && found.get(&index).is_none_or(|(worst, _)| off > *worst) {
+                    let group = group.name.clone();
+                    found.insert(index, (off, Outlier { figure, value, usual, group }));
+                }
+            }
+        }
+    }
+    found.into_iter().map(|(index, (_, outlier))| (index, outlier)).collect()
+}
+
+/// A process a search of the whole fleet found.
+#[derive(Debug, Clone)]
+pub struct Hit {
+    /// `FleetHost::index`.
+    pub host: usize,
+    pub target: String,
+    pub process: crate::metrics::ProcRow,
+}
+
+/// What a search of the fleet has found so far.
+#[derive(Debug, Clone, Default)]
+pub struct Found {
+    pub hits: Vec<Hit>,
+    /// Hosts not heard from yet, and why, where that is known.
+    pub silent: Vec<String>,
+    /// Matches that were left out because one host had very many.
+    pub left_out: usize,
+}
+
+/// The processes matching `query` on every host, in the order the hosts were
+/// named and busiest first within each. `filter` is the same query, parsed.
+///
+/// A host that sent all of its processes is searched here; one that was asked
+/// for the matches has done it, and counts only once its answer is to this
+/// query and not to the last.
+pub fn search(hosts: &[FleetHost], query: &str, filter: &crate::filter::Filter) -> Found {
+    let mut found = Found::default();
+    let mut hosts: Vec<&FleetHost> = hosts.iter().collect();
+    hosts.sort_by_key(|h| h.index);
+    for h in hosts {
+        let answer = h.snapshot.partial.as_ref();
+        if !h.is_live() {
+            let why = h.error.as_ref().map_or_else(String::new, |e| format!(" ({e})"));
+            found.silent.push(format!("{}{why}", h.target));
+            continue;
+        }
+        if answer.is_some_and(|p| p.query.as_deref() != Some(query)) {
+            found.silent.push(h.target.clone());
+            continue;
+        }
+        let mut hits: Vec<_> = h.snapshot.processes().filter(|p| filter.matches(p)).collect();
+        hits.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+        found.left_out += answer.map_or(0, |p| p.matched.saturating_sub(h.snapshot.procs.len()));
+        found.hits.extend(hits.into_iter().map(|p| Hit {
+            host: h.index,
+            target: h.target.clone(),
+            process: p.clone(),
+        }));
+    }
+    found
+}
+
 /// What the fleet table is sorted by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FleetSort {
@@ -382,7 +543,7 @@ pub fn sort_hosts(
                 let (rx, tx) = s.net_totals(show_virtual);
                 rx + tx
             }
-            FleetSort::Procs => s.processes().count() as f64,
+            FleetSort::Procs => s.process_count() as f64,
             _ => 0.0,
         })
     };
@@ -674,7 +835,101 @@ mod tests {
             .into(),
             error: (!live).then(|| "down".to_string()),
             waiting: false,
+            far: None,
         }
+    }
+
+    fn all(cpus: &[f32]) -> (Vec<FleetHost>, Vec<FleetGroup>) {
+        let hosts: Vec<FleetHost> =
+            cpus.iter().enumerate().map(|(i, c)| row(&format!("db-{i}"), i, *c, true)).collect();
+        let named = hosts.iter().map(|h| h.target.clone()).collect();
+        (hosts, vec![FleetGroup { name: "db".into(), hosts: named }])
+    }
+
+    #[test]
+    fn a_host_unlike_its_group_is_marked_and_a_small_difference_is_not() {
+        let (hosts, groups) = all(&[10.0, 12.0, 11.0, 92.0, 9.0]);
+        let odd = outliers(&hosts, &groups);
+        assert_eq!(odd.keys().collect::<Vec<_>>(), [&3]);
+        assert_eq!(odd[&3].describe(), "cpu 92% against 11% in @db");
+        // Low is as odd as high: the one that gets no work.
+        let (hosts, groups) = all(&[80.0, 82.0, 2.0, 79.0]);
+        assert_eq!(outliers(&hosts, &groups).keys().collect::<Vec<_>>(), [&2]);
+        let (hosts, groups) = all(&[1.0, 1.0, 1.0, 1.0, 9.0]);
+        assert!(outliers(&hosts, &groups).is_empty(), "far off, and of no interest");
+        let (hosts, groups) = all(&[5.0, 30.0, 60.0, 95.0, 20.0]);
+        assert!(outliers(&hosts, &groups).is_empty(), "nothing is usual here");
+    }
+
+    #[test]
+    fn who_differs_is_judged_only_within_a_group_of_four_live_hosts() {
+        let (mut hosts, groups) = all(&[10.0, 12.0, 11.0, 92.0]);
+        assert!(outliers(&hosts, &[]).is_empty(), "hosts named one by one have no peers");
+        assert_eq!(outliers(&hosts, &groups).len(), 1);
+        hosts[0].error = Some("down".into());
+        assert!(outliers(&hosts, &groups).is_empty());
+        assert!(outliers(&all(&[10.0, 11.0, 92.0]).0, &groups).is_empty());
+    }
+
+    #[test]
+    fn a_search_counts_only_answers_to_the_question_asked() {
+        let process = |name: &str, cpu: f32| crate::metrics::ProcRow {
+            name: name.into(),
+            cpu,
+            threads: Some(1),
+            ..Default::default()
+        };
+        let host = |i: usize, live, partial: Option<crate::link::Partial>, procs| {
+            let snapshot = Snapshot { procs, partial, ..Default::default() }.into();
+            FleetHost { snapshot, ..row(&format!("h{i}"), i, 0.0, live) }
+        };
+        let answered = |query: &str| {
+            let query = Some(query.to_string());
+            Some(crate::link::Partial { processes: 900, query, matched: 7 })
+        };
+        let hosts = [
+            host(3, false, None, vec![process("postgres", 1.0)]),
+            host(0, true, None, vec![process("postgres", 1.0), process("sshd", 2.0)]),
+            host(1, true, answered("name:postgres"), vec![process("postgres", 3.0)]),
+            host(2, true, answered("name:sshd"), vec![process("sshd", 3.0)]),
+            host(4, true, Some(Default::default()), vec![]),
+        ];
+        let filter = crate::filter::parse("name:postgres").unwrap();
+        let found = search(&hosts, "name:postgres", &filter);
+        let hits: Vec<_> = found.hits.iter().map(|h| h.target.as_str()).collect();
+        assert_eq!(hits, ["h0", "h1"]);
+        assert_eq!(found.silent, ["h2", "h3 (down)", "h4"]);
+        assert_eq!(found.left_out, 6);
+    }
+
+    /// A host that takes requests, and remembers the last.
+    struct Asked(Demand);
+    impl MetricSource for Asked {
+        fn snapshot(&mut self, _dt: Duration) -> Snapshot {
+            Snapshot { taken_at_unix: 1, ..Default::default() }
+        }
+        fn demand(&self) -> Option<Demand> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn only_the_opened_host_is_asked_for_everything_unless_all_are_needed() {
+        let demands = [Demand::default(), Demand::default(), Demand::default()];
+        let source = |d: &Demand| Box::new(Asked(d.clone())) as Box<dyn MetricSource>;
+        let mut fleet =
+            FleetSource::new(demands.iter().map(|d| ("h".to_string(), source(d))).collect());
+        let wants = || demands.iter().map(Demand::want).collect::<Vec<_>>();
+        assert_eq!(wants(), [Want::Full, Want::Full, Want::Full], "until somebody has said");
+        fleet.ask_fleet(false, None);
+        assert_eq!(wants(), [Want::Full, Want::Summary, Want::Summary]);
+        fleet.select_host(2);
+        assert_eq!(wants(), [Want::Summary, Want::Summary, Want::Full]);
+        fleet.ask_fleet(false, Some("name:x"));
+        let query = Want::Search { query: "name:x".into() };
+        assert_eq!(wants(), [query.clone(), query, Want::Full]);
+        fleet.ask_fleet(true, Some("name:x"));
+        assert_eq!(wants(), [Want::Full, Want::Full, Want::Full]);
     }
 
     fn order(hosts: &[FleetHost]) -> Vec<&str> {

@@ -214,3 +214,16 @@ fn the_freebsd_package_carries_manifests_and_checksums_that_match_its_files() {
     assert_eq!(manifest["flatsize"].as_u64(), Some(total));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Both packages carry the sample unit as documentation, and neither puts it
+/// where systemd would find it: starting an exporter is not a package's call.
+#[test]
+fn the_sample_unit_ships_in_both_packages_and_is_not_installed() {
+    let manifest = read("Cargo.toml");
+    let shipped: Vec<&str> =
+        manifest.lines().filter(|l| l.contains("contrib/crabmon.service")).collect();
+    assert_eq!(shipped.len(), 2, "{shipped:?}");
+    assert!(shipped.iter().all(|l| l.contains("/usr/share/doc/crabmon/examples/")));
+    let unit = read("contrib/crabmon.service");
+    assert!(unit.contains("ExecReload=/bin/kill -HUP $MAINPID"));
+}

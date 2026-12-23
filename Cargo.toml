@@ -85,7 +85,8 @@ assets = [
   ["completions/crabmon.fish", "/usr/share/fish/vendor_completions.d/crabmon.fish", "644"],
   ["README.md", "/usr/share/doc/crabmon/README.md", "644"],
   ["docs/CHANGELOG.md", "/usr/share/doc/crabmon/CHANGELOG.md", "644"],
-  ["docs/DESIGN.md", "/usr/share/doc/crabmon/DESIGN.md", "644"]
+  ["docs/DESIGN.md", "/usr/share/doc/crabmon/DESIGN.md", "644"],
+  ["contrib/crabmon.service", "/usr/share/doc/crabmon/examples/crabmon.service", "644"]
 ]
 section = "utils"
 priority = "optional"
@@ -106,5 +107,6 @@ assets = [
   { source = "README.md", dest = "/usr/share/doc/crabmon/README.md", mode = "644", doc = true },
   { source = "docs/CHANGELOG.md", dest = "/usr/share/doc/crabmon/CHANGELOG.md", mode = "644", doc = true },
   { source = "docs/DESIGN.md", dest = "/usr/share/doc/crabmon/DESIGN.md", mode = "644", doc = true },
+  { source = "contrib/crabmon.service", dest = "/usr/share/doc/crabmon/examples/crabmon.service", mode = "644", doc = true },
   { source = "LICENSE", dest = "/usr/share/licenses/crabmon/LICENSE", mode = "644", license = true },
 ]

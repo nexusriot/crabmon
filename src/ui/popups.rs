@@ -35,7 +35,7 @@ fn popup_block<'a>(app: &App, title: String, danger: bool) -> Block<'a> {
 
 /// Frame for a popup that scrolls: records the height it got so `App` can page
 /// by exactly what is on screen, and titles it with the visible range.
-fn scroll_frame(
+pub(super) fn scroll_frame(
     f: &mut Frame<'_>,
     area: Rect,
     app: &mut App,
@@ -190,7 +190,7 @@ pub fn ioprio(f: &mut Frame<'_>, area: Rect, app: &App) {
 
 /// Fixed rows the detail pane draws before the socket list. `App` needs the
 /// count to know how far the pane can scroll.
-pub const DETAIL_FIELDS: usize = 32;
+pub const DETAIL_FIELDS: usize = 33;
 
 /// The "Open files" summary line: how many descriptors, and how many of them
 /// are real paths rather than pipes and anonymous inodes.
@@ -253,6 +253,19 @@ fn trend_text(samples: &[f32], width: usize, peak_label: impl Fn(f32) -> String)
 /// Longer than this and the bar is more decoration than information; the
 /// series itself is only `PROC_HIST_LEN` samples anyway.
 const MAX_TREND_WIDTH: usize = 96;
+
+/// Its share of the GPU and what it holds there, where `[procs] gpu`
+/// measured it for anybody.
+fn gpu_detail(p: &crate::metrics::ProcRow, measured: bool) -> String {
+    match (p.gpu, p.gpu_mem) {
+        (None, None) if measured => "not readable (another user's process)".into(),
+        (None, None) => "off ([procs] gpu)".into(),
+        (busy, mem) => {
+            let busy = busy.map_or("-".into(), |b| format!("{b:.1}%"));
+            format!("{busy} busy, {} held", mem.map_or("-".into(), human_bytes))
+        }
+    }
+}
 
 /// Proportional, unique and swapped memory, where `[procs] pss` measured it.
 ///
@@ -363,6 +376,7 @@ pub fn detail(f: &mut Frame<'_>, area: Rect, app: &mut App) {
         field("Threads", p.threads.map(|t| t.to_string()).unwrap_or_else(|| "-".into())),
         field("Disk", format!("R {}  W {}", human_bps(p.read_bps), human_bps(p.write_bps))),
         field("Waiting", waiting_detail(p)),
+        field("GPU", gpu_detail(p, app.snap.procs.iter().any(|r| r.gpu_mem.is_some()))),
         field("Running", human_duration(p.run_time)),
         // From the row the sampler produced, not from the local host: under
         // `--remote` or `--replay` a local PID lookup described whatever
@@ -518,8 +532,12 @@ pub fn profile(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     app.poll_profile();
     let total = app.popup_lines();
     let Some(run) = &app.profile else { return };
-    let title =
-        format!(" CPU profile · {} (pid {}) · p again ", truncate_fit(&run.name, 32), run.pid);
+    let title = format!(
+        " CPU profile · {} (pid {}) · p again · t {} ",
+        truncate_fit(&run.name, 32),
+        run.pid,
+        if app.profile_tree { "functions" } else { "call tree" }
+    );
     let message = match &run.state {
         ProfileState::Running { started, .. } => {
             let left = crate::profile::DURATION.saturating_sub(started.elapsed());
@@ -529,7 +547,9 @@ pub fn profile(f: &mut Frame<'_>, area: Rect, app: &mut App) {
         ProfileState::Done(_) => None,
     };
     let summary = match &run.state {
-        ProfileState::Done(p) => p.summary(),
+        ProfileState::Done(p) => {
+            p.summary().into_iter().chain(p.stack_note().filter(|_| app.profile_tree)).collect()
+        }
         _ => Vec::new(),
     };
     let inner = scroll_frame(f, area, app, &title, total, (84, 70));
@@ -550,6 +570,27 @@ pub fn profile(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     // What paging moves by is what the list has, not the whole popup.
     app.popup_height = list.height.saturating_sub(1).max(1) as usize;
     let Some(ProfileState::Done(p)) = app.profile.as_ref().map(|r| &r.state) else { return };
+    if let (Some(stacks), true) = (&p.stacks, app.profile_tree) {
+        let colour = |v: f64| match v {
+            v if v >= 20.0 => app.theme.crit,
+            v if v >= 5.0 => app.theme.warn,
+            _ => app.theme.text,
+        };
+        let lines = stacks.lines(p.samples);
+        let rows = lines.iter().skip(app.popup_scroll).take(app.popup_height).map(|l| {
+            let own = Style::default().fg(colour(l.own_percent));
+            Row::new(vec![
+                Cell::from(format!("{:>5.1}", l.percent)),
+                Cell::from(Span::styled(format!("{:>5.1}", l.own_percent), own)),
+                Cell::from(format!("{}{}", "  ".repeat(l.depth), l.text)),
+            ])
+        });
+        let widths = [Constraint::Length(6), Constraint::Length(5), Constraint::Min(10)];
+        let header = Row::new(["Total%", "Self%", "Calls, from where each thread starts"])
+            .style(Style::default().add_modifier(Modifier::BOLD).fg(app.theme.title));
+        f.render_widget(Table::new(rows, widths).header(header), list);
+        return;
+    }
     let rows = p.functions.iter().skip(app.popup_scroll).take(app.popup_height).map(|func| {
         let color = match (func.percent, func.kernel) {
             (v, _) if v >= 20.0 => app.theme.crit,
@@ -586,14 +627,14 @@ fn fd_field(p: &crate::metrics::ProcRow) -> String {
 }
 
 /// Every binding, in one place, so the help and the README cannot drift.
-pub const KEYS: [(&str, &str); 54] = [
+pub const KEYS: [(&str, &str); 56] = [
     ("q / Ctrl-C", "quit"),
     ("↑ ↓ / k j", "move selection"),
     ("PgUp PgDn", "move a page"),
     ("Home / End", "first / last process"),
     ("Enter", "process detail, or open the selected group or host"),
     ("p in detail", "profile it: which functions use its CPU (Linux)"),
-    ("/", "filter (user: cpu> port: a|b (…) !neg)"),
+    ("/", "filter (user: cpu> port: a|b (…) !neg); every host, in the fleet"),
     ("Esc", "clear the filter"),
     ("c m p n d", "sort by cpu / mem / pid / name / disk"),
     ("< >", "previous / next sort column (hosts, in the fleet)"),
@@ -616,6 +657,8 @@ pub const KEYS: [(&str, &str); 54] = [
     ("0", "clear the filter"),
     ("y", "copy the command line to the clipboard"),
     ("L", "action log"),
+    ("w", "who is talking to whom: connections by process and peer (Linux)"),
+    ("D", "what crabmon itself costs: time per part of a sample"),
     ("X", "processes that exited in the last minute, by command"),
     ("Tab / S-Tab", "next / previous layout"),
     ("M", "maximise one panel, then the next; back to the layout"),
@@ -719,10 +762,10 @@ pub fn alerts(f: &mut Frame<'_>, area: Rect, app: &mut App) {
                     let firing = active.contains(&r.name.as_str());
                     let muted = app.alerts.silence_note(&r.name, &app.snap).is_some();
                     let style = match (firing, muted) {
-                        (true, false) => {
-                            Style::default().fg(app.theme.crit).add_modifier(Modifier::BOLD)
-                        }
-                        (true, true) => Style::default().fg(app.theme.warn),
+                        (true, false) => Style::default()
+                            .fg(super::header::severity_colour(app, r.severity))
+                            .add_modifier(Modifier::BOLD),
+                        (true, true) => Style::default().fg(app.theme.dim),
                         _ => Style::default().fg(app.theme.dim),
                     };
                     Row::new(vec![
@@ -730,7 +773,17 @@ pub fn alerts(f: &mut Frame<'_>, area: Rect, app: &mut App) {
                         Cell::from(format!("{:?}", r.kind).to_lowercase()),
                         Cell::from(threshold_text(r.threshold)),
                         Cell::from(format!("{}s", r.for_secs)),
-                        Cell::from(if r.target.is_empty() {
+                        // Which ones, for a rule that keeps them apart.
+                        Cell::from(if r.each && firing {
+                            app.active_alerts
+                                .iter()
+                                .filter(|a| a.name == r.name)
+                                .map(|a| a.subject.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        } else if r.each {
+                            "each".to_string()
+                        } else if r.target.is_empty() {
                             "any".to_string()
                         } else {
                             r.target.clone()
@@ -757,7 +810,7 @@ pub fn alerts(f: &mut Frame<'_>, area: Rect, app: &mut App) {
                     };
                     Row::new(vec![
                         Cell::from(Span::styled(
-                            e.name.clone(),
+                            format!("{}{}", e.name, e.subject),
                             Style::default().fg(app.theme.text),
                         )),
                         Cell::from(Span::styled(label, style)),
@@ -1064,6 +1117,143 @@ pub fn audit_log(f: &mut Frame<'_>, area: Rect, app: &mut App) {
         Constraint::Min(6),
     ];
     let header = Row::new(["When", "Action", "PID", "Name", "Result"])
+        .style(Style::default().add_modifier(Modifier::BOLD).fg(app.theme.title));
+    f.render_widget(Table::new(rows, widths).header(header), inner);
+}
+
+/// `/` in the fleet table: processes on every host.
+pub fn fleet_search(f: &mut Frame<'_>, area: Rect, app: &mut App) {
+    let found = app.fleet_found();
+    let hits = found.as_ref().map_or(0, |found| found.hits.len());
+    let mut base = " Processes on every host ".to_string();
+    base.push_str(&search_note(app));
+    base.push_str(if app.popup_typing { "· ⏎ ask " } else { "· / again · ⏎ go to " });
+    let inner = scroll_frame(f, area, app, &base, hits, (90, 70));
+    let message = |f: &mut Frame<'_>, text: String| {
+        f.render_widget(Paragraph::new(text).alignment(Alignment::Center), inner)
+    };
+    let found = match found {
+        Ok(found) => found,
+        Err(why) => return message(f, why),
+    };
+    if app.popup_typing || app.popup_query.trim().is_empty() {
+        let hint = "a filter, as / takes in the process table\n\nname:postgres mem>1G";
+        return message(f, hint.into());
+    }
+    // Who has not answered is part of the answer: without it no matches would
+    // read as no such process anywhere.
+    let mut notes = Vec::new();
+    if !found.silent.is_empty() {
+        notes.push(format!("not answered: {}", found.silent.join(", ")));
+    }
+    if found.left_out > 0 {
+        notes.push(format!("{} more matches not shown", found.left_out));
+    }
+    let foot = notes.len().min(inner.height as usize) as u16;
+    let rows_area = Rect { height: inner.height - foot, ..inner };
+    app.popup_height = app.popup_height.saturating_sub(foot as usize).max(1);
+    for (i, note) in notes.iter().take(foot as usize).enumerate() {
+        let at = Rect { y: rows_area.bottom() + i as u16, height: 1, ..inner };
+        let warn = Style::default().fg(app.theme.warn);
+        f.render_widget(Paragraph::new(note.as_str()).style(warn), at);
+    }
+    if found.hits.is_empty() {
+        let text =
+            if found.silent.is_empty() { "no matches on any host" } else { "no matches yet" };
+        f.render_widget(Paragraph::new(text).alignment(Alignment::Center), rows_area);
+        return;
+    }
+    let shown = found.hits.iter().enumerate().skip(app.popup_scroll).take(app.popup_height);
+    let rows = shown.map(|(i, hit)| {
+        let p = &hit.process;
+        let row = Row::new(vec![
+            Cell::from(Span::styled(
+                truncate_fit(&hit.target, 20),
+                Style::default().fg(app.theme.accent),
+            )),
+            Cell::from(format!("{:>7}", p.pid)),
+            Cell::from(truncate_fit(p.user.as_deref().unwrap_or("-"), 10)),
+            Cell::from(format!("{:>5.1}", p.cpu)),
+            Cell::from(format!("{:>9}", crate::format::human_bytes(p.mem))),
+            Cell::from(p.name.clone()),
+            Cell::from(p.cmd.clone()),
+        ]);
+        match i == app.popup_cursor {
+            true => row.style(app.theme.selection()),
+            false => row,
+        }
+    });
+    let widths = [
+        Constraint::Length(20),
+        Constraint::Length(7),
+        Constraint::Length(10),
+        Constraint::Length(5),
+        Constraint::Length(9),
+        Constraint::Length(18),
+        Constraint::Min(10),
+    ];
+    let header = Row::new(["Host", "    PID", "User", " CPU%", "      RSS", "Name", "Command"])
+        .style(Style::default().add_modifier(Modifier::BOLD).fg(app.theme.title));
+    f.render_widget(Table::new(rows, widths).header(header), rows_area);
+}
+
+/// `w`: the machine's connections, by process and peer.
+pub fn connections(f: &mut Frame<'_>, area: Rect, app: &mut App) {
+    let latest = app.connections.as_ref().and_then(|w| w.latest());
+    let peers = app.visible_peers();
+    let mut base = " Connections · / search · ⏎ go to process ".to_string();
+    base.push_str(&search_note(app));
+    if let Some(Ok(c)) = &latest {
+        base.push_str(&format!("· {} sockets ", c.sockets));
+        if c.unowned > 0 {
+            base.push_str(&format!("· {} of other users ", c.unowned));
+        }
+    }
+    let inner = scroll_frame(f, area, app, &base, peers.len(), (90, 70));
+    let message = match &latest {
+        None => Some("looking…".to_string()),
+        Some(Err(why)) => Some(why.clone()),
+        Some(Ok(_)) if peers.is_empty() => Some("no connections match".into()),
+        Some(Ok(_)) => None,
+    };
+    if let Some(message) = message {
+        f.render_widget(Paragraph::new(message).alignment(Alignment::Center), inner);
+        return;
+    }
+    let rate = |v: Option<f64>| v.map_or_else(|| "-".into(), crate::format::human_bps);
+    let rows =
+        peers.iter().enumerate().skip(app.popup_scroll).take(app.popup_height).map(|(i, p)| {
+            let ordinary = p.states.keys().all(|s| s == "established");
+            let state = Style::default().fg(if ordinary { app.theme.dim } else { app.theme.warn });
+            let row = Row::new(vec![
+                Cell::from(Span::styled(
+                    truncate_fit(p.process_name(), 18),
+                    Style::default().fg(app.theme.accent),
+                )),
+                Cell::from(p.protocol),
+                Cell::from(p.peer()),
+                Cell::from(format!("{:>5}", p.count)),
+                Cell::from(rate(p.rx_bps)),
+                Cell::from(rate(p.tx_bps)),
+                Cell::from(p.rtt_ms.map_or_else(|| "-".into(), |ms| format!("{ms:.1} ms"))),
+                Cell::from(Span::styled(p.state_text(), state)),
+            ]);
+            match i == app.popup_cursor {
+                true => row.style(app.theme.selection()),
+                false => row,
+            }
+        });
+    let widths = [
+        Constraint::Length(18),
+        Constraint::Length(4),
+        Constraint::Min(24),
+        Constraint::Length(5),
+        Constraint::Length(12),
+        Constraint::Length(12),
+        Constraint::Length(10),
+        Constraint::Length(28),
+    ];
+    let header = Row::new(["Process", "", "Peer", "Count", "↓", "↑", "Slowest", "State"])
         .style(Style::default().add_modifier(Modifier::BOLD).fg(app.theme.title));
     f.render_widget(Table::new(rows, widths).header(header), inner);
 }

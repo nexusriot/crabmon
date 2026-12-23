@@ -116,6 +116,9 @@ pub struct ThreadedSource {
     /// The wrapped source's thread switch, taken before it moved to the
     /// worker, so the interface can still reach it.
     threads: Option<Arc<std::sync::atomic::AtomicBool>>,
+    timings: Option<Arc<crate::health::Timings>>,
+    /// Likewise what is asked of the far end.
+    demand: Option<crate::link::Demand>,
 }
 
 impl ThreadedSource {
@@ -145,6 +148,8 @@ impl ThreadedSource {
         let inner_id = inner.frame_id();
         let local = inner.is_local();
         let threads = inner.threads_switch();
+        let timings = inner.timings();
+        let demand = inner.demand();
         let mut health = Collector::default();
         health.observe(start.elapsed(), error.is_none() && inner_id != Some(0));
         health.losses = inner.take_losses();
@@ -231,6 +236,8 @@ impl ThreadedSource {
             free_running: cadence.is_some(),
             longest_gap: Duration::ZERO,
             threads,
+            timings,
+            demand,
         }
     }
 
@@ -288,6 +295,11 @@ impl ThreadedSource {
         }
     }
 
+    /// The frame the last poll returned, without looking for a newer one.
+    pub fn current(&self) -> &Snapshot {
+        &self.latest
+    }
+
     /// Worker arrival time of the current measurement, unchanged for cached frames.
     pub fn received_at(&self) -> Instant {
         self.received
@@ -299,6 +311,14 @@ impl ThreadedSource {
 }
 
 impl MetricSource for ThreadedSource {
+    fn demand(&self) -> Option<crate::link::Demand> {
+        self.demand.clone()
+    }
+
+    fn timings(&self) -> Option<Arc<crate::health::Timings>> {
+        self.timings.clone()
+    }
+
     fn threads_switch(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
         self.threads.clone()
     }

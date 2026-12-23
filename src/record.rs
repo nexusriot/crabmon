@@ -14,6 +14,7 @@ use std::time::Duration;
 use crate::frame::{self, Line};
 use crate::gzip::{self, RecordingReader};
 use crate::metrics::{MetricSource, Snapshot};
+use crate::segments::{FrameLine, Gaps, Index, Recording, frame_time};
 
 /// Appends snapshots to a JSONL file, gzipped if its name ends in `.gz`.
 pub struct Recorder {
@@ -522,6 +523,7 @@ impl RotatingRecorder {
         self.segments.push(path);
         while self.segments.len() > self.keep {
             let oldest = self.segments.remove(0);
+            let _ = std::fs::remove_file(crate::segments::index_path(&oldest));
             let _ = std::fs::remove_file(oldest);
         }
         Ok(())
@@ -706,9 +708,12 @@ enum Frames {
     /// indexing them would cost more than holding them.
     Memory(Vec<Snapshot>),
     Indexed {
-        file: std::cell::RefCell<RecordingReader>,
-        /// Offset and length of each frame's line, in the uncompressed text.
-        lines: Vec<(u64, u32)>,
+        parts: Vec<IndexedPart>,
+        /// Which part each frame is in, and where, in the uncompressed text.
+        lines: Vec<(u32, FrameLine)>,
+        /// The part being read. The others are opened as they are reached: a
+        /// week of segments is more files than a process should hold.
+        open: std::cell::RefCell<Option<(u32, RecordingReader)>>,
         /// The last frame parsed, kept so that drawing a frame several times
         /// — which the event loop does, several times a second — parses it
         /// once.
@@ -716,7 +721,41 @@ enum Frames {
     },
 }
 
+/// A file of an indexed replay.
+struct IndexedPart {
+    path: PathBuf,
+    members: Vec<(u64, u64)>,
+}
+
+impl IndexedPart {
+    fn open(&self) -> Option<RecordingReader> {
+        let mut reader = RecordingReader::new(File::open(&self.path).ok()?).ok()?;
+        reader.know_members(self.members.clone());
+        Some(reader)
+    }
+}
+
 impl Frames {
+    /// Whether the file `index` is in can still be opened.
+    fn is_there(&self, index: usize) -> bool {
+        match self {
+            Frames::Memory(_) => true,
+            Frames::Indexed { parts, lines, open, .. } => lines.get(index).is_none_or(|(n, _)| {
+                open.borrow().as_ref().is_some_and(|(held, _)| held == n)
+                    || parts[*n as usize].path.exists()
+            }),
+        }
+    }
+
+    fn part_of(&self, index: usize) -> Option<(u32, &Path)> {
+        match self {
+            Frames::Memory(_) => None,
+            Frames::Indexed { parts, lines, .. } => {
+                lines.get(index).map(|(n, _)| (*n, parts[*n as usize].path.as_path()))
+            }
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
             Frames::Memory(f) => f.len(),
@@ -727,14 +766,20 @@ impl Frames {
     fn get(&self, index: usize) -> Option<Snapshot> {
         match self {
             Frames::Memory(f) => f.get(index).cloned(),
-            Frames::Indexed { file, lines, cached } => {
+            Frames::Indexed { parts, lines, open, cached } => {
                 if let Some((at, snap)) = cached.borrow().as_ref()
                     && *at == index
                 {
                     return Some(snap.clone());
                 }
-                let (offset, len) = *lines.get(index)?;
-                let buf = file.borrow_mut().read_at(offset, len as usize).ok()?;
+                let (part, line) = *lines.get(index)?;
+                let mut open = open.borrow_mut();
+                if open.as_ref().is_none_or(|(n, _)| *n != part) {
+                    *open = None;
+                    *open = Some((part, parts[part as usize].open()?));
+                }
+                let reader = &mut open.as_mut()?.1;
+                let buf = reader.read_at(line.offset, line.len as usize).ok()?;
                 let snap = serde_json::from_slice::<Snapshot>(&buf).ok()?;
                 *cached.borrow_mut() = Some((index, snap.clone()));
                 Some(snap)
@@ -765,6 +810,10 @@ pub struct ReplaySource {
     /// history until the recorded incident had scrolled out of the charts.
     served: u64,
     last_served: Option<usize>,
+    /// When each frame was taken, for seeking by time.
+    times: Vec<u64>,
+    /// The last segment found deleted when it was reached.
+    lost: Option<String>,
 }
 
 /// Reduce a snapshot to what is worth keeping in a recording: the busiest
@@ -813,18 +862,21 @@ fn prepare_frame(snap: &Snapshot, limits: Limits) -> Snapshot {
     out
 }
 
-fn recording_lines(file: File, limit: usize) -> Result<RecordingLines<RecordingReader>, String> {
+pub(crate) fn recording_lines(
+    file: File,
+    limit: usize,
+) -> Result<RecordingLines<RecordingReader>, String> {
     let reader = RecordingReader::new(file).map_err(|e| e.to_string())?;
     Ok(RecordingLines::new(reader, limit))
 }
 
 /// Keep replay, timeline and diff aligned when a line exceeds the byte budget.
-struct RecordingLines<R> {
-    reader: R,
+pub(crate) struct RecordingLines<R> {
+    pub(crate) reader: R,
     limit: usize,
     buf: Vec<u8>,
     offset: u64,
-    skipped: usize,
+    pub(crate) skipped: usize,
 }
 
 impl<R: BufRead> RecordingLines<R> {
@@ -838,7 +890,7 @@ impl<R: BufRead> RecordingLines<R> {
         }
     }
 
-    fn next(&mut self) -> Result<Option<(u64, &[u8])>, String> {
+    pub(crate) fn next(&mut self) -> Result<Option<(u64, &[u8])>, String> {
         loop {
             let start = self.offset;
             match frame::read_line(&mut self.reader, &mut self.buf, self.limit)
@@ -860,30 +912,27 @@ impl<R: BufRead> RecordingLines<R> {
     }
 
     fn empty_error(&self) -> String {
-        if self.skipped == 0 {
-            "no frames in recording".into()
-        } else {
-            format!(
-                "no frames in recording, {} exceeded max_frame_bytes ({})",
-                self.skipped, self.limit
-            )
-        }
+        no_frames(self.skipped, self.limit)
     }
 }
 
 /// Doctor needs the counts even if every line was rejected. Scan in
 /// constant frame space without building an index or running replay rules.
 pub(crate) fn inspect_recording(path: &Path, limit: usize) -> Result<(u64, u64), String> {
-    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let named = |e| format!("{}: {e}", path.display());
-    let mut lines = recording_lines(file, limit).map_err(named)?;
-    let mut frames = 0;
-    while let Some((offset, line)) = lines.next().map_err(named)? {
-        serde_json::from_slice::<Snapshot>(line)
-            .map_err(|e| format!("{} at byte {offset}: {e}", path.display()))?;
-        frames += 1;
+    let rec = Recording::find(path, None, None, limit)?;
+    let (mut frames, mut skipped) = (0, 0);
+    for path in rec.parts.iter().map(|p| &p.path) {
+        let named = |e| format!("{}: {e}", path.display());
+        let file = File::open(path).map_err(|e| named(e.to_string()))?;
+        let mut lines = recording_lines(file, limit).map_err(named)?;
+        while let Some((offset, line)) = lines.next().map_err(named)? {
+            serde_json::from_slice::<Snapshot>(line)
+                .map_err(|e| format!("{} at byte {offset}: {e}", path.display()))?;
+            frames += 1;
+        }
+        skipped += lines.skipped as u64;
     }
-    Ok((frames, lines.skipped as u64))
+    Ok((frames, skipped))
 }
 
 /// Stream both ends without keeping intermediate process tables. A pretty
@@ -930,21 +979,32 @@ pub(crate) fn read_ends(file: File, limit: usize) -> Result<(Snapshot, Snapshot,
     Ok((first, last, lines.skipped))
 }
 
-/// Index offsets without parsing JSON or retaining discarded lines.
-fn index_lines(reader: &mut RecordingLines<RecordingReader>) -> Result<Vec<(u64, u32)>, String> {
-    let mut lines = Vec::new();
+/// Every frame of a recording small enough to hold.
+fn read_whole(reader: &mut RecordingLines<RecordingReader>) -> Result<Vec<Snapshot>, String> {
+    let mut frames = Vec::new();
+    let mut tail_error = None;
     while let Some((offset, line)) = reader.next()? {
-        lines.push((offset, line.len() as u32));
+        if let Some(error) = tail_error {
+            return Err(error);
+        }
+        let text = std::str::from_utf8(line).map_err(|e| e.to_string())?;
+        match serde_json::from_str(text) {
+            Ok(snap) => frames.push(snap),
+            Err(e) => tail_error = Some(format!("at byte {offset}: {e}")),
+        }
     }
-    // A compressed recording says when its last frame was cut short, so that
-    // one is dropped here rather than replayed as a blank.
-    if let Some(cut) = reader.reader.cut_at() {
-        lines.pop_if(|(offset, len)| *offset + u64::from(*len) == cut);
-    }
-    if lines.is_empty() {
+    if frames.is_empty() {
         return Err(reader.empty_error());
     }
-    Ok(lines)
+    Ok(frames)
+}
+
+/// Why a recording has nothing in it to show.
+fn no_frames(skipped: usize, limit: usize) -> String {
+    match skipped {
+        0 => "no frames in recording".into(),
+        n => format!("no frames in recording, {n} exceeded max_frame_bytes ({limit})"),
+    }
 }
 
 /// Something worth finding again in a recording: a rule that fired, or a
@@ -969,6 +1029,9 @@ pub enum MarkerKind {
 pub struct Timeline {
     pub at_unix: Vec<u64>,
     pub markers: Vec<Marker>,
+    /// The first frame after each stretch that was not recorded, and how many
+    /// seconds that lasted.
+    pub gaps: Vec<(usize, u64)>,
 }
 
 impl Timeline {
@@ -998,10 +1061,11 @@ impl Timeline {
 /// they first appear; the ones already in the first frame are the ring the
 /// recorder was started with, and happened before the recording did.
 pub struct TimelineScan {
-    engine: crate::alerts::AlertEngine,
+    pub(crate) engine: crate::alerts::AlertEngine,
     first_at: Option<u64>,
     newest_seq: Option<u64>,
-    timeline: Timeline,
+    gaps: Gaps,
+    pub(crate) timeline: Timeline,
 }
 
 impl TimelineScan {
@@ -1010,22 +1074,28 @@ impl TimelineScan {
             engine: crate::alerts::AlertEngine::new(rules),
             first_at: None,
             newest_seq: None,
+            gaps: Gaps::default(),
             timeline: Timeline::default(),
         }
     }
 
     /// The next frame; `None` for a line that could not be parsed, which
     /// still occupies its position.
-    pub fn push(&mut self, snap: Option<&Snapshot>) {
+    pub fn push(&mut self, snap: Option<&Snapshot>) -> Vec<crate::alerts::ActiveAlert> {
         let position = self.timeline.at_unix.len();
         let Some(snap) = snap else {
             let last = self.timeline.at_unix.last().copied().unwrap_or(0);
             self.timeline.at_unix.push(last);
-            return;
+            return Vec::new();
         };
         self.timeline.at_unix.push(snap.taken_at_unix);
+        if let Some(secs) = self.gaps.next(snap.taken_at_unix) {
+            // Nobody was watching, so nothing was held over a threshold.
+            self.engine.interrupt();
+            self.timeline.gaps.push((position, secs));
+        }
         let first = *self.first_at.get_or_insert(snap.taken_at_unix);
-        self.engine.evaluate(snap, snap.taken_at_unix.saturating_sub(first));
+        let active = self.engine.evaluate(snap, snap.taken_at_unix.saturating_sub(first));
         // Nobody is listening to these; left queued they would only grow.
         self.engine.take_commands();
         self.engine.take_notices();
@@ -1045,6 +1115,7 @@ impl TimelineScan {
         if let Some(max) = snap.kernel.iter().map(|e| e.seq).max() {
             self.newest_seq = Some(newest.map_or(max, |n| n.max(max)));
         }
+        active
     }
 
     pub fn finish(self) -> Timeline {
@@ -1064,12 +1135,14 @@ pub fn scan_timeline(
 }
 
 pub fn scan_timeline_with_limit(
-    path: &Path,
+    recording: impl Into<Recording>,
     rules: Vec<crate::alerts::AlertRule>,
     limit: usize,
 ) -> Result<Timeline, String> {
     let mut scan = TimelineScan::new(rules);
-    for_each_frame(path, limit, |snap| scan.push(snap))?;
+    for_each_frame(recording, limit, |snap| {
+        scan.push(snap);
+    })?;
     Ok(scan.finish())
 }
 
@@ -1077,27 +1150,56 @@ pub fn scan_timeline_with_limit(
 /// positions `ReplaySource` gives them: `None` for a line that does not
 /// parse but is followed by one that does, which still holds its place.
 pub fn for_each_frame(
-    path: &Path,
+    recording: impl Into<Recording>,
     limit: usize,
     mut each: impl FnMut(Option<&Snapshot>),
 ) -> Result<(), String> {
-    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let named = |e| format!("{}: {e}", path.display());
-    let mut reader = recording_lines(file, limit).map_err(named)?;
-    // A line that does not parse is held back until another follows it: the
-    // last line of a recording killed mid-write is not a frame at all, and
-    // `ReplaySource` drops it, so counting it would put every time one
-    // position out.
-    let mut unparsed = 0usize;
-    while let Some((_, line)) = reader.next().map_err(named)? {
-        match serde_json::from_slice::<Snapshot>(line) {
-            Ok(snap) => {
-                for _ in 0..std::mem::take(&mut unparsed) {
+    let recording = recording.into();
+    for part in &recording.parts {
+        let file = match File::open(&part.path) {
+            Ok(file) => file,
+            // Rotated away since the directory was listed. Its frames keep
+            // their places if anybody counted them.
+            Err(e) if recording.is_directory && e.kind() == std::io::ErrorKind::NotFound => {
+                (0..part.frames.unwrap_or(0)).for_each(|_| each(None));
+                continue;
+            }
+            Err(e) => return Err(format!("{}: {e}", part.path.display())),
+        };
+        let named = |e| format!("{}: {e}", part.path.display());
+        let mut reader = recording_lines(file, limit).map_err(named)?;
+        // A line that does not parse is held back until another follows it:
+        // the last line of a recording killed mid-write is not a frame at all,
+        // and `ReplaySource` drops it, so counting it would put every time one
+        // position out.
+        let mut unparsed: Vec<u64> = Vec::new();
+        let mut at_unix = 0;
+        let mut passed = 0;
+        while let Some((_, line)) = reader.next().map_err(named)? {
+            // A segment read again while it is being written has grown.
+            if part.frames.is_some_and(|n| recording.is_directory && passed >= n) {
+                break;
+            }
+            at_unix = frame_time(line).unwrap_or(at_unix);
+            if !recording.wants(at_unix) {
+                // It holds the place of any unreadable line before it.
+                for _ in unparsed.drain(..) {
+                    passed += 1;
                     each(None);
                 }
-                each(Some(&snap));
+                continue;
             }
-            Err(_) => unparsed += 1,
+            match serde_json::from_slice::<Snapshot>(line) {
+                Ok(snap) => {
+                    for _ in unparsed.drain(..) {
+                        passed += 1;
+                        each(None);
+                    }
+                    passed += 1;
+                    each(Some(&snap));
+                }
+                Err(_) => unparsed.push(at_unix),
+            }
         }
     }
     Ok(())
@@ -1183,60 +1285,124 @@ impl ReplaySource {
     }
 
     pub fn open_with_limit(path: &Path, limit: usize) -> Result<ReplaySource, String> {
-        let name = path.display().to_string();
-        ReplaySource::open_inner(path, limit).map_err(|e| match e.starts_with(&name) {
+        ReplaySource::open_recording(&mut path.into(), limit)
+    }
+
+    /// Open a recording, which may be a directory of segments or a part of
+    /// one, and note in it how many frames each file holds.
+    pub fn open_recording(rec: &mut Recording, limit: usize) -> Result<ReplaySource, String> {
+        let name = rec.path.display().to_string();
+        ReplaySource::open_inner(rec, limit).map_err(|e| match e.starts_with(&name) {
             true => e,
             false => format!("{name}: {e}"),
         })
     }
 
-    fn open_inner(path: &Path, limit: usize) -> Result<ReplaySource, String> {
-        let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let label = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-
-        let mut reader = recording_lines(file, limit)?;
-        let index_above = match reader.reader.is_gzip() {
-            true => INDEX_ABOVE_GZIP_BYTES,
-            false => INDEX_ABOVE_BYTES,
-        };
-        let frames = if size > index_above {
-            Frames::Indexed {
-                lines: index_lines(&mut reader)?,
-                file: std::cell::RefCell::new(reader.reader),
-                cached: std::cell::RefCell::new(None),
-            }
-        } else {
-            let mut frames = Vec::new();
-            let mut tail_error = None;
-            while let Some((offset, line)) = reader.next()? {
-                if let Some(error) = tail_error {
-                    return Err(error);
+    fn open_inner(rec: &mut Recording, limit: usize) -> Result<ReplaySource, String> {
+        let name = rec.path.file_name().unwrap_or(rec.path.as_os_str());
+        let label = name.to_string_lossy().to_string();
+        if !rec.is_directory {
+            let path = &rec.path;
+            let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+            let mut reader = recording_lines(file, limit)?;
+            let index_above = match reader.reader.is_gzip() {
+                true => INDEX_ABOVE_GZIP_BYTES,
+                false => INDEX_ABOVE_BYTES,
+            };
+            if size <= index_above {
+                let mut frames = read_whole(&mut reader)?;
+                frames.retain(|f: &Snapshot| rec.wants(f.taken_at_unix));
+                if frames.is_empty() {
+                    return Err(rec.nothing_there());
                 }
-                let text = std::str::from_utf8(line).map_err(|e| e.to_string())?;
-                match serde_json::from_str(text) {
-                    Ok(snap) => frames.push(snap),
-                    Err(e) => tail_error = Some(format!("at byte {offset}: {e}")),
+                let mut source = ReplaySource::from_frames(frames, label);
+                source.skipped_oversized = reader.skipped;
+                return Ok(source);
+            }
+        }
+        let mut parts = Vec::new();
+        let mut lines = Vec::new();
+        let mut skipped = 0;
+        let mut empty = None;
+        for part in &mut rec.parts {
+            let index = match Index::of(&part.path, limit) {
+                Ok(index) => index,
+                Err(_) if rec.is_directory && !part.path.exists() => {
+                    rec.notices.push(format!("{}: deleted, skipped", part.path.display()));
+                    part.frames = Some(0);
+                    continue;
                 }
+                // One damaged segment is no reason to lose the others.
+                Err(e) if rec.is_directory => {
+                    rec.notices.push(format!("{e}, skipped"));
+                    part.frames = Some(0);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if index.lines.is_empty() {
+                empty = Some((index.skipped, limit.min(frame::MAX_FRAME_BYTES)));
             }
-            if frames.is_empty() {
-                return Err(reader.empty_error());
-            }
-            Frames::Memory(frames)
-        };
+            skipped += index.skipped;
+            let n = parts.len() as u32;
+            let before = lines.len();
+            let wanted = |l: &FrameLine| (rec.from..=rec.to).contains(&l.at_unix);
+            lines.extend(index.lines.into_iter().filter(wanted).map(|l| (n, l)));
+            part.frames = Some(lines.len() - before);
+            parts.push(IndexedPart { path: part.path.clone(), members: index.members });
+        }
+        if lines.is_empty() {
+            return Err(match empty {
+                Some((skipped, limit)) if skipped > 0 => no_frames(skipped, limit),
+                _ => rec.nothing_there(),
+            });
+        }
+        // A single file is held open from the start, so that deleting it
+        // changes nothing.
+        let first = lines[0].0;
+        let open = parts[first as usize].open().map(|r| (first, r));
+        let times = lines.iter().map(|(_, l)| l.at_unix).collect();
         Ok(ReplaySource {
-            frames,
-            skipped_oversized: reader.skipped,
+            frames: Frames::Indexed {
+                parts,
+                lines,
+                open: std::cell::RefCell::new(open),
+                cached: std::cell::RefCell::new(None),
+            },
+            skipped_oversized: skipped,
             position: 0,
             label,
             advancing: true,
             served: 0,
             last_served: None,
+            times,
+            lost: None,
         })
+    }
+
+    /// If the frame here was in a segment that has since been deleted, move to
+    /// the nearest one that is still there: forwards, or back from the end.
+    fn step_over_deleted(&mut self) {
+        while !self.frames.is_there(self.position) {
+            let Some((gone, path)) = self.frames.part_of(self.position) else { return };
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            self.lost = Some(format!("{name} was deleted, skipped"));
+            let elsewhere = |i: &usize| {
+                self.frames.part_of(*i).is_some_and(|(n, _)| n != gone) && self.frames.is_there(*i)
+            };
+            let next = (self.position..self.frames.len())
+                .find(elsewhere)
+                .or_else(|| (0..self.position).rev().find(elsewhere));
+            let Some(next) = next else { return };
+            self.position = next;
+        }
     }
 
     pub fn from_frames(frames: Vec<Snapshot>, label: impl Into<String>) -> ReplaySource {
         ReplaySource {
+            times: frames.iter().map(|f| f.taken_at_unix).collect(),
+            lost: None,
             frames: Frames::Memory(frames),
             skipped_oversized: 0,
             position: 0,
@@ -1291,6 +1457,7 @@ impl ReplaySource {
 
 impl MetricSource for ReplaySource {
     fn snapshot(&mut self, _dt: Duration) -> Snapshot {
+        self.step_over_deleted();
         let snap = self.current();
         // A position served twice is the same measurement twice, whether the
         // replay has run out of frames or is paused on one.
@@ -1322,6 +1489,11 @@ impl MetricSource for ReplaySource {
 
     fn seek(&mut self, position: usize) {
         self.position = position.min(self.frames.len().saturating_sub(1));
+        self.step_over_deleted();
+    }
+
+    fn frame_times(&self) -> Option<&[u64]> {
+        Some(&self.times)
     }
 
     fn peek(&self) -> Option<Snapshot> {
@@ -1329,7 +1501,10 @@ impl MetricSource for ReplaySource {
     }
 
     fn label(&self) -> Option<String> {
-        Some(format!("replay {}", self.label))
+        Some(match &self.lost {
+            Some(lost) => format!("replay {} · {lost}", self.label),
+            None => format!("replay {}", self.label),
+        })
     }
 }
 
@@ -1410,7 +1585,8 @@ mod tests {
 
     #[test]
     fn seeking_takes_frames_offsets_from_the_start_and_relative_times() {
-        let t = Timeline { at_unix: (0..100).map(|n| 1000 + n * 10).collect(), markers: vec![] };
+        let t =
+            Timeline { at_unix: (0..100).map(|n| 1000 + n * 10).collect(), ..Default::default() };
         let at = |input: &str, pos: usize| parse_seek(input, pos, 100, Some(&t));
         assert_eq!(at("#1", 50), Ok(0));
         assert_eq!(at("#500", 50), Ok(99), "clamped to the recording");
@@ -1427,7 +1603,7 @@ mod tests {
     #[test]
     fn markers_are_found_either_side_of_a_position() {
         let m = |position| Marker { position, kind: MarkerKind::Alert, label: String::new() };
-        let t = Timeline { at_unix: vec![], markers: vec![m(3), m(8)] };
+        let t = Timeline { at_unix: vec![], markers: vec![m(3), m(8)], gaps: vec![] };
         assert_eq!(t.neighbour(3, true).map(|m| m.position), Some(8));
         assert_eq!(t.neighbour(3, false).map(|m| m.position), None);
         assert_eq!(t.neighbour(9, false).map(|m| m.position), Some(8));

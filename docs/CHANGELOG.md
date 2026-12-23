@@ -13,6 +13,81 @@ run on.
 
 ### Added
 
+- **Your own metrics.** `[[metric]]` runs a command every so often and reads the
+  numbers it prints. They have a panel, `custom:queue_depth>1000` rules, events
+  when the command stops working, a place in JSON and recordings, charts in the
+  report, and `crabmon_custom{name,value}`. Time, output and count are capped,
+  and a command that fails is unavailable, never zero. Unix.
+- **Is it answering?** `[[probe]]` checks a TCP port, or an HTTP address through
+  `curl`: latency, status and the days its certificate has left. Refused, silent
+  and unreachable are told apart. `probe:api<1`, `latency:api>500` and
+  `cert<14` alert.
+- **GPU use per process**: GPU% and GPUMEM columns, `-s gpu`, `gpu>20` and
+  `gpumem>1G`, with `[procs] gpu = true`. AMD and Intel from the kernel, NVIDIA
+  from `nvidia-smi` where `[gpu] nvidia_smi` is on. Linux.
+- **What crabmon itself costs (`D`)**: time per part of a sample, and what
+  sampling half as often would save. `[serve] collector_metrics` times the parts
+  it left out before: `cpu_memory`, `units_storage`, `numa`, `pressure`, `power`
+  and `workers`.
+- **Limits on what a watched host can set off.** Hooks and messages of one
+  `each` rule are held to 200 at once and 20 a minute, and another host's events
+  to 300 at once and 10 a minute in the log all hosts share. Going over is said.
+- **A rotating directory replays as one recording.** `--replay`, `--report` and
+  `--diff` take what `--record-rotate` writes, and `--from` and `--to` pick part
+  of it, or of a single file: `--from 02:00 --to 04:30`, `--from 2h`. Time that
+  was not recorded is drawn as a gap, and holds no rule over its threshold.
+  Finished segments are indexed on first use and open many times faster after.
+- **Fleets at scale.** A host you have not opened sends a summary without its
+  processes, over the new `--feed`, and the table says which crabmon each host
+  runs. Older hosts are streamed from as before. `/` in the fleet table finds
+  processes on every host, and a host that differs from its `[[fleet]]` group is
+  marked `≠`.
+- **`--once`, `--watch`, `--watch-rule`, `--doctor` and `--events` take
+  `--remote`**, with one labelled result per host and exit status 3 if one could
+  not be asked.
+- **Call stacks in the profiler**: `t` in its popup, `--profile PID --stacks tree`
+  or `folded` for flame graph tools. The share of samples whose callers could
+  not be followed is stated, including functions that hide their caller. Linux.
+- **Who is talking to whom (`w`)**: connections by process and peer, with
+  counts, states, throughput and round trip. Never recorded or streamed. Linux.
+- **`--test-rules RECORDING`** says when each alert rule would have fired, for
+  how long, and how near the quiet ones came. It runs no hook.
+- **Mounts that stop working.** One dead NFS server no longer holds up a
+  sample: each mount has a time limit, and one that misses it says
+  `not responding` with the age of its last figures. A filesystem that turned
+  read-only has a red gauge. Both are events, and `mount>=1` alerts. Linux.
+- **Which listener is full**: `:5432 postgres 128/128` in the network panel,
+  `listen>80` as a rule, `[listen]` to turn it off. Linux.
+- **Machine-wide limits** on open files, pids and threads, in the header from
+  80% and as `limits` rules. Linux.
+- **Loss outside TCP and link speed.** UDP and softnet drops beside TCP's,
+  `loss` rules, each link's speed and the share in use, and an event when a
+  link comes back slower. Linux.
+- **More of a container's limits.** A PIDS column and `pidlimit` rules, memory
+  near its limit told apart when it is mostly cache (`94%c`), throttling at
+  `memory.high`, and disk IO counted by the group itself, without root. Linux.
+- **Hardware faults.** ECC memory errors by module, CPU thermal throttling, fan
+  speeds and fans that stopped, with `hardware` rules. Kernel events also cover
+  hung tasks, lockups, machine checks and links going down. Linux.
+- **Late timers.** A systemd timer well past its next run is in the header and
+  the events, with when it last ran, and `timer>=1` alerts.
+  `[units] timer_grace_secs` sets the margin. Linux.
+- **One alert per disk, container or process.** `each = true` on an
+  `[[alert]]` keeps what the rule covers apart: `/home` filling while `/` is
+  still full pages too, and each says when it is over. A silence can name one,
+  as `disk-full:/var`. The exported series of these rules carry `target`.
+- **Severity, reminders and grouped messages.** `severity` on a rule and
+  `min_severity` on a `[[notify]]` target decide who hears what; `repeat_secs`
+  repeats a rule that keeps firing; `group_secs` turns fifteen messages into
+  one that lists them all. A failed post is tried twice more. Hooks also get
+  `CRABMON_SEVERITY`, `CRABMON_SUBJECT` and `CRABMON_REMINDER`.
+- **Reload without a restart.** `SIGHUP` applies new rules, silences and
+  targets under `--serve --alerts` and `--stream --alerts`. A sample systemd
+  unit ships in `/usr/share/doc/crabmon/examples/`.
+- **Misspelled settings are reported**, at every level and with the nearest
+  real name, on stderr, in the status line after `Ctrl-R`, and as a `--doctor`
+  failure. They were ignored in silence. The interface does not save over a
+  file that has any.
 - **Space held by deleted files.** What makes `df` and `du` disagree: files
   deleted while a process still has them open or mapped. The disk gauge says how
   much, the IO layout and the maximised Disks panel list the files and who holds
@@ -199,6 +274,24 @@ run on.
 
 ### Changed
 
+- **`--events --remote` reads the other machines' timelines** and adds what this
+  one saw of them. It used to print only the latter, without connecting.
+- **NFS and CIFS mounts are listed with the disks** on Linux, where they were
+  left out. A `disk` rule with no target now covers them too.
+- **No `disk` or `fillin` rule reads a mount that is not responding**, and its
+  size and use are not exported until it answers.
+- **`--serve --alerts` samples on its own clock**, every `refresh_ms`, instead
+  of when it is scraped, so rules fire with no scraper at all and `for_secs`
+  means what it says. `--record` with it writes a frame per refresh. Without
+  `--alerts` nothing changes. For the old cadence set `refresh_ms` to the
+  scrape interval.
+- **A restart no longer pages again** about what is still firing, and says what
+  recovered in the meantime. `Ctrl-R` keeps the state of unedited rules too.
+  `[events] remember_alerts = false` restores the old behaviour at a restart.
+- **The ALERT banner is yellow for a warning**, which every rule is by default.
+  `severity = "critical"` makes it red again.
+- **`--doctor --remote` is refused.** It ignored the host and reported on this
+  machine.
 - **Rotating segments and flight dumps are gzipped**, and named `.jsonl.gz`.
   A script that globs `*.jsonl` or reads them as text needs `*.jsonl.gz` and
   `zcat`, or `[record] compress = false` for the old files. Plain segments from
@@ -238,6 +331,15 @@ run on.
 
 ### Fixed
 
+- Saving the settings keeps the permissions of the config file, which may hold
+  tokens. It used to give the file the default ones, so a private file became
+  readable by others when crabmon quit. A new file is private.
+- A program's exit status is read right when crabmon is started by something
+  that ignores `SIGCHLD`.
+- A config error no longer repeats an address found in the wrong place.
+- **The exporter wrote `crabmon_cgroup_memory_limit_bytes` twice** when crabmon
+  ran inside a cgroup with a memory limit, and Prometheus refuses a scrape that
+  does.
 - A FIFO where the action log or the events log should be no longer holds
   crabmon up for ever; it is treated as a log that cannot be written.
 - **A recording that hit a full disk kept half a frame.** When space came back

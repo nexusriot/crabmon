@@ -67,6 +67,14 @@ pub fn disk_label_with(
     } else {
         String::new()
     };
+    // How full it is does not matter while it does not work.
+    if let Some(trouble) = d.trouble() {
+        let sizes = match d.total {
+            0 => String::new(),
+            _ => format!("  {} / {}", human_bytes(d.used), human_bytes(d.total)),
+        };
+        return format!("{}  {trouble}{sizes}", truncate_fit(&d.mount, mount_width));
+    }
     let held = match deleted {
         Some(bytes) => format!("  {} deleted but open", human_bytes(bytes)),
         None => String::new(),
@@ -149,12 +157,18 @@ pub fn draw(f: &mut Frame<'_>, area: Rect, app: &App) {
     };
     // A lost mirror changes nothing else on screen, so it goes in the title,
     // where it cannot be scrolled past or cut off by a short panel.
+    let short = |d: &DiskRow| match d.stale_secs {
+        Some(_) => format!("{} not responding", d.mount),
+        None => format!("{} read-only", d.mount),
+    };
+    let mounts = app.snap.disks.iter().filter(|d| d.trouble().is_some()).map(short);
     let unhealthy: Vec<String> = app
         .snap
         .storage
         .iter()
         .filter(|a| a.state.is_unhealthy())
         .map(|a| format!("{} {}", a.name, a.state.label()))
+        .chain(mounts)
         .collect();
     let title = match unhealthy.is_empty() {
         true => title,
@@ -219,15 +233,17 @@ pub fn draw(f: &mut Frame<'_>, area: Rect, app: &App) {
 
     let mount_width = (inner.width as usize / 3).clamp(6, 24);
     for (d, slot) in app.snap.disks.iter().take(shown).zip(slots.iter()) {
-        let ratio = d.ratio();
-        let gauge = Gauge::default()
-            .gauge_style(Style::default().fg(app.theme.usage(
-                ratio,
-                app.cfg.thresholds.warn,
-                app.cfg.thresholds.crit,
-            )))
-            .ratio(ratio)
-            .label(Span::styled(
+        // Full and red, whatever the last figures were: a nearly empty disk
+        // that takes no writes would otherwise be a sliver of colour.
+        let (ratio, colour) = match d.trouble() {
+            Some(_) => (1.0, app.theme.crit),
+            None => {
+                let (warn, crit) = (app.cfg.thresholds.warn, app.cfg.thresholds.crit);
+                (d.ratio(), app.theme.usage(d.ratio(), warn, crit))
+            }
+        };
+        let gauge = Gauge::default().gauge_style(Style::default().fg(colour)).ratio(ratio).label(
+            Span::styled(
                 disk_label_with(
                     d,
                     mount_width,
@@ -235,7 +251,8 @@ pub fn draw(f: &mut Frame<'_>, area: Rect, app: &App) {
                     app.snap.deleted.as_ref().and_then(|s| s.notable(&d.mount, d.total)),
                 ),
                 Style::default().fg(app.theme.title),
-            ));
+            ),
+        );
         f.render_widget(gauge, *slot);
     }
 }
@@ -267,6 +284,27 @@ mod tests {
         assert!(!disk_label_with(&d, 18, None, None).contains("full in"));
         assert!(!disk_label_with(&d, 18, Some(FILL_HORIZON + 1), None).contains("full in"));
         assert!(disk_label_with(&d, 18, Some(FILL_HORIZON), None).contains("full in"));
+    }
+
+    #[test]
+    fn a_mount_that_does_not_work_says_so_before_anything_else() {
+        let d = DiskRow {
+            mount: "/srv".into(),
+            total: 1 << 40,
+            used: 1 << 39,
+            stale_secs: Some(90),
+            ..Default::default()
+        };
+        assert_eq!(
+            disk_label(&d, 18),
+            "/srv  not responding, figures 01:30 old  512.0 GiB / 1.0 TiB"
+        );
+        let never = DiskRow { total: 0, used: 0, ..d.clone() };
+        assert_eq!(disk_label(&never, 18), "/srv  not responding for 01:30");
+        let ro = DiskRow { stale_secs: None, read_only: true, ..d };
+        assert!(!disk_label(&ro, 18).contains("read-only"), "an image is meant to be");
+        let turned = DiskRow { turned_read_only: true, ..ro };
+        assert!(disk_label(&turned, 18).starts_with("/srv  turned read-only"));
     }
 
     #[test]

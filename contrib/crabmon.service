@@ -1,0 +1,36 @@
+# crabmon as an exporter that alerts on its own. A sample: nothing installs or
+# enables it.
+#
+#   cp /usr/share/doc/crabmon/examples/crabmon.service /etc/systemd/system/
+#   mkdir -p /etc/crabmon && editor /etc/crabmon/config.toml
+#   systemctl daemon-reload && systemctl enable --now crabmon
+#
+# `systemctl reload crabmon` applies new rules, silences and notification
+# targets without a restart.
+[Unit]
+Description=crabmon metrics exporter and alerting
+Documentation=man:crabmon(1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/crabmon --config /etc/crabmon/config.toml --serve 127.0.0.1:9100 --alerts
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+# Time for the last notifications to be sent.
+TimeoutStopSec=15
+
+# What it remembers across a restart goes to /var/lib/crabmon.
+StateDirectory=crabmon
+Environment=XDG_STATE_HOME=/var/lib
+
+# An unprivileged user sees its own processes' files and no kernel log. For
+# descriptor limits, disk IO, SMART and kernel events of the whole machine,
+# take this line out, which runs it as root.
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

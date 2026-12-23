@@ -502,6 +502,26 @@ cmd_ci() {
   cmd_test
 }
 
+# Whether this checkout costs more per sample than another commit: the base
+# is built in a worktree of its own, so nothing here is touched.
+cmd_cost_gate() { # [base ref]
+  local base=${1:-${BASE:-HEAD}} dir status=0
+  dir=$(mktemp -d)
+  say "building $base to compare against"
+  git worktree add --detach --quiet "$dir/base" "$base"
+  (cd "$dir/base" && CARGO_TARGET_DIR="$dir/target" $CARGO build --release --locked) || status=2
+  say "building this checkout"
+  [ "$status" = 0 ] && { $CARGO build --release --locked || status=2; }
+  if [ "$status" = 0 ]; then
+    say "comparing, about a minute"
+    python3 scripts/cost-gate.py "$dir/target/release/$NAME" \
+      "${CARGO_TARGET_DIR:-target}/release/$NAME" || status=$?
+  fi
+  git worktree remove --force "$dir/base"
+  rm -rf "$dir"
+  return "$status"
+}
+
 cmd_deb() {
   if ! command -v cargo-deb >/dev/null 2>&1; then
     say "installing cargo-deb"
@@ -647,6 +667,9 @@ Usage: ./scripts/build.sh <command>       (or: make <command>)
   fmt-check    fail if the tree is not formatted
   lint         clippy, warnings denied
   ci           fmt-check, lint and test — what CI runs
+
+  cost-gate    fail if this checkout costs over 5% more per sample, or 2%
+               more system calls, than another commit: cost-gate [ref], or BASE=ref (default HEAD)
 
   deb          Debian package into target/debian
   rpm          RPM package into target/generate-rpm (needs no rpmbuild)

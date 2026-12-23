@@ -11,7 +11,12 @@
 //! no counter, and on a CPU with two kinds of core the generic one counts
 //! only the fast kind.
 //!
-//! Each figure is time in the function itself, not in what it called.
+//! Each figure is time in the function itself, not in what it called. With
+//! stacks, the kernel also follows the chain of frame pointers at each sample,
+//! which says who called it. Code built without frame pointers breaks that
+//! chain, silently: the share of samples it happened to is always given.
+//! A function that sets up no frame of its own hides its caller even where
+//! the rest of the chain is sound, so each one's code is checked for that.
 
 use std::time::Duration;
 
@@ -65,6 +70,132 @@ pub struct Profile {
     pub functions: Vec<Function>,
     /// Share of samples by thread name, most first.
     pub by_thread: Vec<(String, f64)>,
+    /// Who called what, when that was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stacks: Option<Stacks>,
+}
+
+/// Samples by the path of calls that led to them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Stacks {
+    /// Share of samples whose callers could not be followed to where their
+    /// thread starts. Their time is right and their place in the tree is not.
+    pub cut_percent: f64,
+    /// Share of the others in a function with no frame of its own, which
+    /// hides whoever called it. What is further out is right.
+    pub hidden_percent: f64,
+    /// Share of samples with a function on the way that could not be checked
+    /// for hiding its caller: it has no name, or its code is in no file.
+    pub unchecked_percent: f64,
+    /// Outermost callers, busiest first.
+    pub roots: Vec<Call>,
+}
+
+/// A function as called from one place.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Call {
+    pub name: String,
+    pub module: String,
+    pub kernel: bool,
+    /// Of all samples: in it and in everything it called from here.
+    pub percent: f64,
+    pub samples: u64,
+    /// Those in the function itself.
+    pub own_samples: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<Call>,
+}
+
+/// What stands for the callers nobody could follow.
+pub const CUT: &str = "(callers unknown)";
+
+/// Calls with less of the time than this are left out of the tree as text.
+const SHOWN_PERCENT: f64 = 1.0;
+
+/// One line of the tree as it is drawn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeLine {
+    pub depth: usize,
+    pub percent: f64,
+    pub own_percent: f64,
+    pub text: String,
+}
+
+impl Stacks {
+    /// The tree, a call to a line. A function with one caller and one callee
+    /// that take all of its time is drawn under it without another indent, or
+    /// a deep stack would walk off the screen.
+    pub fn lines(&self, samples: u64) -> Vec<TreeLine> {
+        fn walk(calls: &[Call], depth: usize, samples: u64, out: &mut Vec<TreeLine>) {
+            let shown: Vec<&Call> = calls.iter().filter(|c| c.percent >= SHOWN_PERCENT).collect();
+            for c in &shown {
+                let module = if c.module.is_empty() { "" } else { &format!("  [{}]", c.module) };
+                out.push(TreeLine {
+                    depth,
+                    percent: c.percent,
+                    own_percent: c.own_samples as f64 * 100.0 / samples.max(1) as f64,
+                    text: format!("{}{module}", c.name),
+                });
+                let only = c.calls.first().is_some_and(|n| n.samples == c.samples);
+                walk(&c.calls, if only { depth } else { depth + 1 }, samples, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.roots, 0, samples, &mut out);
+        out
+    }
+
+    /// `process;outer;inner 42`, a line per path: what flame graph tools read.
+    fn folded(&self, process: &str) -> String {
+        fn walk(calls: &[Call], path: &str, out: &mut String) {
+            for c in calls {
+                let name = c.name.replace(';', ":");
+                let path = format!("{path};{name}{}", if c.kernel { "_[k]" } else { "" });
+                if c.own_samples > 0 {
+                    out.push_str(&format!("{path} {}\n", c.own_samples));
+                }
+                walk(&c.calls, &path, out);
+            }
+        }
+        let mut out = String::new();
+        walk(&self.roots, &process.replace(';', ":"), &mut out);
+        out
+    }
+}
+
+/// Puts paths, outermost first, together into a tree.
+#[cfg(any(target_os = "linux", test))]
+fn grow(paths: impl IntoIterator<Item = (Vec<Function>, u64)>, samples: u64) -> Vec<Call> {
+    let mut roots: Vec<Call> = Vec::new();
+    for (path, n) in paths {
+        let mut level = &mut roots;
+        let last = path.len().saturating_sub(1);
+        for (i, f) in path.iter().enumerate() {
+            let same =
+                |c: &Call| c.name == f.name() && c.module == f.module && c.kernel == f.kernel;
+            let at = level.iter().position(same).unwrap_or_else(|| {
+                level.push(Call {
+                    name: f.name().to_string(),
+                    module: f.module.clone(),
+                    kernel: f.kernel,
+                    ..Default::default()
+                });
+                level.len() - 1
+            });
+            level[at].samples += n;
+            level[at].own_samples += if i == last { n } else { 0 };
+            level = &mut level[at].calls;
+        }
+    }
+    fn finish(calls: &mut [Call], samples: u64) {
+        calls.sort_by(|a, b| b.samples.cmp(&a.samples).then_with(|| a.name.cmp(&b.name)));
+        for c in calls {
+            c.percent = c.samples as f64 * 100.0 / samples.max(1) as f64;
+            finish(&mut c.calls, samples);
+        }
+    }
+    finish(&mut roots, samples);
+    roots
 }
 
 impl Profile {
@@ -102,6 +233,65 @@ impl Profile {
         out
     }
 
+    /// How much of the tree is to be trusted.
+    pub fn stack_note(&self) -> Option<String> {
+        let stacks = self.stacks.as_ref()?;
+        let mut notes = Vec::new();
+        if stacks.cut_percent >= 0.5 {
+            notes.push(format!(
+                "{:.0}% of samples have callers that could not be followed: code built without \
+                 frame pointers{}",
+                stacks.cut_percent,
+                match stacks.cut_percent >= 50.0 {
+                    true => ", so most of this tree is not to be trusted",
+                    false => "",
+                }
+            ));
+        }
+        if stacks.hidden_percent >= 0.5 {
+            notes.push(format!(
+                "{:.0}% ran in a function that hides who called it, and only that",
+                stacks.hidden_percent
+            ));
+        }
+        if stacks.unchecked_percent >= 0.5 {
+            notes.push(format!(
+                "{:.0}% go through code with no symbols, which may hide callers unseen",
+                stacks.unchecked_percent
+            ));
+        }
+        if notes.is_empty() {
+            notes.push("every call was followed back to where its thread starts".into());
+        }
+        Some(notes.join("; "))
+    }
+
+    /// The calls as a tree, busiest first.
+    pub fn to_tree(&self) -> String {
+        let mut out = format!("{} ({})\n", self.name, self.pid);
+        for line in self.summary().into_iter().chain(self.stack_note()) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        let lines = self.stacks.as_ref().map(|s| s.lines(self.samples)).unwrap_or_default();
+        if !lines.is_empty() {
+            out.push_str("\n TOTAL%   SELF%  CALLS\n");
+        }
+        for l in lines {
+            let indent = "  ".repeat(l.depth);
+            out.push_str(&format!(
+                "{:>7.1} {:>7.1}  {indent}{}\n",
+                l.percent, l.own_percent, l.text
+            ));
+        }
+        out
+    }
+
+    /// The calls as folded stacks, for flame graph tools.
+    pub fn to_folded(&self) -> String {
+        self.stacks.as_ref().map(|s| s.folded(&self.name)).unwrap_or_default()
+    }
+
     pub fn to_text(&self) -> String {
         let mut out = format!("{} ({})\n", self.name, self.pid);
         for line in self.summary() {
@@ -122,7 +312,13 @@ impl Profile {
 /// Sample `pid` for `duration`. Blocks for as long.
 #[cfg(target_os = "linux")]
 pub fn run(pid: u32, duration: Duration) -> Result<Profile, String> {
-    linux::run(pid, duration)
+    linux::run(pid, duration, false)
+}
+
+/// The same, noting who called each function as well.
+#[cfg(target_os = "linux")]
+pub fn run_with_stacks(pid: u32, duration: Duration) -> Result<Profile, String> {
+    linux::run(pid, duration, true)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -130,13 +326,18 @@ pub fn run(_pid: u32, _duration: Duration) -> Result<Profile, String> {
     Err("profiling needs Linux".into())
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn run_with_stacks(pid: u32, duration: Duration) -> Result<Profile, String> {
+    run(pid, duration)
+}
+
 /// Whether a process of our own can be sampled, and its kernel time with it.
 /// For `--doctor`.
 #[cfg(target_os = "linux")]
 pub fn probe() -> Result<bool, String> {
-    linux::Sampler::open(0, true)
+    linux::Sampler::open(0, true, false)
         .map(|_| true)
-        .or_else(|_| linux::Sampler::open(0, false).map(|_| false))
+        .or_else(|_| linux::Sampler::open(0, false, false).map(|_| false))
         .map_err(|e| linux::explain(&e))
 }
 
@@ -163,6 +364,11 @@ mod linux {
 
     const POLL: Duration = Duration::from_millis(100);
 
+    /// A sample with its stack is up to a kilobyte rather than 16 bytes, so
+    /// the buffer is twice as big and read four times as often.
+    const STACK_PAGES: usize = 16;
+    const STACK_POLL: Duration = Duration::from_millis(25);
+
     /// The first published version of `struct perf_event_attr`, which every
     /// kernel still accepts and which has all that is needed.
     #[repr(C)]
@@ -183,6 +389,11 @@ mod linux {
     const TYPE_SOFTWARE: u32 = 1;
     const CONFIG_CPU_CLOCK: u64 = 0;
     const SAMPLE_IP: u64 = 1;
+    const SAMPLE_CALLCHAIN: u64 = 1 << 5;
+    /// Entries in a call chain from here up say whose addresses follow.
+    const CHAIN_MARKS: u64 = -4095i64 as u64;
+    const CHAIN_KERNEL: u64 = -128i64 as u64;
+    const CHAIN_USER: u64 = -512i64 as u64;
     const FLAG_EXCLUDE_KERNEL: u64 = 1 << 5;
     const FLAG_EXCLUDE_HV: u64 = 1 << 6;
     const FLAG_FREQ: u64 = 1 << 10;
@@ -197,7 +408,14 @@ mod linux {
 
     #[derive(Debug, PartialEq)]
     pub(super) enum Record {
-        Sample { ip: u64, kernel: bool, guest: bool },
+        /// `chain` is where each caller is to go on, innermost first, and
+        /// whether that is in the kernel. Empty unless it was asked for.
+        Sample {
+            ip: u64,
+            kernel: bool,
+            guest: bool,
+            chain: Vec<(u64, bool)>,
+        },
         Lost(u64),
     }
 
@@ -207,10 +425,13 @@ mod linux {
         _fd: OwnedFd,
         base: *mut u8,
         page: usize,
+        pages: usize,
+        stacks: bool,
     }
 
     impl Sampler {
-        pub(super) fn open(tid: u32, kernel: bool) -> io::Result<Sampler> {
+        pub(super) fn open(tid: u32, kernel: bool, stacks: bool) -> io::Result<Sampler> {
+            let pages = if stacks { STACK_PAGES } else { PAGES };
             if cfg!(target_endian = "big") {
                 return Err(io::ErrorKind::Unsupported.into());
             }
@@ -223,7 +444,7 @@ mod linux {
                 size: size_of::<Attr>() as u32,
                 config: CONFIG_CPU_CLOCK,
                 freq: HZ.min(cap).max(1),
-                sample_type: SAMPLE_IP,
+                sample_type: SAMPLE_IP | if stacks { SAMPLE_CALLCHAIN } else { 0 },
                 flags: FLAG_FREQ | FLAG_EXCLUDE_HV | if kernel { 0 } else { FLAG_EXCLUDE_KERNEL },
                 ..Default::default()
             };
@@ -252,7 +473,7 @@ mod linux {
             let base = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
-                    page * (PAGES + 1),
+                    page * (pages + 1),
                     libc::PROT_READ | libc::PROT_WRITE,
                     libc::MAP_SHARED,
                     fd.as_raw_fd(),
@@ -262,12 +483,12 @@ mod linux {
             if base == libc::MAP_FAILED {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Sampler { _fd: fd, base: base.cast(), page })
+            Ok(Sampler { _fd: fd, base: base.cast(), page, pages, stacks })
         }
 
         /// Take everything written since the last call.
         fn drain(&mut self, each: impl FnMut(Record)) {
-            let size = self.page * PAGES;
+            let size = self.page * self.pages;
             // SAFETY: both offsets are inside the control page, aligned, and
             // written by the kernel as whole 64-bit values.
             let (head, tail) = unsafe {
@@ -292,7 +513,7 @@ mod linux {
             }
             fence(Ordering::SeqCst);
             tail.store(to, Ordering::Release);
-            parse(&bytes, each);
+            parse(&bytes, self.stacks, each);
         }
     }
 
@@ -300,12 +521,12 @@ mod linux {
         fn drop(&mut self) {
             // SAFETY: the mapping made in `open`, whole, and used nowhere
             // else.
-            unsafe { libc::munmap(self.base.cast(), self.page * (PAGES + 1)) };
+            unsafe { libc::munmap(self.base.cast(), self.page * (self.pages + 1)) };
         }
     }
 
     /// Records are a header — type, flags, length — and then what it says.
-    pub(super) fn parse(mut bytes: &[u8], mut each: impl FnMut(Record)) {
+    pub(super) fn parse(mut bytes: &[u8], stacks: bool, mut each: impl FnMut(Record)) {
         let u16_at = |b: &[u8], at: usize| u16::from_ne_bytes([b[at], b[at + 1]]);
         let u64_at = |b: &[u8], at: usize| {
             b.get(at..at + 8).map(|b| u64::from_ne_bytes(b.try_into().unwrap()))
@@ -319,7 +540,8 @@ mod linux {
                     if let Some(ip) = u64_at(record, 8) {
                         // 1 is the kernel; 4 and 5 are inside a virtual
                         // machine this process is running.
-                        each(Record::Sample { ip, kernel: mode == 1, guest: mode >= 4 });
+                        let chain = if stacks { chain(&record[16..]) } else { Vec::new() };
+                        each(Record::Sample { ip, kernel: mode == 1, guest: mode >= 4, chain });
                     }
                 }
                 RECORD_LOST => {
@@ -331,6 +553,52 @@ mod linux {
             }
             bytes = &bytes[len..];
         }
+    }
+
+    /// The callers in a call chain: a count, then as many addresses, the first
+    /// of each stretch being the sampled one.
+    fn chain(body: &[u8]) -> Vec<(u64, bool)> {
+        let mut words = body.as_chunks().0.iter().map(|w| u64::from_ne_bytes(*w));
+        let n = words.next().unwrap_or(0) as usize;
+        let mut out = Vec::new();
+        let (mut kernel, mut whose) = (false, true);
+        for word in words.take(n) {
+            if word >= CHAIN_MARKS {
+                kernel = word == CHAIN_KERNEL;
+                // A virtual machine's addresses mean nothing out here.
+                whose = kernel || word == CHAIN_USER;
+            } else if whose {
+                out.push((word, kernel));
+            }
+        }
+        if !out.is_empty() {
+            out.remove(0);
+        }
+        out
+    }
+
+    /// Where a thread or a process starts, below which there is no caller.
+    fn is_start(place: &Place) -> bool {
+        let starts = [
+            "_start",
+            "_start_c",
+            "start_thread",
+            "clone",
+            "__clone",
+            "clone3",
+            "__clone3",
+            "runtime.goexit",
+            "runtime.goexit.abi0",
+            "runtime.mstart",
+            "runtime.rt0_go",
+            "ret_from_fork",
+            "ret_from_fork_asm",
+        ];
+        let library = ["libc.", "libc-", "libpthread", "ld-"];
+        place.symbol.as_deref().is_some_and(|s| starts.contains(&s))
+            // Its own functions have no names in a stripped C library, and
+            // nothing but the start of a thread calls out of one that is last.
+            || library.iter().any(|l| place.module.starts_with(l))
     }
 
     pub(super) fn explain(e: &io::Error) -> String {
@@ -385,7 +653,7 @@ mod linux {
         now.into_iter().map(|(tid, _)| tid).collect()
     }
 
-    pub(super) fn run(pid: u32, duration: Duration) -> Result<Profile, String> {
+    pub(super) fn run(pid: u32, duration: Duration, stacks: bool) -> Result<Profile, String> {
         let clean = |s: String| s.trim_end().replace(|c: char| c.is_control(), "?");
         let name = std::fs::read_to_string(format!("/proc/{pid}/comm"))
             .map(clean)
@@ -400,12 +668,12 @@ mod linux {
                 return;
             }
             let denied = |e: &io::Error| e.kind() == io::ErrorKind::PermissionDenied;
-            let sampler = match Sampler::open(tid, *kernel) {
+            let sampler = match Sampler::open(tid, *kernel, stacks) {
                 // Without privilege the kernel's own addresses are off
                 // limits; the process's may not be.
                 Err(e) if *kernel && samplers.is_empty() && denied(&e) => {
                     *kernel = false;
-                    Sampler::open(tid, false)
+                    Sampler::open(tid, false, stacks)
                 }
                 other => other,
             };
@@ -429,18 +697,30 @@ mod linux {
         let before = ticks(&stat);
         let started = Instant::now();
         let mut hits: HashMap<(u64, u8), u64> = HashMap::new();
-        let (mut samples, mut lost, mut round) = (0u64, 0u64, 0u32);
+        let mut chains: HashMap<Vec<(u64, u8)>, u64> = HashMap::new();
+        let poll = if stacks { STACK_POLL } else { POLL };
+        let (mut samples, mut lost) = (0u64, 0u64);
+        let mut looked = Instant::now();
         let mut after = before;
         let mut elapsed = Duration::ZERO;
         while !samplers.is_empty() && elapsed < duration {
-            std::thread::sleep(POLL.min(duration - elapsed));
+            std::thread::sleep(poll.min(duration - elapsed));
             for (sampler, _, own) in samplers.values_mut() {
                 sampler.drain(|record| match record {
-                    Record::Sample { ip, kernel, guest } => {
+                    Record::Sample { ip, kernel, guest, chain } => {
                         *own += 1;
                         samples += 1;
                         let mode = if guest { 2 } else { u8::from(kernel) };
                         *hits.entry((ip, mode)).or_default() += 1;
+                        if stacks {
+                            // A call is told by the instruction before the one
+                            // it returns to, which may be another function's.
+                            let callers = chain
+                                .into_iter()
+                                .map(|(to, kernel)| (to.saturating_sub(1), u8::from(kernel)));
+                            let path = std::iter::once((ip, mode)).chain(callers).collect();
+                            *chains.entry(path).or_default() += 1;
+                        }
                     }
                     Record::Lost(n) => lost += n,
                 });
@@ -450,9 +730,9 @@ mod linux {
             let Some(now) = ticks(&stat) else { break };
             after = Some(now);
             elapsed = started.elapsed();
-            round += 1;
             // Threads started since: a server may have one per request.
-            if round.is_multiple_of(5) {
+            if looked.elapsed() >= Duration::from_millis(500) {
+                looked = Instant::now();
                 for (tid, _) in threads(pid) {
                     open(&mut samplers, &mut kernel, tid);
                 }
@@ -463,16 +743,27 @@ mod linux {
             return Err(refused.map_or_else(|| "no such process".into(), |e| explain(&e)));
         }
 
+        let place_of = |resolver: &mut Resolver, ip, mode| match mode {
+            0 => resolver.user(ip),
+            1 => resolver.kernel(ip),
+            _ => Place {
+                symbol: Some("(inside the virtual machine)".into()),
+                module: "[guest]".into(),
+            },
+        };
+        let stacks = stacks.then(|| {
+            let look = |ip, mode, innermost| {
+                let place = place_of(&mut resolver, ip, mode);
+                // The kernel follows its own calls without frame pointers.
+                let linked =
+                    if mode == 0 { resolver.links_a_frame(ip, innermost) } else { Some(true) };
+                (place, linked)
+            };
+            tree(chains, look, samples)
+        });
         let mut places: HashMap<(Place, bool), u64> = HashMap::new();
         for ((ip, mode), n) in hits {
-            let place = match mode {
-                0 => resolver.user(ip),
-                1 => resolver.kernel(ip),
-                _ => Place {
-                    symbol: Some("(inside the virtual machine)".into()),
-                    module: "[guest]".into(),
-                },
-            };
+            let place = place_of(&mut resolver, ip, mode);
             *places.entry((place, mode == 1)).or_default() += n;
         }
         let share = |n: u64| n as f64 * 100.0 / samples.max(1) as f64;
@@ -524,7 +815,97 @@ mod linux {
             threads_skipped: total - samplers.len(),
             functions,
             by_thread,
+            stacks,
         })
+    }
+
+    /// The call chains put together by function name.
+    fn tree(
+        chains: HashMap<Vec<(u64, u8)>, u64>,
+        mut look: impl FnMut(u64, u8, bool) -> (Place, Option<bool>),
+        samples: u64,
+    ) -> Stacks {
+        let mut known: HashMap<(u64, u8, bool), (Place, Option<bool>)> = HashMap::new();
+        let (mut cut, mut hidden, mut unchecked) = (0, 0, 0);
+        let mut paths: HashMap<Vec<Place>, (Vec<Function>, u64)> = HashMap::new();
+        for (chain, n) in chains {
+            let nobody = || (Place { symbol: Some(CUT.into()), module: String::new() }, false);
+            let mut places: Vec<(Place, bool, Option<bool>)> = Vec::new();
+            for (at, mode) in &chain {
+                let innermost = places.iter().all(|(_, kernel, _)| *kernel);
+                let (place, linked) = known
+                    .entry((*at, *mode, innermost))
+                    .or_insert_with(|| look(*at, *mode, innermost))
+                    .clone();
+                // An address in no file, with nothing known about it, is
+                // whatever was on the stack where a frame pointer should be.
+                if !places.is_empty() && place.symbol.is_none() && place.module == "[jit]" {
+                    break;
+                }
+                places.push((place, *mode == 1, linked));
+            }
+            // From here out is how a thread starts. The innermost is never
+            // part of it, being what was running.
+            let start = places
+                .iter()
+                .rposition(|(p, _, _)| !is_start(p))
+                .map_or(1, |inner| inner + 1)
+                .max(places.iter().position(|(_, kernel, _)| !kernel).map_or(0, |i| i + 1));
+            let (mut broken, mut hides, mut unsure) = (false, false, false);
+            let mut path: Vec<(Place, bool)> = Vec::new();
+            let depth = places.len();
+            for (i, (place, kernel, linked)) in places.into_iter().enumerate() {
+                path.push((place, kernel));
+                if i < start && i + 1 < depth {
+                    unsure |= linked.is_none();
+                    if linked == Some(false) {
+                        // Only of the one that was running is it certain that
+                        // nothing else is missing.
+                        let running = path.iter().rev().skip(1).all(|(_, kernel)| *kernel);
+                        if running {
+                            hides = true
+                        } else {
+                            broken = true
+                        }
+                        path.push(nobody());
+                    }
+                }
+            }
+            let in_kernel = path.iter().all(|(_, kernel)| *kernel);
+            let whole = path.len() > 1 && path.last().is_some_and(|(p, _)| is_start(p));
+            // A kernel thread, or a process whose own part could not be read.
+            if !whole && !(in_kernel && path.len() > 1) {
+                broken = true;
+                if path.last() != Some(&nobody()) {
+                    path.push(nobody());
+                }
+            }
+            match (broken, hides, unsure) {
+                (true, _, _) => cut += n,
+                (_, true, _) => hidden += n,
+                (_, _, true) => unchecked += n,
+                _ => {}
+            }
+            path.reverse();
+            let key: Vec<Place> = path.iter().map(|(p, _)| p.clone()).collect();
+            let entry = paths.entry(key).or_insert_with(|| {
+                let function = |(p, kernel): (Place, bool)| Function {
+                    symbol: p.symbol,
+                    module: p.module,
+                    kernel,
+                    percent: 0.0,
+                    samples: 0,
+                };
+                (path.into_iter().map(function).collect(), 0)
+            });
+            entry.1 += n;
+        }
+        Stacks {
+            cut_percent: cut as f64 * 100.0 / samples.max(1) as f64,
+            hidden_percent: hidden as f64 * 100.0 / samples.max(1) as f64,
+            unchecked_percent: unchecked as f64 * 100.0 / samples.max(1) as f64,
+            roots: grow(paths.into_values(), samples),
+        }
     }
 
     #[cfg(test)]
@@ -548,17 +929,125 @@ mod linux {
             ring.extend(record(RECORD_SAMPLE, 5, &[0x2000]));
             ring.extend([9, 0, 0, 0, 2, 0, 0, 0]);
             let mut got = Vec::new();
-            parse(&ring, |r| got.push(r));
+            parse(&ring, false, |r| got.push(r));
             assert_eq!(
                 got,
                 [
-                    Record::Sample { ip: 0x1000, kernel: false, guest: false },
+                    Record::Sample { ip: 0x1000, kernel: false, guest: false, chain: vec![] },
                     Record::Lost(33),
-                    Record::Sample { ip: 0xffff, kernel: true, guest: false },
-                    Record::Sample { ip: 0x2000, kernel: false, guest: true },
+                    Record::Sample { ip: 0xffff, kernel: true, guest: false, chain: vec![] },
+                    Record::Sample { ip: 0x2000, kernel: false, guest: true, chain: vec![] },
                 ]
             );
             assert_eq!(size_of::<Attr>(), 64);
+        }
+
+        #[test]
+        fn a_function_that_hides_its_caller_is_marked_and_counted() {
+            let named =
+                |s: &str, module: &str| Place { symbol: Some(s.into()), module: module.into() };
+            let look = |ip, _, _| match ip {
+                1 => (named("bare", "app"), Some(false)),
+                2 => (named("main", "app"), Some(true)),
+                3 => (named("start_thread", "libc.so.6"), Some(false)),
+                4 => (Place { symbol: None, module: "stripped".into() }, None),
+                _ => (Place { symbol: None, module: "[jit]".into() }, None),
+            };
+            let chain = |ips: &[u64]| ips.iter().map(|ip| (*ip, 0)).collect::<Vec<_>>();
+            let chains = HashMap::from([
+                (chain(&[1, 2, 3]), 10),
+                (chain(&[2, 3]), 50),
+                (chain(&[4, 2, 3]), 20),
+                (chain(&[2, 9, 3]), 20),
+            ]);
+            let s = tree(chains, look, 100);
+            assert_eq!((s.cut_percent, s.hidden_percent, s.unchecked_percent), (20.0, 10.0, 20.0));
+            let folded = s.folded("p");
+            for line in [
+                "p;start_thread;main;(callers unknown);bare 10",
+                "p;start_thread;main 50",
+                "p;(callers unknown);main 20",
+            ] {
+                assert!(folded.lines().any(|l| l == line), "{line}\n{folded}");
+            }
+        }
+
+        #[test]
+        fn a_call_chain_says_which_side_each_caller_is_on() {
+            let ring = record(
+                RECORD_SAMPLE,
+                1,
+                &[0xf1, 7, CHAIN_KERNEL, 0xf1, 0xf2, CHAIN_USER, 0x10, 0x20, 0x30],
+            );
+            let mut got = Vec::new();
+            parse(&ring, true, |r| got.push(r));
+            let chain = vec![(0xf2, true), (0x10, false), (0x20, false), (0x30, false)];
+            assert_eq!(got, [Record::Sample { ip: 0xf1, kernel: true, guest: false, chain }]);
+            // A count longer than the record is not believed.
+            let mut got = Vec::new();
+            parse(&record(RECORD_SAMPLE, 2, &[1, 99, CHAIN_USER, 1, 2]), true, |r| got.push(r));
+            assert!(matches!(&got[..], [Record::Sample { chain, .. }] if *chain == [(2, false)]));
+        }
+
+        /// A program whose callers are known, built both ways. Needs a C
+        /// compiler and leave to sample; without either there is nothing to
+        /// check.
+        #[test]
+        fn the_busiest_path_is_right_and_a_missing_one_is_said() {
+            const SOURCE: &str = "
+                static volatile unsigned long x;
+                __attribute__((noinline)) void spin(long n) { for (long i = 0; i < n; i++) x += i; }
+                __attribute__((noinline)) void busy_caller(void) { spin(9000000); x++; }
+                __attribute__((noinline)) void idle_caller(void) { spin(1000000); x++; }
+                int main(void) { for (;;) { busy_caller(); idle_caller(); } }";
+            let dir = std::env::temp_dir().join(format!("crabmon-stacks-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("p.c"), SOURCE).unwrap();
+            let sample = |flag: &str| {
+                let program = dir.join(flag.trim_start_matches('-'));
+                let built = std::process::Command::new("cc")
+                    // Optimised, `spin` has no frame, as it calls nothing.
+                    .args([if flag.contains("no-omit") { "-O0" } else { "-O1" }, flag])
+                    .arg("-o")
+                    .arg(&program)
+                    .arg(dir.join("p.c"))
+                    .status();
+                if !built.is_ok_and(|s| s.success()) {
+                    return None;
+                }
+                let mut child = std::process::Command::new(&program).spawn().unwrap();
+                let got = run(child.id(), Duration::from_millis(1200), true);
+                child.kill().unwrap();
+                child.wait().unwrap();
+                got.ok().filter(|p| p.samples > 50)
+            };
+            let with = sample("-fno-omit-frame-pointer");
+            let without = sample("-fomit-frame-pointer");
+            std::fs::remove_dir_all(&dir).unwrap();
+            if let Some(p) = with {
+                let text = p.to_tree();
+                let stacks = p.stacks.as_ref().unwrap();
+                // An unhurried read of the clock may catch a function's first
+                // instruction, before its frame is made.
+                assert!(stacks.cut_percent < 5.0, "{text}");
+                let folded = p.to_folded();
+                let busiest = folded
+                    .lines()
+                    .max_by_key(|l| l.rsplit(' ').next().unwrap().parse::<u64>().unwrap())
+                    .unwrap();
+                assert!(busiest.contains(";main;busy_caller;spin "), "{busiest}\n{text}");
+                let of = |name: &str| {
+                    let lines = stacks.lines(p.samples);
+                    lines.iter().find(|l| l.text.starts_with(name)).map_or(0.0, |l| l.percent)
+                };
+                assert!((80.0..97.0).contains(&of("busy_caller")), "{text}");
+                assert!((3.0..20.0).contains(&of("idle_caller")), "{text}");
+            }
+            if let Some(p) = without {
+                let stacks = p.stacks.as_ref().unwrap();
+                assert!(stacks.cut_percent + stacks.hidden_percent > 50.0, "{}", p.to_tree());
+                assert!(p.to_tree().contains(CUT));
+            }
         }
 
         #[inline(never)]
@@ -581,7 +1070,7 @@ mod linux {
                 .name("burner".into())
                 .spawn(move || burn_for_the_profiler(until))
                 .unwrap();
-            let got = run(std::process::id(), Duration::from_millis(1000));
+            let got = run(std::process::id(), Duration::from_millis(1000), false);
             busy.join().unwrap();
             match got {
                 Err(e) => assert!(e.contains("perf"), "{e}"),
@@ -608,7 +1097,7 @@ mod linux {
                 child.wait().unwrap();
             });
             let start = Instant::now();
-            let got = run(pid, Duration::from_secs(20));
+            let got = run(pid, Duration::from_secs(20), false);
             killer.join().unwrap();
             // Where sampling is not allowed there is nothing to keep.
             if let Ok(p) = got {
@@ -619,7 +1108,7 @@ mod linux {
 
         #[test]
         fn a_process_that_is_not_there_is_said_to_be_gone() {
-            assert_eq!(run(i32::MAX as u32, DURATION).unwrap_err(), "no such process");
+            assert_eq!(run(i32::MAX as u32, DURATION, false).unwrap_err(), "no such process");
         }
     }
 }
@@ -627,6 +1116,47 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_make_a_tree_and_folded_stacks() {
+        let f = |name: &str| Function {
+            symbol: Some(name.into()),
+            module: "app".into(),
+            kernel: name == "sys",
+            percent: 0.0,
+            samples: 0,
+        };
+        let paths = vec![
+            (vec![f("main"), f("a;b"), f("hot")], 60),
+            (vec![f("main"), f("a;b")], 10),
+            (vec![f("main"), f("other"), f("sys")], 29),
+            (vec![f("main"), f("rare"), f("deep")], 1),
+        ];
+        let p = Profile {
+            name: "app".into(),
+            samples: 1000,
+            stacks: Some(Stacks { roots: grow(paths, 1000), ..Default::default() }),
+            ..Default::default()
+        };
+        assert_eq!(
+            p.to_folded(),
+            "app;main;a:b 10\napp;main;a:b;hot 60\napp;main;other;sys_[k] 29\napp;main;rare;deep 1\n"
+        );
+        let lines = p.stacks.as_ref().unwrap().lines(p.samples);
+        let drawn: Vec<_> = lines.iter().map(|l| (l.depth, l.text.as_str())).collect();
+        assert_eq!(
+            drawn,
+            [
+                (0, "main  [app]"),
+                (1, "a;b  [app]"),
+                (2, "hot  [app]"),
+                (1, "other  [app]"),
+                (1, "sys  [app]"),
+            ],
+            "what is under 1% is left out"
+        );
+        assert!((lines[1].percent, lines[1].own_percent) == (7.0, 1.0));
+    }
 
     #[test]
     fn the_report_says_what_it_could_not_see() {

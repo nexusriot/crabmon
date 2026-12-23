@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::alerts::AlertEngine;
 use crate::metrics::Snapshot;
 use crate::metrics::kmsg::EventKind;
+use crate::metrics::probe::Outcome;
 use crate::metrics::storage::ArrayState;
 use crate::metrics::units::UnitState;
 
@@ -102,6 +103,18 @@ pub enum Subject {
     Clock,
     /// An array, pool or SMART disk.
     Storage { kind: String, name: String },
+    /// A filesystem, by where it is mounted.
+    Mount(String),
+    /// A systemd timer, by its label.
+    Timer(String),
+    /// A memory module, or the CPU.
+    Hardware(String),
+    /// A network interface.
+    Link(String),
+    /// A service of `[[probe]]`.
+    Probe(String),
+    /// A command of `[[metric]]`.
+    Metric(String),
 }
 
 /// Which kernel message an event is: the kernel's own number for it, which
@@ -162,10 +175,32 @@ struct HostState {
     kernel_seq: Option<u64>,
     units: HashMap<String, (UnitState, u64)>,
     storage: HashMap<(String, String), ArrayState>,
+    /// What is wrong now, by subject and in a word. `None` until each has
+    /// been read once.
+    mounts: Troubles,
+    timers: Troubles,
+    throttling: Troubles,
+    /// Memory errors as last reported.
+    memory: HashMap<String, (u64, u64)>,
+    link_speeds: HashMap<String, u32>,
+    probes: Troubles,
+    custom: Troubles,
     clock_ok: Option<bool>,
     clock_step: Option<crate::metrics::clock::Step>,
     alert_seq: u64,
     live: Option<bool>,
+}
+
+/// Trouble that comes and goes, by the name of what has it.
+type Troubles = Option<HashMap<String, &'static str>>;
+
+/// Something wrong in a snapshot.
+struct Trouble {
+    name: String,
+    /// The kind of trouble. A change of it is news; a change of text is not.
+    what: &'static str,
+    level: Level,
+    text: String,
 }
 
 #[derive(Debug, Default)]
@@ -176,6 +211,9 @@ pub struct Timeline {
     /// Notes already on the timeline, so one written here and then seen
     /// again in the sample that carries it to the recording is listed once.
     noted: VecDeque<(String, u64, String)>,
+    /// What another host may still add to that log, and how many of its events
+    /// were left out.
+    budgets: HashMap<String, (crate::alerts::Budget, usize)>,
     /// Where events are kept across restarts, when they are.
     log: Option<crate::eventlog::EventLog>,
 }
@@ -244,10 +282,40 @@ impl Timeline {
     /// Insert in time order. A kernel backlog read at start carries times
     /// from before it, and belongs before what has been seen since.
     pub fn push(&mut self, event: Event) {
-        if let Some(log) = &self.log {
-            log.append(&event);
+        if self.log.is_some() {
+            self.keep(&event, crate::metrics::sysinfo_source::now_unix());
         }
         self.insert(event);
+    }
+
+    /// Write one to the log. The file is of a limited size and all hosts share
+    /// it, so another host that has something to say every second would push
+    /// out what is known of the rest. This host's own are always kept.
+    fn keep(&mut self, event: &Event, now: u64) {
+        const AT_ONCE: usize = 300;
+        const A_MINUTE: usize = 10;
+        let Some(log) = &self.log else { return };
+        if event.host.is_empty() {
+            return log.append(event);
+        }
+        let (budget, left_out) = self.budgets.entry(event.host.clone()).or_default();
+        if budget.take(1, now, AT_ONCE, A_MINUTE) == 0 {
+            *left_out += 1;
+            return;
+        }
+        if *left_out > 0 {
+            let text = format!("{left_out} more events were not kept");
+            *left_out = 0;
+            log.append(&Event {
+                source: Source::Host,
+                level: Level::Warn,
+                text,
+                subject: None,
+                kernel: None,
+                ..event.clone()
+            });
+        }
+        log.append(event);
     }
 
     fn insert(&mut self, event: Event) {
@@ -319,7 +387,7 @@ impl Timeline {
                 _ => at,
             };
             let level = match e.kind {
-                EventKind::Segfault => Level::Warn,
+                EventKind::Segfault | EventKind::HungTask | EventKind::LinkDown => Level::Warn,
                 _ => Level::Crit,
             };
             let about = e.pid.map(Subject::Process);
@@ -415,6 +483,101 @@ impl Timeline {
             state.storage.insert(key, a.state);
         }
 
+        if !snap.disks.is_empty() {
+            let now = snap.disks.iter().filter_map(|d| {
+                let what = if d.stale_secs.is_some() { "silent" } else { "read-only" };
+                let text = format!("{} {}", d.mount, d.trouble()?);
+                Some(Trouble { name: d.mount.clone(), what, level: Level::Crit, text })
+            });
+            let over = |name: &str| match snap.disks.iter().any(|d| d.mount == name) {
+                true => "ok",
+                false => "unmounted",
+            };
+            self.compare(host, at, Source::Storage, Subject::Mount, &mut state.mounts, now, over);
+        }
+        if let Some(late) = &snap.late_timers {
+            let now = late.iter().map(|t| Trouble {
+                name: t.label(),
+                what: "late",
+                level: Level::Warn,
+                text: format!("{} {}", t.label(), t.story()),
+            });
+            self.compare(host, at, Source::Unit, Subject::Timer, &mut state.timers, now, |_| "ok");
+        }
+        if let Some(hw) = &snap.hardware {
+            let now = hw.throttled.filter(|n| *n > 0).map(|_| Trouble {
+                name: "CPU".into(),
+                what: "throttling",
+                level: Level::Warn,
+                text: "CPU slowing down: too hot".into(),
+            });
+            let hot = &mut state.throttling;
+            self.compare(host, at, Source::Host, Subject::Hardware, hot, now.into_iter(), |_| "ok");
+            for m in &hw.memory {
+                let known = state.memory.get(&m.dimm).copied();
+                let (ce, ue) = known.unwrap_or_default();
+                // A module that corrects one an hour is said again each time
+                // the count has doubled, not every hour.
+                if m.uncorrected <= ue && (m.corrected == 0 || m.corrected < ce * 2) {
+                    continue;
+                }
+                state.memory.insert(m.dimm.clone(), (m.corrected, m.uncorrected));
+                let (level, text) = match m.uncorrected {
+                    0 => (Level::Warn, format!("{}: {} corrected", m.dimm, m.corrected)),
+                    n => (Level::Crit, format!("{}: {n} uncorrected", m.dimm)),
+                };
+                let text = format!("{text} memory errors since boot");
+                let about = Subject::Hardware(m.dimm.clone());
+                if known.is_none() && first && self.already_said(host, &about, &text) {
+                    continue;
+                }
+                let text = if known.is_none() { note(text) } else { text };
+                self.add_about(at, Source::Host, level, host, text, Some(about));
+            }
+        }
+        // Taken in only once each has an answer: before that, one an earlier
+        // session left down would be called up for not being down.
+        if !snap.probes.is_empty() && snap.probes.iter().all(|p| p.at_unix.is_some()) {
+            let now = snap.probes.iter().filter_map(|p| {
+                let (what, level) = match p.outcome {
+                    // A probe that could not be made says nothing of the
+                    // service, and is still something to put right.
+                    Outcome::Unknown => ("not checked", Level::Warn),
+                    other => (other.label(), Level::Crit),
+                };
+                let why = p.trouble().or_else(|| p.error.clone())?;
+                Some(Trouble {
+                    name: p.name.clone(),
+                    what,
+                    level,
+                    text: format!("{} {why}", p.name),
+                })
+            });
+            self.compare(host, at, Source::Host, Subject::Probe, &mut state.probes, now, |_| "up");
+        }
+        if !snap.custom.is_empty() && snap.custom.iter().all(|m| m.at_unix.is_some()) {
+            let now = snap.custom.iter().filter_map(|m| {
+                let text = format!("{} unavailable: {}", m.name, m.error.as_ref()?);
+                Some(Trouble { name: m.name.clone(), what: "failing", level: Level::Warn, text })
+            });
+            let known = &mut state.custom;
+            self.compare(host, at, Source::Host, Subject::Metric, known, now, |_| "available");
+        }
+        for n in &snap.nets {
+            // Unknown while the link is down; what matters is what it comes
+            // back as.
+            let Some(speed) = n.speed_mbps else { continue };
+            let Some(was) = state.link_speeds.insert(n.name.clone(), speed) else { continue };
+            let (level, verb) = match speed.cmp(&was) {
+                std::cmp::Ordering::Less => (Level::Warn, "slowed"),
+                std::cmp::Ordering::Greater => (Level::Ok, "sped up"),
+                std::cmp::Ordering::Equal => continue,
+            };
+            let text = format!("{} link {verb} from {was} to {speed} Mbit/s", n.name);
+            let about = Some(Subject::Link(n.name.clone()));
+            self.add_about(at, Source::Host, level, host, text, about);
+        }
+
         if let Some(clock) = &snap.clock {
             let about = Subject::Clock;
             let was = state.clock_ok.replace(clock.synchronized);
@@ -445,6 +608,67 @@ impl Timeline {
 
         state.seen = true;
         self.hosts.insert(host.to_string(), state);
+    }
+
+    /// Report what is newly wrong among `now`, and what no longer is. The
+    /// first time, what an earlier session logged stands in for `known`.
+    #[allow(clippy::too_many_arguments)]
+    fn compare(
+        &mut self,
+        host: &str,
+        at: u64,
+        source: Source,
+        subject: fn(String) -> Subject,
+        known: &mut Troubles,
+        now: impl Iterator<Item = Trouble>,
+        over_as: impl Fn(&str) -> &'static str,
+    ) {
+        let first = known.is_none();
+        let was = known.take().unwrap_or_else(|| self.left_in_trouble(host, source, subject));
+        let mut next = HashMap::new();
+        let start = if first { AT_START } else { "" };
+        for t in now {
+            // What an earlier session called it is not remembered in a word.
+            let news = was.get(&t.name).is_none_or(|w| !w.is_empty() && *w != t.what);
+            if news {
+                let about = Some(subject(t.name.clone()));
+                self.add_about(at, source, t.level, host, format!("{}{start}", t.text), about);
+            }
+            next.insert(t.name, t.what);
+        }
+        let mut over: Vec<&String> = was.keys().filter(|name| !next.contains_key(*name)).collect();
+        over.sort();
+        for name in over {
+            let about = Some(subject(name.clone()));
+            let text = format!("{name} {}{start}", over_as(name));
+            self.add_about(at, source, Level::Ok, host, text, about);
+        }
+        *known = Some(next);
+    }
+
+    /// The subjects of one kind whose last logged event was trouble.
+    fn left_in_trouble(
+        &self,
+        host: &str,
+        source: Source,
+        subject: fn(String) -> Subject,
+    ) -> HashMap<String, &'static str> {
+        let mut last: HashMap<String, Level> = HashMap::new();
+        for e in self.newest_first().filter(|e| e.host == host && e.source == source) {
+            let Some(
+                Subject::Mount(name)
+                | Subject::Timer(name)
+                | Subject::Probe(name)
+                | Subject::Metric(name),
+            ) = &e.subject
+            else {
+                continue;
+            };
+            if e.subject.as_ref() == Some(&subject(name.clone())) {
+                last.entry(name.clone()).or_insert(e.level);
+            }
+        }
+        last.into_iter().filter(|(_, l)| *l > Level::Info).map(|(name, _)| (name, "")).collect()
     }
 
     /// Units an earlier session left in trouble and that are in none now. The
@@ -592,6 +816,30 @@ mod tests {
 
     fn texts(t: &Timeline) -> Vec<String> {
         t.newest_first().map(|e| e.text.clone()).collect()
+    }
+
+    #[test]
+    fn another_host_cannot_push_everything_out_of_the_log() {
+        let path = std::env::temp_dir().join(format!("crabmon-flood-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut t = session(&path);
+        let from = |host: &str| Event {
+            at_unix: 1,
+            source: Source::Host,
+            level: Level::Warn,
+            host: host.into(),
+            text: "x".into(),
+            subject: None,
+            kernel: None,
+        };
+        (0..1000).for_each(|_| t.keep(&from("far"), 50_000));
+        (0..400).for_each(|_| t.keep(&from(""), 50_000));
+        t.keep(&from("far"), 50_060);
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(log.matches("\"host\":\"here\"").count(), 400, "this host's are all kept");
+        assert_eq!(log.matches("\"host\":\"far\"").count(), 302);
+        assert!(log.contains("700 more events were not kept"));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -894,5 +1142,120 @@ mod tests {
         t.observe("web1", &s);
         assert_eq!(texts(&t), ["note: deployed v2.3"]);
         assert_eq!(t.newest_first().next().unwrap().host, "web1");
+    }
+
+    #[test]
+    fn mounts_timers_memory_and_links_are_said_once_when_they_change() {
+        use crate::metrics::{DiskRow, NetIface, hardware, timers};
+        let mut t = Timeline::default();
+        let at = |time: u64, stale: Option<u64>, ro: bool, late: bool, ecc: u64, speed| Snapshot {
+            disks: vec![DiskRow {
+                mount: "/srv".into(),
+                total: 10,
+                stale_secs: stale,
+                turned_read_only: ro,
+                ..Default::default()
+            }],
+            late_timers: Some(match late {
+                true => vec![timers::LateTimer { name: "b.timer".into(), ..Default::default() }],
+                false => Vec::new(),
+            }),
+            hardware: Some(hardware::Hardware {
+                ecc: true,
+                memory: vec![hardware::MemoryErrors {
+                    dimm: "A1".into(),
+                    corrected: ecc,
+                    uncorrected: u64::from(ecc > 100),
+                }],
+                ..Default::default()
+            }),
+            nets: vec![NetIface { name: "eth0".into(), speed_mbps: speed, ..Default::default() }],
+            ..snap(time)
+        };
+        t.observe("", &at(1, None, false, false, 0, Some(1000)));
+        assert!(t.is_empty(), "{:?}", texts(&t));
+        t.observe("", &at(2, Some(5), false, true, 1, None));
+        t.observe("", &at(3, Some(6), false, true, 1, Some(100)));
+        t.observe("", &at(4, None, true, false, 1, Some(100)));
+        t.observe("", &at(5, None, false, false, 101, Some(1000)));
+        let said = texts(&t);
+        for (what, times) in [
+            ("/srv not responding", 1),
+            ("/srv turned read-only", 1),
+            ("/srv ok", 1),
+            ("b.timer ok", 1),
+            ("A1: 1 corrected", 1),
+            ("A1: 1 uncorrected", 1),
+            ("slowed from 1000 to 100", 1),
+            ("sped up from 100 to 1000", 1),
+        ] {
+            let n = said.iter().filter(|s| s.contains(what)).count();
+            assert_eq!(n, times, "{what}: {said:?}");
+        }
+        assert_eq!(said.len(), 9, "{said:?}");
+    }
+
+    #[test]
+    fn a_service_going_down_and_a_metric_failing_are_said_once_each() {
+        use crate::metrics::{custom::CustomMetric, probe::Probe};
+        let host = |at, outcome, error: Option<&str>, answered| Snapshot {
+            probes: vec![Probe {
+                name: "api".into(),
+                outcome,
+                at_unix: answered,
+                ..Default::default()
+            }],
+            custom: vec![CustomMetric {
+                name: "queue".into(),
+                error: error.map(str::to_string),
+                at_unix: answered,
+                ..Default::default()
+            }],
+            ..snap(at)
+        };
+        let mut t = Timeline::default();
+        t.observe("", &host(1, Outcome::Unknown, None, None));
+        t.observe("", &host(2, Outcome::Up, None, Some(2)));
+        assert!(texts(&t).is_empty(), "{:?}", texts(&t));
+        t.observe("", &host(3, Outcome::Refused, Some("exit 1"), Some(3)));
+        t.observe("", &host(4, Outcome::Refused, Some("exit 2"), Some(4)));
+        t.observe("", &host(5, Outcome::NoAnswer, None, Some(5)));
+        t.observe("", &host(6, Outcome::Up, None, Some(6)));
+        let mut said = texts(&t);
+        said.sort();
+        assert_eq!(
+            said,
+            [
+                "api connection refused",
+                "api no answer",
+                "api up",
+                "queue available",
+                "queue unavailable: exit 1"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_mount_left_broken_by_an_earlier_session_is_not_news_and_its_repair_is() {
+        use crate::metrics::DiskRow;
+        let dir = std::env::temp_dir().join(format!("crabmon-ev-mount-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.jsonl");
+        let at = |time, ro| Snapshot {
+            disks: vec![DiskRow {
+                mount: "/srv".into(),
+                turned_read_only: ro,
+                ..Default::default()
+            }],
+            ..snap(time)
+        };
+        session(&path).observe("", &at(1, true));
+        let mut t = session(&path);
+        t.observe("", &at(2, true));
+        assert_eq!(t.len(), 1, "{:?}", texts(&t));
+        let mut t = session(&path);
+        t.observe("", &at(3, false));
+        assert_eq!(texts(&t)[0], "/srv ok (at start)");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

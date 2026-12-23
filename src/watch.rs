@@ -99,6 +99,7 @@ pub fn process_rule(query: &str, for_secs: u64) -> AlertRule {
         query: query.to_string(),
         command: String::new(),
         command_clear: String::new(),
+        ..Default::default()
     }
 }
 
@@ -280,6 +281,22 @@ pub fn parse_rule(expr: &str, for_secs: u64) -> Result<AlertRule, String> {
             crate::metrics::numa::NUMA_SERIES.join(", ")
         ));
     }
+    let figures: Option<&[&str]> = match kind {
+        AlertKind::Limits => Some(&crate::metrics::limits::LIMIT_SERIES),
+        AlertKind::Loss => Some(&crate::metrics::loss::LOSS_SERIES),
+        AlertKind::Hardware => Some(&crate::metrics::hardware::HARDWARE_SERIES),
+        _ => None,
+    };
+    if let Some(known) = figures
+        && !target.is_empty()
+        && !known.contains(&target)
+    {
+        return Err(format!(
+            "unknown {} figure: {target}\nknown figures: {}",
+            kind.key_name(),
+            known.join(", ")
+        ));
+    }
     // An anomaly rule with no series, or one nobody can measure, would sit
     // quiet for ever; there is no sensible default to fall back to.
     if kind == AlertKind::Anomaly && !crate::alerts::anomaly_series_is_known(target) {
@@ -376,6 +393,7 @@ pub fn parse_rule(expr: &str, for_secs: u64) -> Result<AlertRule, String> {
         },
         command: String::new(),
         command_clear: String::new(),
+        ..Default::default()
     })
 }
 
@@ -404,6 +422,33 @@ pub fn unmeasured_mount(rule: &AlertRule, snap: &crate::metrics::Snapshot) -> Op
         AlertKind::Numa if snap.numa.is_empty() => {
             Some(("NUMA nodes are", "this machine has only one"))
         }
+        AlertKind::Limits if snap.limits.is_none() => {
+            Some(("the kernel's limits are", "it does not report them"))
+        }
+        AlertKind::Listen if snap.listeners.is_none() => {
+            Some(("listening sockets are", "[listen] is off, or ss is not installed"))
+        }
+        AlertKind::Hardware
+            if snap.hardware.as_ref().is_none_or(|h| h.readings(&rule.target).is_none()) =>
+        {
+            Some(("hardware faults are", "nothing here reports them"))
+        }
+        AlertKind::Timer if snap.late_timers.is_none() => {
+            Some(("timers are", "no systemd 249 or later, or [units] does not watch them"))
+        }
+        AlertKind::Custom => {
+            let named = |m: &crate::metrics::custom::CustomMetric| {
+                let whole = rule.target.split('/').next().unwrap_or_default();
+                rule.target.is_empty() || m.name == rule.target || m.name == whole
+            };
+            (!snap.custom.iter().any(named))
+                .then_some(("numbers of that name are", "no [[metric]] is called that"))
+        }
+        AlertKind::Probe | AlertKind::Latency | AlertKind::Cert
+            if !snap.probes.iter().any(|p| rule.target.is_empty() || p.name == rule.target) =>
+        {
+            Some(("services of that name are", "no [[probe]] is called that"))
+        }
         _ => None,
     };
     if let Some((what, why)) = unreadable {
@@ -412,8 +457,10 @@ pub fn unmeasured_mount(rule: &AlertRule, snap: &crate::metrics::Snapshot) -> Op
             rule.name
         ));
     }
-    if !matches!(rule.kind, AlertKind::Disk | AlertKind::FillIn | AlertKind::Deleted)
-        || rule.target.is_empty()
+    if !matches!(
+        rule.kind,
+        AlertKind::Disk | AlertKind::FillIn | AlertKind::Deleted | AlertKind::Mount
+    ) || rule.target.is_empty()
     {
         return None;
     }

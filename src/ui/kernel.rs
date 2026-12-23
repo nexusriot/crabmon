@@ -30,9 +30,12 @@ pub fn has_content(app: &App) -> bool {
 /// The colour a kind is drawn in. An OOM kill is not a warning.
 fn colour(app: &App, kind: EventKind) -> ratatui::style::Color {
     match kind {
-        EventKind::OomKill | EventKind::Oops => app.theme.crit,
-        EventKind::IoError => app.theme.warn,
-        EventKind::Segfault => app.theme.warn,
+        EventKind::OomKill | EventKind::Oops | EventKind::Lockup | EventKind::MachineCheck => {
+            app.theme.crit
+        }
+        EventKind::IoError | EventKind::Segfault | EventKind::HungTask | EventKind::LinkDown => {
+            app.theme.warn
+        }
     }
 }
 

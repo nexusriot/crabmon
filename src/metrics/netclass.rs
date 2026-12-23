@@ -28,6 +28,23 @@ pub fn sysfs_stat(iface: &str, counter: &str) -> Option<u64> {
         .ok()
 }
 
+/// A link's speed in Mbit/s. `None` where the driver does not know it: Wi-Fi,
+/// tunnels, loopback, and any link that is down, which reads as -1.
+///
+/// A bridge or a `veth` pair answers with a round 10000 that means nothing,
+/// so only an interface with a device behind it is asked.
+pub fn link_speed(iface: &str) -> Option<u32> {
+    if !cfg!(target_os = "linux") || iface.is_empty() || iface.contains('/') || iface.contains("..")
+    {
+        return None;
+    }
+    let dir = std::path::Path::new("/sys/class/net").join(iface);
+    if !dir.join("device").exists() && !dir.join("bonding").exists() {
+        return None;
+    }
+    std::fs::read_to_string(dir.join("speed")).ok()?.trim().parse().ok().filter(|s| *s > 0)
+}
+
 pub fn default_prefixes() -> Vec<String> {
     DEFAULT_VIRTUAL_PREFIXES.iter().map(|s| s.to_string()).collect()
 }

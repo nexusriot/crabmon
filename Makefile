@@ -25,7 +25,7 @@ ARGS ?=
 .DEFAULT_GOAL := help
 
 .PHONY: help build release bin run test test-unit e2e e2e-local check fmt fmt-check \
-        lint ci deb rpm dist install uninstall snapshot clean version \
+        lint ci cost-gate deb rpm dist install uninstall snapshot clean version \
         bin-arm64 bin-armhf bin-riscv64 bin-static deb-arm64 deb-armhf \
         deb-riscv64 deb-static rpm-arm64 rpm-armhf rpm-riscv64 rpm-static \
         bin-freebsd pkg-freebsd all
@@ -71,6 +71,9 @@ lint:
 
 ci:
 	@$(BUILD) ci
+
+cost-gate:
+	@$(BUILD) cost-gate
 
 deb:
 	@$(BUILD) deb

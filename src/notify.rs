@@ -13,7 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::alerts::HookCall;
+use crate::alerts::{HookCall, Severity};
 
 /// One destination for alert transitions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -31,6 +31,11 @@ pub struct NotifyTarget {
     pub rules: Vec<String>,
     /// Post recoveries as well as firings.
     pub cleared: bool,
+    /// Only rules of at least this severity. The default hears everything.
+    pub min_severity: Severity,
+    /// Hold messages this long and send those that arrive meanwhile as one.
+    /// 0, the default, sends each at once.
+    pub group_secs: u64,
 }
 
 impl Default for NotifyTarget {
@@ -42,6 +47,8 @@ impl Default for NotifyTarget {
             token: String::new(),
             rules: Vec::new(),
             cleared: true,
+            min_severity: Severity::Info,
+            group_secs: 0,
         }
     }
 }
@@ -60,7 +67,11 @@ impl NotifyTarget {
 
     /// Whether this target wants to hear about `call`.
     pub fn wants(&self, call: &HookCall) -> bool {
-        (call.firing || self.cleared) && (self.rules.is_empty() || self.rules.contains(&call.rule))
+        // A rule's recovery has its rule's severity, so whoever was told that
+        // it fired is told that it is over.
+        call.severity >= self.min_severity
+            && (call.firing || self.cleared)
+            && (self.rules.is_empty() || self.rules.contains(&call.rule))
     }
 }
 
@@ -86,7 +97,7 @@ pub fn validate(targets: &[NotifyTarget]) -> Result<(), String> {
 }
 
 /// A string as `curl --config` quotes one.
-fn quoted(s: &str) -> String {
+pub(crate) fn quoted(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -114,7 +125,11 @@ fn header_safe(s: &str) -> String {
 /// names the host; on one machine it does not, and a page that does not say
 /// which machine has to be answered twice.
 fn headline(call: &HookCall) -> String {
-    let state = if call.firing { "FIRING" } else { "RESOLVED" };
+    let state = match (call.firing, call.reminder) {
+        (true, None) => "FIRING",
+        (true, Some(_)) => "REMINDER",
+        (false, _) => "RESOLVED",
+    };
     match call.host.is_empty() || call.message.starts_with(&format!("{}:", call.host)) {
         true => format!("[{state}] {}", call.message),
         false => format!("[{state}] {}: {}", call.host, call.message),
@@ -141,6 +156,10 @@ pub fn webhook_body(call: &HookCall) -> String {
         let key = name.trim_start_matches("CRABMON_").to_ascii_lowercase();
         let value = match key.as_str() {
             "at" => value
+                .parse::<u64>()
+                .map(|n| serde_json::Value::Number(n.into()))
+                .unwrap_or(serde_json::Value::String(value)),
+            "reminder" if !value.is_empty() => value
                 .parse::<u64>()
                 .map(|n| serde_json::Value::Number(n.into()))
                 .unwrap_or(serde_json::Value::String(value)),
@@ -174,7 +193,7 @@ pub fn curl_config(target: &NotifyTarget, call: &HookCall) -> String {
                 if call.host.is_empty() { String::new() } else { format!(" on {}", call.host) };
             let state = if call.firing { "firing" } else { "cleared" };
             headers.push(format!("Title: crabmon: {} {state}{host}", call.rule));
-            headers.push(format!("Priority: {}", if call.firing { "high" } else { "default" }));
+            headers.push(format!("Priority: {}", ntfy_priority(call)));
             headers.push(format!(
                 "Tags: {}",
                 if call.firing { "warning" } else { "white_check_mark" }
@@ -189,6 +208,57 @@ pub fn curl_config(target: &NotifyTarget, call: &HookCall) -> String {
             webhook_body(call)
         }
     };
+    request(target, headers, body)
+}
+
+fn ntfy_priority(call: &HookCall) -> &'static str {
+    match (call.firing, call.severity) {
+        (true, Severity::Critical) => "urgent",
+        (true, Severity::Warning) => "high",
+        _ => "default",
+    }
+}
+
+/// The `curl --config` text that posts several transitions as one message.
+fn grouped_config(target: &NotifyTarget, calls: &[HookCall]) -> String {
+    let count = |firing: bool| calls.iter().filter(|c| c.firing == firing).count();
+    let title = match (count(true), count(false)) {
+        (f, 0) => format!("{f} alerts firing"),
+        (0, r) => format!("{r} alerts resolved"),
+        (f, r) => format!("{f} alerts firing, {r} resolved"),
+    };
+    let lines: Vec<String> = calls.iter().map(group_line).collect();
+    let text = format!("{title}\n{}", lines.join("\n"));
+    let json = "Content-Type: application/json".to_string();
+    let (headers, body) = match target.kind.as_str() {
+        "slack" => (vec![json], serde_json::json!({ "text": text }).to_string()),
+        "discord" => (vec![json], serde_json::json!({ "content": text }).to_string()),
+        "ntfy" => {
+            let loudest = calls.iter().max_by_key(|c| (c.firing, c.severity));
+            let tag = if count(true) > 0 { "warning" } else { "white_check_mark" };
+            let headers = vec![
+                format!("Title: crabmon: {title}"),
+                format!("Priority: {}", loudest.map_or("default", ntfy_priority)),
+                format!("Tags: {tag}"),
+            ];
+            (headers, lines.join("\n"))
+        }
+        _ => {
+            let each: Vec<serde_json::Value> =
+                calls.iter().filter_map(|c| serde_json::from_str(&webhook_body(c)).ok()).collect();
+            let body = serde_json::json!({ "state": "group", "message": title, "alerts": each });
+            (vec![json], body.to_string())
+        }
+    };
+    request(target, headers, body)
+}
+
+/// One alert's line in a grouped message.
+fn group_line(call: &HookCall) -> String {
+    crate::format::truncate_fit(&headline(call), 400)
+}
+
+fn request(target: &NotifyTarget, mut headers: Vec<String>, body: String) -> String {
     if !target.token.is_empty() {
         headers.push(format!("Authorization: Bearer {}", target.token));
     }
@@ -204,17 +274,43 @@ pub fn curl_config(target: &NotifyTarget, call: &HookCall) -> String {
     out
 }
 
-/// Post every transition each target wants. Returns notes for anything that
-/// could not be started; a failed delivery is reported when it is reaped.
-pub fn send(targets: &[NotifyTarget], calls: &[HookCall]) -> Vec<String> {
-    let mut notes = Vec::new();
-    for target in targets {
-        for call in calls.iter().filter(|c| target.wants(c)) {
-            let label = format!("notify {}", target.label());
-            notes.extend(crate::supervisor::spawn_curl(&label, curl_config(target, call)));
+/// What fits in one message: Discord refuses more than 2000 characters, and
+/// nobody reads further than this anyway.
+const GROUP_CHARS: usize = 1800;
+
+/// Split what has to be said into messages, none of it left out.
+fn messages(calls: &[HookCall]) -> Vec<&[HookCall]> {
+    let mut out = Vec::new();
+    let (mut from, mut size) = (0, 0);
+    for (i, call) in calls.iter().enumerate() {
+        let line = group_line(call).chars().count() + 1;
+        if i > from && size + line > GROUP_CHARS {
+            out.push(&calls[from..i]);
+            (from, size) = (i, 0);
         }
+        size += line;
     }
-    notes
+    if from < calls.len() {
+        out.push(&calls[from..]);
+    }
+    out
+}
+
+/// Post `calls` to `target`: one as it always was, several as one message.
+/// Returns notes for anything that could not be started; a failed delivery
+/// is reported when it is reaped.
+pub fn post(target: &NotifyTarget, calls: &[HookCall]) -> Vec<String> {
+    let label = format!("notify {}", target.label());
+    messages(calls)
+        .into_iter()
+        .flat_map(|part| {
+            let config = match part {
+                [one] => curl_config(target, one),
+                many => grouped_config(target, many),
+            };
+            crate::supervisor::spawn_curl(&label, config)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -224,7 +320,6 @@ mod tests {
 
     fn call(firing: bool) -> HookCall {
         HookCall {
-            command: String::new(),
             rule: "cpu-saturated".into(),
             kind: AlertKind::Cpu,
             value: 93.5,
@@ -233,9 +328,7 @@ mod tests {
             message: "cpu-saturated 93.5% ≥ 90%".into(),
             at_unix: 1_700_000_000,
             host: "web-1".into(),
-            dump: String::new(),
-            summary: String::new(),
-            detail: String::new(),
+            ..Default::default()
         }
     }
 
@@ -255,6 +348,48 @@ mod tests {
         assert!(t.wants(&call(true)) && !t.wants(&call(false)));
         t.rules = vec!["disk-full".into()];
         assert!(!t.wants(&call(true)));
+    }
+
+    #[test]
+    fn a_critical_only_target_hears_no_warnings_but_every_recovery_of_its_own() {
+        let t = NotifyTarget { min_severity: Severity::Critical, ..target("slack") };
+        assert!(!t.wants(&call(true)) && !t.wants(&call(false)));
+        let critical = |f| HookCall { severity: Severity::Critical, ..call(f) };
+        assert!(t.wants(&critical(true)) && t.wants(&critical(false)));
+    }
+
+    #[test]
+    fn ten_alerts_in_one_group_are_one_message_that_lists_them_all() {
+        let calls: Vec<HookCall> = (0..10)
+            .map(|i| HookCall { message: format!("rule-{i} 9 ≥ 1"), ..call(i != 3) })
+            .collect();
+        assert_eq!(messages(&calls).len(), 1);
+        for kind in KINDS {
+            let cfg = grouped_config(&target(kind), &calls);
+            for i in 0..10 {
+                assert!(cfg.contains(&format!("rule-{i} ")), "{kind} left out {i}: {cfg}");
+            }
+            assert!(cfg.contains("9 alerts firing, 1 resolved"), "{kind}: {cfg}");
+            assert_eq!(cfg.lines().filter(|l| l.starts_with("data-binary")).count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_group_too_long_for_one_message_is_split_and_not_cut() {
+        let calls: Vec<HookCall> = (0..60)
+            .map(|i| HookCall { message: format!("{i} {}", "x".repeat(90)), ..call(true) })
+            .collect();
+        let parts = messages(&calls);
+        assert!(parts.len() > 1);
+        assert_eq!(parts.iter().map(|p| p.len()).sum::<usize>(), 60);
+    }
+
+    #[test]
+    fn a_reminder_says_that_it_is_one() {
+        let again = HookCall { reminder: Some(3600), ..call(true) };
+        assert!(curl_config(&target("slack"), &again).contains("[REMINDER] web-1"));
+        let body: serde_json::Value = serde_json::from_str(&webhook_body(&again)).unwrap();
+        assert_eq!((&body["reminder"], &body["state"]), (&3600.into(), &"firing".into()));
     }
 
     #[test]

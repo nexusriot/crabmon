@@ -376,6 +376,7 @@ fn alerts_fire_once_their_hold_time_elapses() {
         target: "/boot".into(),
         command: String::new(),
         command_clear: String::new(),
+        ..Default::default()
     }];
     let mut a = crabmon::App::new(cfg, Box::new(FakeSource::single(snapshot())));
     a.tick();
@@ -1193,6 +1194,75 @@ fn descriptors_can_be_filtered_on_like_any_other_column() {
 
 /// An `App` over several hosts, each a fixture with a recognisable hostname
 /// and CPU.
+fn fed_fleet(cfg: crabmon::Config) -> (crabmon::App, Vec<crabmon::link::Demand>) {
+    let demands: Vec<crabmon::link::Demand> = (0..3).map(|_| Default::default()).collect();
+    let sources = demands.iter().enumerate().map(|(i, d)| {
+        let source: Box<dyn crabmon::metrics::MetricSource> =
+            Box::new(common::Fed(snapshot(), d.clone()));
+        (format!("db-{i}"), source)
+    });
+    let fleet = crabmon::fleet::FleetSource::new(sources.collect());
+    let mut a = crabmon::App::new(cfg, Box::new(fleet));
+    a.cfg.layout = crabmon::ui::Layout::Fleet;
+    a.tick();
+    a.tick();
+    (a, demands)
+}
+
+#[test]
+fn a_host_sends_its_processes_once_it_is_opened_and_not_before() {
+    let (mut a, _) = fed_fleet(common::config());
+    let sent = |a: &crabmon::App| -> Vec<usize> {
+        a.fleet().iter().map(|h| h.snapshot.procs.len()).collect()
+    };
+    let all = snapshot().procs.len();
+    assert_eq!(sent(&a), [all, 0, 0]);
+    let count = snapshot().processes().count();
+    assert!(a.fleet().iter().all(|h| h.snapshot.process_count() == count), "the count is known");
+    a.set_fleet_page(10, 3);
+    a.on_key(code(KeyCode::Down));
+    a.on_key(code(KeyCode::Enter));
+    a.tick();
+    assert_eq!(a.snap.procs.len(), all, "there by the next refresh");
+    assert_eq!(sent(&a), [0, all, 0]);
+}
+
+#[test]
+fn a_rule_about_processes_is_measured_on_every_host() {
+    let mut cfg = common::config();
+    cfg.alerts = vec![crabmon::watch::parse_rule("proc:nosuchthing<1", 0).unwrap()];
+    let (a, _) = fed_fleet(cfg);
+    let all = snapshot().procs.len();
+    assert!(a.fleet().iter().all(|h| h.snapshot.procs.len() == all));
+}
+
+#[test]
+fn a_search_asks_every_host_and_only_while_it_is_open() {
+    use crabmon::link::Want;
+    let (mut a, demands) = fed_fleet(common::config());
+    let wants = || demands.iter().map(|d| d.want()).collect::<Vec<_>>();
+    a.on_key(key('/'));
+    for c in "name:sshd".chars() {
+        a.on_key(key(c));
+    }
+    assert_eq!(wants(), [Want::Full, Want::Summary, Want::Summary], "not at each letter");
+    a.on_key(code(KeyCode::Enter));
+    let query = Want::Search { query: "name:sshd".into() };
+    assert_eq!(wants(), [Want::Full, query.clone(), query]);
+    let found = a.fleet_found().unwrap();
+    assert_eq!((found.hits.len(), found.silent.len()), (1, 2), "two are yet to answer");
+    a.tick();
+    let found = a.fleet_found().unwrap();
+    assert_eq!((found.hits.len(), found.silent.len()), (3, 0));
+    // Down to the last host's, and to it.
+    a.on_key(code(KeyCode::Down));
+    a.on_key(code(KeyCode::Down));
+    a.on_key(code(KeyCode::Enter));
+    assert_eq!(a.fleet_target().as_deref(), Some("db-2"));
+    assert_eq!(a.selected_row().map(|p| p.name.clone()).as_deref(), Some("sshd"));
+    assert_eq!(wants(), [Want::Summary, Want::Summary, Want::Full]);
+}
+
 fn fleet_app(hosts: &[(&str, f32)]) -> crabmon::App {
     fleet_app_with(common::config(), hosts)
 }
@@ -1565,6 +1635,7 @@ fn a_replay_jumps_between_markers_and_seeks_by_time() {
 
     let marker = |position, kind, label: &str| Marker { position, kind, label: label.into() };
     a.set_replay_timeline(Timeline {
+        gaps: Vec::new(),
         at_unix: (0..20).map(|n| 1_000 + n * 10).collect(),
         markers: vec![
             marker(5, MarkerKind::Alert, "hot"),
@@ -2543,4 +2614,71 @@ fn a_note_in_the_first_frame_is_on_the_timeline() {
     assert_eq!(notes(&a), 1, "a replay that starts on a note shows it");
     a.tick();
     assert_eq!(notes(&a), 1, "and once, though the next frame carries it too");
+}
+
+#[test]
+fn gpu_use_can_be_filtered_and_sorted() {
+    let mut snap = snapshot();
+    let set = |snap: &mut crabmon::Snapshot, pid, gpu, mem| {
+        let p = snap.procs.iter_mut().find(|p| p.pid == pid).unwrap();
+        (p.gpu, p.gpu_mem) = (gpu, mem);
+    };
+    set(&mut snap, 200, Some(64.0), Some(1 << 20));
+    set(&mut snap, 300, Some(0.0), Some(2 << 30));
+    let mut a = crabmon::App::new(common::config(), Box::new(FakeSource::single(snap)));
+    let pids = |a: &crabmon::App| a.rows().iter().map(|r| r.pid).collect::<Vec<_>>();
+    for (query, found) in [("gpu>50", 200), ("gpumem>1G", 300), ("gpu<1", 300)] {
+        a.on_key(key('/'));
+        type_keys(&mut a, query);
+        assert_eq!(pids(&a), [found], "{query}: unmeasured never matches");
+        a.on_key(code(KeyCode::Esc));
+    }
+    a.cfg.sort_desc = true;
+    a.cfg.sort_by = SortBy::Gpu;
+    a.rebuild_view();
+    assert_eq!(pids(&a)[..2], [200, 300], "idle sorts above unknown");
+    a.cfg.sort_by = SortBy::GpuMem;
+    a.rebuild_view();
+    assert_eq!(pids(&a)[0], 300);
+}
+
+/// A source with timings to give, as the live one has.
+struct Timed(FakeSource, std::sync::Arc<crabmon::health::Timings>);
+
+impl crabmon::MetricSource for Timed {
+    fn snapshot(&mut self, dt: std::time::Duration) -> crabmon::Snapshot {
+        if self.1.is_watched() {
+            let ms = std::time::Duration::from_millis;
+            self.1.add([("processes", ms(9)), (crabmon::health::TOTAL, ms(10))]);
+        }
+        self.0.snapshot(dt)
+    }
+
+    fn timings(&self) -> Option<std::sync::Arc<crabmon::health::Timings>> {
+        Some(self.1.clone())
+    }
+}
+
+#[test]
+fn sampling_is_timed_only_while_the_cost_popup_is_open() {
+    let timings = std::sync::Arc::new(crabmon::health::Timings::default());
+    let source = Timed(FakeSource::single(snapshot()), timings.clone());
+    let mut a = crabmon::App::new(common::config(), Box::new(source));
+    let before = a.cfg.clone();
+    a.tick();
+    assert!(!timings.is_watched());
+    a.on_key(key('D'));
+    assert_eq!(a.mode, Mode::Cost);
+    a.tick();
+    assert_eq!(timings.spent().samples, 1);
+    assert_eq!(a.popup_lines(), 2, "the part, and what lies between");
+    a.on_key(code(KeyCode::Esc));
+    a.tick();
+    assert!(!timings.is_watched() && timings.spent().samples == 0);
+    assert_eq!(a.cfg, before, "looking changes no setting");
+
+    // A recording, or another host: there is nothing here to time.
+    let mut a = crabmon::App::new(common::config(), Box::new(FakeSource::single(snapshot())));
+    a.on_key(key('D'));
+    assert_eq!(a.mode, Mode::Normal);
 }

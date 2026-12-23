@@ -8,7 +8,7 @@
 use serde::Serialize;
 
 use crate::format::{compact_bytes, human_duration};
-use crate::metrics::{ProcRow, Snapshot};
+use crate::metrics::{MetricSource as _, ProcRow, Snapshot};
 
 /// A process present in both snapshots, with how it moved.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -379,11 +379,19 @@ pub fn load_ends(path: &std::path::Path) -> Result<(Snapshot, Snapshot), String>
 
 /// The third value counts frames skipped for exceeding the input budget.
 pub fn load_ends_with_limit(
-    path: &std::path::Path,
+    recording: impl Into<crate::segments::Recording>,
     limit: usize,
 ) -> Result<(Snapshot, Snapshot, usize), String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    crate::record::read_ends(file, limit).map_err(|e| format!("{}: {e}", path.display()))
+    let mut rec = recording.into();
+    if rec.is_whole_file() {
+        let named = |e: String| format!("{}: {e}", rec.path.display());
+        let file = std::fs::File::open(&rec.path).map_err(|e| named(e.to_string()))?;
+        return crate::record::read_ends(file, limit).map_err(named);
+    }
+    let mut source = crate::record::ReplaySource::open_recording(&mut rec, limit)?;
+    let first = source.peek().unwrap_or_default();
+    source.seek(source.len());
+    Ok((first, source.peek().unwrap_or_default(), source.skipped_oversized))
 }
 
 #[cfg(test)]

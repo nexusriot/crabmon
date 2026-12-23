@@ -1,16 +1,17 @@
 //! Threshold alerts. A rule fires only after its condition has held for
 //! `for_secs`, which keeps a single busy frame from lighting up the status bar.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
 use crate::filter;
 use crate::metrics::Snapshot;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AlertKind {
+    #[default]
     Cpu,
     /// Memory in use, in percent. `target` narrows it to memory no process
     /// is charged with: `slab` (kernel objects that cannot be reclaimed),
@@ -171,12 +172,52 @@ pub enum AlertKind {
     /// be allocated on another node), and `mem.1` names node 1. Quiet on a
     /// machine with one node.
     Numa,
+    /// How many mounts have stopped working: turned read-only, or no longer
+    /// answering. `target` is a mount point; empty is all of them.
+    ///
+    /// Neither shows in how full a filesystem is, which goes on looking
+    /// normal while every write to it fails.
+    Mount,
+    /// Percent of a kernel-wide ceiling in use. `target` is `files`, `pids`
+    /// or `threads`; empty is whichever is nearest its limit.
+    Limits,
+    /// Percent of a listener's accept queue in use (`[listen]`). `target` is
+    /// a port or a program; empty is the fullest. At 100 the kernel drops new
+    /// connections.
+    Listen,
+    /// Packets lost outside TCP, per second. `target` is `udp` (datagrams
+    /// that found their socket's buffer full) or `softnet` (dropped before
+    /// any protocol saw them); empty is both.
+    Loss,
+    /// Percent of a container or unit's limit on processes and threads in
+    /// use. `target` names one, as for `cgroup`; empty is the worst.
+    PidLimit,
+    /// What the hardware reports against itself. `target` is `ecc`
+    /// (corrected memory errors), `uncorrected`, `throttle` (times a CPU
+    /// slowed down for its temperature in the last minute) or `fan` (fans
+    /// that have stopped); empty adds them all up.
+    Hardware,
+    /// systemd timers that are late: past their next run by more than
+    /// `[units] timer_grace_secs`. `target` names one; empty counts them.
+    Timer,
+    /// A number from a `[[metric]]` command. `target` is the metric, or
+    /// `metric/value` where the command names several; of several it is the
+    /// largest, or with `below` the smallest.
+    Custom,
+    /// Whether a `[[probe]]` finds its service up: 1 or 0, so written with
+    /// `below` and a threshold of 1. `target` names one; empty is all.
+    Probe,
+    /// How long a probed service took to answer, in milliseconds. One that
+    /// did not answer has no latency: `Probe` is the rule for that.
+    Latency,
+    /// Days left on a probed service's certificate, for use with `below`.
+    Cert,
 }
 
 /// Every kind a rule can be, so the docs can be checked against the code
 /// rather than against a hand-maintained list — the same reason `ALL_SORTS`
 /// and `ALL_GROUPINGS` exist.
-pub const ALL_ALERT_KINDS: [AlertKind; 30] = [
+pub const ALL_ALERT_KINDS: [AlertKind; 41] = [
     AlertKind::Cpu,
     AlertKind::Mem,
     AlertKind::Swap,
@@ -207,6 +248,17 @@ pub const ALL_ALERT_KINDS: [AlertKind; 30] = [
     AlertKind::Deleted,
     AlertKind::Clock,
     AlertKind::Numa,
+    AlertKind::Mount,
+    AlertKind::Limits,
+    AlertKind::Listen,
+    AlertKind::Loss,
+    AlertKind::PidLimit,
+    AlertKind::Hardware,
+    AlertKind::Timer,
+    AlertKind::Custom,
+    AlertKind::Probe,
+    AlertKind::Latency,
+    AlertKind::Cert,
 ];
 
 impl AlertKind {
@@ -243,11 +295,45 @@ impl AlertKind {
             AlertKind::Deleted => "deleted",
             AlertKind::Clock => "clock",
             AlertKind::Numa => "numa",
+            AlertKind::Mount => "mount",
+            AlertKind::Limits => "limits",
+            AlertKind::Listen => "listen",
+            AlertKind::Loss => "loss",
+            AlertKind::PidLimit => "pidlimit",
+            AlertKind::Hardware => "hardware",
+            AlertKind::Timer => "timer",
+            AlertKind::Custom => "custom",
+            AlertKind::Probe => "probe",
+            AlertKind::Latency => "latency",
+            AlertKind::Cert => "cert",
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// How much a rule matters, which decides who hears about it (`min_severity`
+/// in `[[notify]]`) and how loudly the interface shows it.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Info,
+    #[default]
+    Warning,
+    Critical,
+}
+
+impl Severity {
+    pub fn key_name(self) -> &'static str {
+        match self {
+            Severity::Info => "info",
+            Severity::Warning => "warning",
+            Severity::Critical => "critical",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AlertRule {
     pub name: String,
     pub kind: AlertKind,
@@ -287,6 +373,17 @@ pub struct AlertRule {
     /// other kind.
     #[serde(default)]
     pub query: String,
+    /// Watch each mount, container, unit, sensor, interface or process on its
+    /// own, with a state and a page of its own, instead of only the worst.
+    #[serde(default)]
+    pub each: bool,
+    /// `info`, `warning` (the default) or `critical`.
+    #[serde(default)]
+    pub severity: Severity,
+    /// Say it again this often while it keeps firing. 0, the default, says it
+    /// once.
+    #[serde(default)]
+    pub repeat_secs: u64,
     /// Shell command run once when the alert becomes active.
     #[serde(default)]
     pub command: String,
@@ -294,6 +391,18 @@ pub struct AlertRule {
     /// pages someone, and never says it is over.
     #[serde(default)]
     pub command_clear: String,
+}
+
+impl AlertRule {
+    /// Whether it is measured from the process list, so that a host sending a
+    /// summary would leave it with nothing to read.
+    pub fn reads_processes(&self) -> bool {
+        match self.kind {
+            AlertKind::Proc | AlertKind::Fd => true,
+            AlertKind::Trend => !self.query.is_empty(),
+            _ => false,
+        }
+    }
 }
 
 /// A hook the engine wants run, and everything it should be told about why.
@@ -304,7 +413,7 @@ pub struct AlertRule {
 /// say what the measurement was or find the recording written beside it. The
 /// command is still exactly what the config says; the context is handed over
 /// in the child's environment, so one `page-oncall` script serves every rule.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct HookCall {
     /// The command line from `command` or `command_clear`, unchanged.
     pub command: String,
@@ -330,6 +439,12 @@ pub struct HookCall {
     /// Evidence the rule itself can give: for a `unit` rule, the last lines
     /// of the failing unit's journal. Empty for every other kind.
     pub detail: String,
+    pub severity: Severity,
+    /// Which mount, container or process an `each` rule is about. Empty for
+    /// every other rule.
+    pub subject: String,
+    /// For a reminder, how many seconds it has been firing.
+    pub reminder: Option<u64>,
 }
 
 /// OOM kills in a group crabmon has no cgroup for any more.
@@ -374,7 +489,7 @@ fn oom_kills_after_the_cgroup_is_gone(snap: &Snapshot, name: &str, window: u64) 
 /// Every one is always set, empty where it does not apply, so a hook written
 /// with `set -u` does not have to guess which of them exist. All are plain
 /// strings: a shell should not have to parse anything to use them.
-pub const HOOK_VARS: [&str; 11] = [
+pub const HOOK_VARS: [&str; 14] = [
     "CRABMON_RULE",
     "CRABMON_KIND",
     "CRABMON_STATE",
@@ -386,25 +501,20 @@ pub const HOOK_VARS: [&str; 11] = [
     "CRABMON_DUMP",
     "CRABMON_SUMMARY",
     "CRABMON_DETAIL",
+    "CRABMON_SEVERITY",
+    "CRABMON_SUBJECT",
+    "CRABMON_REMINDER",
 ];
 
 impl HookCall {
     /// A bare command with no context, for callers that have none to give.
     pub fn bare(command: &str) -> HookCall {
-        HookCall {
-            command: command.to_string(),
-            rule: String::new(),
-            kind: AlertKind::Cpu,
-            value: 0.0,
-            threshold: 0.0,
-            firing: true,
-            message: String::new(),
-            at_unix: 0,
-            host: String::new(),
-            dump: String::new(),
-            summary: String::new(),
-            detail: String::new(),
-        }
+        HookCall { command: command.to_string(), firing: true, ..Default::default() }
+    }
+
+    /// The rule and, for an `each` rule, which of its subjects.
+    pub fn key(&self) -> String {
+        alert_key(&self.rule, &self.subject)
     }
 
     /// `(name, value)` pairs for the child's environment, in `HOOK_VARS` order.
@@ -421,6 +531,9 @@ impl HookCall {
             ("CRABMON_DUMP", self.dump.clone()),
             ("CRABMON_SUMMARY", self.summary.clone()),
             ("CRABMON_DETAIL", self.detail.clone()),
+            ("CRABMON_SEVERITY", self.severity.key_name().to_string()),
+            ("CRABMON_SUBJECT", self.subject.clone()),
+            ("CRABMON_REMINDER", self.reminder.map(|s| s.to_string()).unwrap_or_default()),
         ]
     }
 }
@@ -438,8 +551,14 @@ pub fn hook_number(value: f64) -> String {
     }
 }
 
+/// `disk-full:/var`: how one subject of an `each` rule is named in a silence,
+/// a note and a dump. A rule without one is just its name.
+pub fn alert_key(rule: &str, subject: &str) -> String {
+    if subject.is_empty() { rule.to_string() } else { format!("{rule}:{subject}") }
+}
+
 /// A rule that is currently over threshold and past its hold time.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ActiveAlert {
     pub name: String,
     pub message: String,
@@ -448,6 +567,15 @@ pub struct ActiveAlert {
     /// Why it pages nobody right now — `silenced until 14:05 UTC`, or a
     /// maintenance window — when it does not.
     pub silenced: Option<String>,
+    pub severity: Severity,
+    /// See `HookCall::subject`.
+    pub subject: String,
+}
+
+impl ActiveAlert {
+    pub fn key(&self) -> String {
+        alert_key(&self.name, &self.subject)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -463,6 +591,66 @@ struct Tracked {
     /// time a failed unit is reset it has left the snapshot, and "recovered"
     /// on its own does not say what did.
     subject: String,
+    /// Wall-clock time it fired and was last told to anybody. These outlive a
+    /// restart, which a monotonic clock does not.
+    fired_unix: u64,
+    told_unix: u64,
+    last_value: f64,
+}
+
+impl Tracked {
+    /// Whether there is anything here worth keeping.
+    fn is_idle(&self) -> bool {
+        self.over_since.is_none() && !self.fired && !self.announced
+    }
+}
+
+/// One alert that has fired, as it is kept across a restart.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedAlert {
+    /// `AlertRule::fingerprint`: an edited rule is a new rule.
+    pub rule: String,
+    /// For a person reading the file; matching is by `rule`.
+    pub name: String,
+    pub subject: String,
+    pub fired: bool,
+    pub announced: bool,
+    pub about: String,
+    pub fired_unix: u64,
+    pub told_unix: u64,
+}
+
+/// Something allowed in a burst, and then only so often. What another host
+/// sends decides how much there is to say and to run, and it can change every
+/// name in it with each frame.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Budget {
+    /// How many are used up, and when that was so.
+    used: f64,
+    at: u64,
+}
+
+impl Budget {
+    /// How many of `n` are allowed at `now` seconds, of `burst` at once and
+    /// `a_minute` in the long run.
+    pub(crate) fn take(&mut self, n: usize, now: u64, burst: usize, a_minute: usize) -> usize {
+        let back = now.saturating_sub(self.at) as f64 * a_minute as f64 / 60.0;
+        self.used = (self.used - back).max(0.0);
+        self.at = now;
+        let allowed = n.min((burst as f64 - self.used).max(0.0) as usize);
+        self.used += allowed as f64;
+        allowed
+    }
+}
+
+/// What evaluating produced, gathered while the rule state is borrowed.
+#[derive(Default)]
+struct Outcome {
+    active: Vec<ActiveAlert>,
+    events: Vec<AlertEvent>,
+    calls: Vec<HookCall>,
+    fired: Vec<String>,
 }
 
 /// A rule crossing into or out of its alarm state.
@@ -507,7 +695,21 @@ pub struct AlertEngine {
     /// over a threshold and one under it, now that `below` exists — shared a
     /// `fired` flag, so each cleared the other's every refresh and the hook
     /// command re-spawned on every single sample.
-    state: Vec<Tracked>,
+    ///
+    /// Each rule's state is by subject: one entry, under the empty name, for
+    /// an ordinary rule, and one for each mount or process that is over its
+    /// threshold for an `each` rule.
+    state: Vec<BTreeMap<String, Tracked>>,
+    /// `AlertRule::fingerprint` of each rule, made unique for a rule written
+    /// twice.
+    prints: Vec<String>,
+    /// `each` rules with more subjects in trouble than are kept apart.
+    capped: Vec<bool>,
+    /// Per `each` rule, what its messages and hooks are held to, and whether
+    /// that has been said.
+    budgets: Vec<(Budget, bool)>,
+    /// Something happened that nobody would otherwise be told about.
+    pending_notes: Vec<String>,
     /// `proc` rules' queries, parsed once. Re-parsing a regex per rule per
     /// refresh is not free, and a query that fails to parse must be inert
     /// rather than an error on every frame.
@@ -543,7 +745,7 @@ impl AlertEngine {
     /// Missing observations cannot establish a continuous hold. Already
     /// firing rules retain their state until a real recovery is observed.
     pub fn interrupt(&mut self) {
-        for state in &mut self.state {
+        for state in self.state.iter_mut().flat_map(|s| s.values_mut()) {
             if !state.fired {
                 state.over_since = None;
             }
@@ -551,7 +753,15 @@ impl AlertEngine {
     }
 
     pub fn new(rules: Vec<AlertRule>) -> Self {
-        let state = vec![Tracked::default(); rules.len()];
+        let state = vec![BTreeMap::new(); rules.len()];
+        let mut prints: Vec<String> = Vec::with_capacity(rules.len());
+        for rule in &rules {
+            let print = rule.fingerprint();
+            let twins = prints.iter().filter(|p| p.split('+').next() == Some(&print)).count();
+            prints.push(if twins == 0 { print } else { format!("{print}+{twins}") });
+        }
+        let capped = vec![false; rules.len()];
+        let budgets = vec![Default::default(); rules.len()];
         let queries = rules
             .iter()
             // `trend` rules carry a query for the same reason `proc` rules
@@ -567,6 +777,10 @@ impl AlertEngine {
         Self {
             rules,
             state,
+            prints,
+            capped,
+            budgets,
+            pending_notes: Vec::new(),
             queries,
             pending_commands: Vec::new(),
             pending_notices: Vec::new(),
@@ -582,212 +796,464 @@ impl AlertEngine {
     /// Evaluate every rule against `snap`. `now_secs` is a monotonic clock,
     /// injected so the hold-time logic is testable.
     pub fn evaluate(&mut self, snap: &Snapshot, now_secs: u64) -> Vec<ActiveAlert> {
-        let mut active = Vec::new();
-        let at_unix = snap.taken_at_unix;
-        let mut events: Vec<AlertEvent> = Vec::new();
-        // Hooks and notifications to send, gathered here and queued after
-        // the loop, which holds the rule state borrowed.
-        let mut calls: Vec<HookCall> = Vec::new();
         self.observe_trends(snap);
-        let hosts = [self.host.as_str(), snap.host.hostname.as_str()];
-        for (i, rule) in self.rules.iter().enumerate() {
+        let mut out = Outcome::default();
+        for i in 0..self.rules.len() {
+            let mut states = std::mem::take(&mut self.state[i]);
             let query = self.queries.get(i).and_then(|q| q.as_ref());
-            if cached_input(rule, snap, query) {
+            if cached_input(&self.rules[i], snap, query) {
                 // Keep the displayed alarm, but never page, resolve or advance
                 // a hold on the strength of the previous sweep.
-                if let Some(mut held) = self.state[i].last_active.clone() {
-                    held.silenced = crate::silence::covering(
-                        &self.windows,
-                        &self.muted,
-                        &rule.name,
-                        &hosts,
-                        at_unix,
-                    );
-                    active.push(held);
+                for (subject, st) in &states {
+                    if let Some(mut held) = st.last_active.clone() {
+                        held.silenced = self.silence_note_for(&held.name, subject, snap);
+                        out.active.push(held);
+                    }
                 }
-                continue;
+            } else if self.rules[i].each {
+                let before = out.calls.len();
+                self.evaluate_each(i, &mut states, snap, now_secs, &mut out);
+                self.hold_to_budget(i, now_secs, before, &mut out.calls);
+            } else if let Some(reading) = measure(&self.rules[i], snap, query, Some(&self.trends)) {
+                let st = states.entry(String::new()).or_default();
+                self.step(i, "", reading, st, snap, now_secs, &mut out);
             }
-            let Some((value, unit)) = measure(
-                rule,
-                snap,
-                self.queries.get(i).and_then(|q| q.as_ref()),
-                Some(&self.trends),
-            ) else {
-                continue;
-            };
-            let silenced =
-                crate::silence::covering(&self.windows, &self.muted, &rule.name, &hosts, at_unix);
-            let st = &mut self.state[i];
-            // `below` inverts the comparison, so one code path covers "too
-            // much CPU" and "fewer than one nginx". Strict, so that the
-            // obvious `threshold = 1` on a `proc` rule means "none left"
-            // rather than firing while the one process is still running.
-            let threshold = if st.fired { rule.recovery_threshold() } else { rule.threshold };
-            let over = if rule.below { value < threshold } else { value >= threshold };
-            let held = over && {
-                let since = *st.over_since.get_or_insert(now_secs);
-                st.fired || now_secs.saturating_sub(since) >= rule.for_secs
-            };
-            if !over {
-                st.over_since = None;
-            }
-            if !held {
-                st.last_active = None;
-                // Recovering is a transition worth reporting: an alert that
-                // only ever says "started" leaves you guessing when it ended.
-                if std::mem::take(&mut st.fired) {
-                    events.push(AlertEvent {
-                        name: rule.name.clone(),
-                        fired: false,
-                        at_unix,
-                        value,
-                        silenced: silenced.is_some(),
-                        seq: 0,
-                        subject: st.subject.clone(),
-                    });
-                }
-                // Hooks follow what was last *announced*, not the edge just
-                // crossed: a rule that fired and recovered inside a silence
-                // was never announced and says nothing, and one announced
-                // before the silence says it recovered once the silence ends.
-                if st.announced && silenced.is_none() {
-                    st.announced = false;
-                    calls.push(HookCall {
-                        command: rule.command_clear.clone(),
-                        rule: rule.name.clone(),
-                        kind: rule.kind,
-                        value,
-                        threshold: rule.threshold,
-                        firing: false,
-                        message: format!(
-                            "{} recovered: {} {} {}{}",
-                            rule.name,
-                            quantity(value, unit),
-                            if rule.below { "≥" } else { "<" },
-                            quantity(threshold, unit),
-                            std::mem::take(&mut st.subject),
-                        ),
-                        at_unix,
-                        host: String::new(),
-                        dump: String::new(),
-                        summary: String::new(),
-                        detail: String::new(),
-                    });
-                }
-                continue;
-            }
-            let just_fired = !st.fired;
-            if just_fired {
-                st.fired = true;
-                // The evidence is kept whether or not anybody is paged.
-                self.pending_fired.push(rule.name.clone());
-                events.push(AlertEvent {
-                    name: rule.name.clone(),
-                    fired: true,
-                    at_unix,
-                    value,
-                    silenced: silenced.is_some(),
-                    seq: 0,
-                    subject: String::new(),
-                });
-            }
-            // The process that is actually growing, when the rule is about
-            // processes: "leak ≥ 200 MiB" is a fact about the machine, and
-            // "leak: postgres +412 MiB in 10m" is something to act on.
-            // ...and only when it is. An empty query parses into the filter
-            // that matches *everything*, so a rule about the machine's own
-            // memory would otherwise name whichever process happened to be
-            // growing fastest — as though that were the cause.
-            let subject = match rule.kind {
-                AlertKind::Trend if !rule.query.trim().is_empty() => proc_trend_series(rule)
-                    .zip(self.queries.get(i).and_then(|q| q.as_ref()))
-                    .and_then(|(axis, f)| {
-                        self.trends.worst_proc_growth(f, snap, rule.window(), rule.below, axis)
-                    })
-                    .map(|(_, span, name)| {
-                        format!(" ({name} over {})", crate::format::human_duration(span))
-                    })
-                    .unwrap_or_default(),
-                AlertKind::Unit => {
-                    crate::metrics::units::subject(&snap.units, &rule.target, &rule.query)
-                }
-                // Which array or disk: "disk-health 1 ≥ 1" sent to a pager
-                // left the one thing worth knowing to a second login.
-                AlertKind::Storage => {
-                    crate::metrics::storage::subject(&snap.storage, rule.target.trim())
-                }
-                _ => String::new(),
-            };
-            let st = &mut self.state[i];
-            if just_fired && matches!(rule.kind, AlertKind::Unit | AlertKind::Storage) {
-                st.subject = subject.clone();
-            }
-            if just_fired && let Some(event) = events.last_mut() {
-                event.subject = subject.clone();
-            }
-            // Built before the hook so the hook is told the same line the
-            // status bar and the `!` popup show, subject and all.
-            let mut message = format!(
-                "{} {} {} {}{subject}",
-                rule.name,
-                quantity(value, unit),
-                if rule.below { "<" } else { "≥" },
-                quantity(rule.threshold, unit),
-            );
-            let beyond_trigger =
-                if rule.below { value < rule.threshold } else { value >= rule.threshold };
-            if !beyond_trigger {
-                message = format!(
-                    "{} {} (recovery {} {}){subject}",
-                    rule.name,
-                    quantity(value, unit),
-                    if rule.below { "≥" } else { "<" },
-                    quantity(rule.recovery_threshold(), unit)
-                );
-            }
-            // Announced when it fires, or when a silence it fired inside
-            // ends with it still firing — the page the silence held back.
-            if !st.announced && silenced.is_none() {
-                st.announced = true;
-                calls.push(HookCall {
-                    command: rule.command.clone(),
-                    rule: rule.name.clone(),
-                    kind: rule.kind,
-                    value,
-                    threshold: rule.threshold,
-                    firing: true,
-                    message: message.clone(),
-                    at_unix,
-                    host: String::new(),
-                    dump: String::new(),
-                    summary: String::new(),
-                    detail: match rule.kind {
-                        AlertKind::Unit => {
-                            crate::metrics::units::detail(&snap.units, &rule.target, &rule.query)
-                        }
-                        _ => String::new(),
-                    },
-                });
-            }
-            active.push(ActiveAlert {
-                name: rule.name.clone(),
-                message,
-                value,
-                threshold: rule.threshold,
-                silenced,
-            });
-            if rule.kind == AlertKind::Fd || query.is_some() {
-                st.last_active = active.last().cloned();
-            }
+            self.state[i] = states;
         }
-        for call in calls {
+        // Worst first, which is the order anybody short of time reads in.
+        // Stable, so rules of one severity stay in the config's order.
+        out.active.sort_by_key(|a| std::cmp::Reverse(a.severity));
+        for call in out.calls {
             if !call.command.is_empty() {
                 self.pending_commands.push(call.clone());
             }
             push_notice(&mut self.pending_notices, call);
         }
-        self.record(events);
-        active
+        self.pending_fired.extend(out.fired);
+        self.record(out.events);
+        out.active
+    }
+
+    /// Enough for every subject of a rule to fire and recover at once.
+    const CALLS_AT_ONCE: usize = 2 * crate::subjects::MAX_SUBJECTS;
+    const CALLS_A_MINUTE: usize = 20;
+
+    /// Drop the calls from `before` on that are more than rule `i` may make.
+    fn hold_to_budget(&mut self, i: usize, now: u64, before: usize, calls: &mut Vec<HookCall>) {
+        let new = calls.len() - before;
+        let (budget, said) = &mut self.budgets[i];
+        let allowed = budget.take(new, now, Self::CALLS_AT_ONCE, Self::CALLS_A_MINUTE);
+        calls.truncate(before + allowed);
+        if allowed < new && !*said {
+            self.pending_notes.push(format!(
+                "{}: more to say than {} at once and {} a minute; the rest are only listed here",
+                self.rules[i].name,
+                Self::CALLS_AT_ONCE,
+                Self::CALLS_A_MINUTE
+            ));
+        }
+        if new > 0 {
+            *said = allowed < new;
+        }
+    }
+
+    /// One pass of an `each` rule: every subject on its own, then those that
+    /// were in trouble and are no longer there at all.
+    fn evaluate_each(
+        &mut self,
+        i: usize,
+        states: &mut BTreeMap<String, Tracked>,
+        snap: &Snapshot,
+        now_secs: u64,
+        out: &mut Outcome,
+    ) {
+        let rule = &self.rules[i];
+        let query = self.queries.get(i).and_then(|q| q.as_ref());
+        let measured = crate::subjects::measure(rule, snap, query, &self.trends);
+        let Some((readings, unit)) = measured else {
+            // Not read, so nothing is known to have changed.
+            for (subject, st) in states.iter() {
+                if let Some(mut held) = st.last_active.clone() {
+                    held.silenced = self.silence_note_for(&held.name, subject, snap);
+                    out.active.push(held);
+                }
+            }
+            return;
+        };
+        let mut left_out = 0;
+        for r in &readings {
+            let Some(value) = r.value else {
+                if let Some(mut held) = states.get(&r.subject).and_then(|s| s.last_active.clone()) {
+                    held.silenced = self.silence_note_for(&held.name, &r.subject, snap);
+                    out.active.push(held);
+                }
+                continue;
+            };
+            if !states.contains_key(&r.subject) {
+                // Nothing is kept for a subject that is fine, which is what
+                // keeps a rule about processes small.
+                let over =
+                    if rule.below { value < rule.threshold } else { value >= rule.threshold };
+                if !over {
+                    continue;
+                }
+                if states.len() >= crate::subjects::MAX_SUBJECTS {
+                    left_out += 1;
+                    continue;
+                }
+            }
+            let st = states.entry(r.subject.clone()).or_default();
+            self.step(i, &r.subject, (value, unit), st, snap, now_secs, out);
+        }
+        for (subject, st) in states.iter_mut() {
+            if readings.iter().any(|r| r.subject == *subject) {
+                continue;
+            }
+            match crate::subjects::absence_is_recovery(rule.kind) {
+                true => self.step(i, subject, (0.0, unit), st, snap, now_secs, out),
+                false => self.gone(i, subject, st, snap, out),
+            }
+        }
+        states.retain(|_, st| !st.is_idle());
+        if left_out > 0 && !self.capped[i] {
+            self.pending_notes.push(format!(
+                "{}: {left_out} more over the threshold than the {} watched separately",
+                rule.name,
+                crate::subjects::MAX_SUBJECTS
+            ));
+        }
+        self.capped[i] = left_out > 0;
+    }
+
+    /// A subject that was in trouble and no longer exists: an unmounted disk,
+    /// a stopped container. It is resolved, and said to be gone rather than
+    /// better.
+    fn gone(&self, i: usize, subject: &str, st: &mut Tracked, snap: &Snapshot, out: &mut Outcome) {
+        let rule = &self.rules[i];
+        let silenced = self.silence_note_for(&rule.name, subject, snap);
+        st.over_since = None;
+        st.last_active = None;
+        if std::mem::take(&mut st.fired) {
+            out.events.push(AlertEvent {
+                name: rule.name.clone(),
+                fired: false,
+                at_unix: snap.taken_at_unix,
+                value: st.last_value,
+                silenced: silenced.is_some(),
+                seq: 0,
+                subject: format!(" ({subject} is gone)"),
+            });
+        }
+        if st.announced && silenced.is_none() {
+            st.announced = false;
+            out.calls.push(HookCall {
+                command: rule.command_clear.clone(),
+                value: st.last_value,
+                message: format!("{}: {subject} is gone", rule.name),
+                ..self.call(rule, subject, snap)
+            });
+        }
+    }
+
+    /// What every call about `rule` has in common.
+    fn call(&self, rule: &AlertRule, subject: &str, snap: &Snapshot) -> HookCall {
+        HookCall {
+            rule: rule.name.clone(),
+            kind: rule.kind,
+            threshold: rule.threshold,
+            at_unix: snap.taken_at_unix,
+            severity: rule.severity,
+            subject: subject.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// Advance one subject of one rule by one measurement.
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &self,
+        i: usize,
+        key: &str,
+        (value, unit): (f64, &'static str),
+        st: &mut Tracked,
+        snap: &Snapshot,
+        now_secs: u64,
+        out: &mut Outcome,
+    ) {
+        let rule = &self.rules[i];
+        let query = self.queries.get(i).and_then(|q| q.as_ref());
+        let at_unix = snap.taken_at_unix;
+        let silenced = self.silence_note_for(&rule.name, key, snap);
+        let who = match key {
+            "" => rule.name.clone(),
+            subject => format!("{}: {subject}", rule.name),
+        };
+        st.last_value = value;
+        // `below` inverts the comparison, so one code path covers "too
+        // much CPU" and "fewer than one nginx". Strict, so that the
+        // obvious `threshold = 1` on a `proc` rule means "none left"
+        // rather than firing while the one process is still running.
+        let threshold = if st.fired { rule.recovery_threshold() } else { rule.threshold };
+        let over = if rule.below { value < threshold } else { value >= threshold };
+        let held = over && {
+            let since = *st.over_since.get_or_insert(now_secs);
+            st.fired || now_secs.saturating_sub(since) >= rule.for_secs
+        };
+        if !over {
+            st.over_since = None;
+        }
+        if !held {
+            st.last_active = None;
+            // Recovering is a transition worth reporting: an alert that
+            // only ever says "started" leaves you guessing when it ended.
+            if std::mem::take(&mut st.fired) {
+                out.events.push(AlertEvent {
+                    name: rule.name.clone(),
+                    fired: false,
+                    at_unix,
+                    value,
+                    silenced: silenced.is_some(),
+                    seq: 0,
+                    subject: match key {
+                        "" => st.subject.clone(),
+                        subject => format!(" ({subject})"),
+                    },
+                });
+            }
+            // Hooks follow what was last *announced*, not the edge just
+            // crossed: a rule that fired and recovered inside a silence
+            // was never announced and says nothing, and one announced
+            // before the silence says it recovered once the silence ends.
+            if st.announced && silenced.is_none() {
+                st.announced = false;
+                out.calls.push(HookCall {
+                    command: rule.command_clear.clone(),
+                    value,
+                    message: format!(
+                        "{who} recovered: {} {} {}{}",
+                        quantity(value, unit),
+                        if rule.below { "≥" } else { "<" },
+                        quantity(threshold, unit),
+                        std::mem::take(&mut st.subject),
+                    ),
+                    ..self.call(rule, key, snap)
+                });
+            }
+            return;
+        }
+        let just_fired = !st.fired;
+        // The process that is actually growing, when the rule is about
+        // processes: "leak ≥ 200 MiB" is a fact about the machine, and
+        // "leak: postgres +412 MiB in 10m" is something to act on.
+        // ...and only when it is. An empty query parses into the filter
+        // that matches *everything*, so a rule about the machine's own
+        // memory would otherwise name whichever process happened to be
+        // growing fastest — as though that were the cause.
+        let about = match rule.kind {
+            kind if crate::subjects::is_listed(kind) => crate::subjects::about(rule, snap, key),
+            // It is already named.
+            _ if !key.is_empty() => String::new(),
+            AlertKind::Trend if !rule.query.trim().is_empty() => proc_trend_series(rule)
+                .zip(query)
+                .and_then(|(axis, f)| {
+                    self.trends.worst_proc_growth(f, snap, rule.window(), rule.below, axis)
+                })
+                .map(|(_, span, name)| {
+                    format!(" ({name} over {})", crate::format::human_duration(span))
+                })
+                .unwrap_or_default(),
+            AlertKind::Unit => {
+                crate::metrics::units::subject(&snap.units, &rule.target, &rule.query)
+            }
+            // Which array or disk: "disk-health 1 ≥ 1" sent to a pager
+            // left the one thing worth knowing to a second login.
+            AlertKind::Storage => {
+                crate::metrics::storage::subject(&snap.storage, rule.target.trim())
+            }
+            _ => String::new(),
+        };
+        if just_fired {
+            st.fired = true;
+            st.fired_unix = at_unix;
+            if matches!(rule.kind, AlertKind::Unit | AlertKind::Storage)
+                || (key.is_empty() && crate::subjects::is_listed(rule.kind))
+            {
+                st.subject = about.clone();
+            }
+            // The evidence is kept whether or not anybody is paged.
+            out.fired.push(alert_key(&rule.name, key));
+            out.events.push(AlertEvent {
+                name: rule.name.clone(),
+                fired: true,
+                at_unix,
+                value,
+                silenced: silenced.is_some(),
+                seq: 0,
+                subject: match key {
+                    "" => about.clone(),
+                    subject => format!(" ({subject})"),
+                },
+            });
+        }
+        // Built before the hook so the hook is told the same line the
+        // status bar and the `!` popup show, subject and all.
+        let mut message = format!(
+            "{who} {} {} {}{about}",
+            quantity(value, unit),
+            if rule.below { "<" } else { "≥" },
+            quantity(rule.threshold, unit),
+        );
+        let beyond_trigger =
+            if rule.below { value < rule.threshold } else { value >= rule.threshold };
+        if !beyond_trigger {
+            message = format!(
+                "{who} {} (recovery {} {}){about}",
+                quantity(value, unit),
+                if rule.below { "≥" } else { "<" },
+                quantity(rule.recovery_threshold(), unit)
+            );
+        }
+        // Announced when it fires, or when a silence it fired inside
+        // ends with it still firing — the page the silence held back.
+        let first = !st.announced;
+        let again = rule.repeat_secs > 0
+            && at_unix.saturating_sub(st.told_unix) >= rule.repeat_secs
+            && at_unix > st.fired_unix;
+        if silenced.is_none() && (first || again) {
+            st.announced = true;
+            st.told_unix = at_unix;
+            let firing_for = at_unix.saturating_sub(st.fired_unix);
+            let detail = match rule.kind {
+                AlertKind::Unit => {
+                    // `label()` marks a user unit; the name is what a query
+                    // matches.
+                    let unit = key.strip_suffix(" (user)").unwrap_or(key);
+                    let query = if key.is_empty() { rule.query.as_str() } else { unit };
+                    crate::metrics::units::detail(&snap.units, &rule.target, query)
+                }
+                _ => String::new(),
+            };
+            out.calls.push(HookCall {
+                command: rule.command.clone(),
+                value,
+                firing: true,
+                message: match first {
+                    true => message.clone(),
+                    false => format!(
+                        "{message}, still firing after {}",
+                        crate::format::human_duration(firing_for)
+                    ),
+                },
+                detail,
+                reminder: (!first).then_some(firing_for),
+                ..self.call(rule, key, snap)
+            });
+        }
+        out.active.push(ActiveAlert {
+            name: rule.name.clone(),
+            message,
+            value,
+            threshold: rule.threshold,
+            silenced,
+            severity: rule.severity,
+            subject: key.to_string(),
+        });
+        if rule.each || rule.kind == AlertKind::Fd || query.is_some() {
+            st.last_active = out.active.last().cloned();
+        }
+    }
+
+    /// What is worth remembering across a restart: every alert that is firing
+    /// or that somebody was told about.
+    pub fn saved(&self) -> Vec<SavedAlert> {
+        let mut out = Vec::new();
+        for (i, states) in self.state.iter().enumerate() {
+            for (subject, st) in states.iter().filter(|(_, s)| s.fired || s.announced) {
+                out.push(SavedAlert {
+                    rule: self.prints[i].clone(),
+                    name: self.rules[i].name.clone(),
+                    subject: subject.clone(),
+                    fired: st.fired,
+                    announced: st.announced,
+                    about: st.subject.clone(),
+                    fired_unix: st.fired_unix,
+                    told_unix: st.told_unix,
+                });
+            }
+        }
+        out
+    }
+
+    /// Which rules are firing, by their place in the config, and about what.
+    pub fn firing(&self) -> Vec<(usize, String)> {
+        let of = |(i, states): (usize, &BTreeMap<String, Tracked>)| {
+            states
+                .iter()
+                .filter(|(_, st)| st.fired)
+                .map(|(subject, _)| (i, subject.clone()))
+                .collect::<Vec<_>>()
+        };
+        self.state.iter().enumerate().flat_map(of).collect()
+    }
+
+    /// What rule `i` measures in `snap`, which must already be evaluated.
+    pub(crate) fn readings(
+        &self,
+        i: usize,
+        snap: &Snapshot,
+    ) -> Option<(Vec<crate::subjects::Reading>, &'static str)> {
+        let rule = self.rules.get(i)?;
+        let query = self.queries.get(i).and_then(|q| q.as_ref());
+        if rule.each {
+            return crate::subjects::measure(rule, snap, query, &self.trends);
+        }
+        let (value, unit) = measure(rule, snap, query, Some(&self.trends))?;
+        Some((vec![crate::subjects::Reading { subject: String::new(), value: Some(value) }], unit))
+    }
+
+    /// Take up where `saved` left off, for the rules that are still the same.
+    pub fn restore(&mut self, saved: &[SavedAlert]) {
+        for s in saved {
+            let Some(i) = self.prints.iter().position(|p| *p == s.rule) else { continue };
+            self.state[i].insert(
+                s.subject.clone(),
+                Tracked {
+                    fired: s.fired,
+                    announced: s.announced,
+                    subject: s.about.clone(),
+                    fired_unix: s.fired_unix,
+                    told_unix: s.told_unix,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    /// Adopt an edited config. A rule that did not change keeps its state, so
+    /// a reload neither pages again nor forgets a recovery it owes; the
+    /// series behind `trend` rules and the history are kept throughout.
+    pub fn reconfigure(&mut self, cfg: &crate::config::Config) {
+        let old = std::mem::take(self);
+        let mut new = AlertEngine::configured(cfg);
+        for (print, states) in old.prints.into_iter().zip(old.state) {
+            if let Some(i) = new.prints.iter().position(|p| *p == print) {
+                new.state[i] = states;
+            }
+        }
+        new.pending_commands = old.pending_commands;
+        new.pending_notices = old.pending_notices;
+        new.pending_fired = old.pending_fired;
+        new.pending_notes = old.pending_notes;
+        new.history = old.history;
+        new.trends = old.trends;
+        new.muted = old.muted;
+        new.host = old.host;
+        *self = new;
+    }
+
+    /// Lines about the rules themselves, since this was last called.
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_notes)
     }
 
     fn record(&mut self, mut events: Vec<AlertEvent>) {
@@ -875,8 +1341,15 @@ impl AlertEngine {
 
     /// Why `rule` is silenced for `snap`, or `None`.
     pub fn silence_note(&self, rule: &str, snap: &Snapshot) -> Option<String> {
+        self.silence_note_for(rule, "", snap)
+    }
+
+    /// As `silence_note`, for one subject of an `each` rule: a silence can
+    /// name the rule or just `rule:subject`.
+    pub fn silence_note_for(&self, rule: &str, subject: &str, snap: &Snapshot) -> Option<String> {
         let hosts = [self.host.as_str(), snap.host.hostname.as_str()];
-        crate::silence::covering(&self.windows, &self.muted, rule, &hosts, snap.taken_at_unix)
+        let at = snap.taken_at_unix;
+        crate::silence::covering(&self.windows, &self.muted, rule, subject, &hosts, at)
     }
 
     pub fn take_notices(&mut self) -> Vec<HookCall> {
@@ -917,6 +1390,9 @@ pub struct RuleState {
     pub active: bool,
     /// Covered by a silence now, whether or not it is firing.
     pub silenced: bool,
+    /// Which subject of an `each` rule this is; `None` for any other rule, so
+    /// that its series keep the labels they have always had.
+    pub target: Option<String>,
 }
 
 impl AlertEngine {
@@ -925,24 +1401,52 @@ impl AlertEngine {
     /// Measured here rather than remembered from `evaluate`, so a rule that is
     /// inert on this machine reports no value instead of a stale one.
     pub fn states(&self, snap: &Snapshot) -> Vec<RuleState> {
-        self.rules
-            .iter()
-            .enumerate()
-            .map(|(i, rule)| RuleState {
+        let mut out = Vec::new();
+        for (i, rule) in self.rules.iter().enumerate() {
+            let query = self.queries.get(i).and_then(|q| q.as_ref());
+            let state = |subject: &str, value, target| RuleState {
                 name: rule.name.clone(),
                 kind: rule.kind,
                 threshold: rule.threshold,
-                value: measure(
-                    rule,
-                    snap,
-                    self.queries.get(i).and_then(|q| q.as_ref()),
-                    Some(&self.trends),
-                )
-                .map(|(v, _)| v),
-                active: self.state.get(i).is_some_and(|s| s.fired),
-                silenced: self.silence_note(&rule.name, snap).is_some(),
-            })
-            .collect()
+                value,
+                active: self.state[i].get(subject).is_some_and(|s| s.fired),
+                silenced: self.silence_note_for(&rule.name, subject, snap).is_some(),
+                target,
+            };
+            if !rule.each {
+                let value = measure(rule, snap, query, Some(&self.trends)).map(|(v, _)| v);
+                out.push(state("", value, None));
+                continue;
+            }
+            let mut readings = match cached_input(rule, snap, query) {
+                true => Vec::new(),
+                false => crate::subjects::measure(rule, snap, query, &self.trends)
+                    .map(|(r, _)| r)
+                    .unwrap_or_default(),
+            };
+            // One that is firing has a series whether or not it was measured
+            // just now; the rest are the worst of the others, up to the cap.
+            for subject in self.state[i].iter().filter(|(_, s)| s.fired).map(|(k, _)| k) {
+                if !readings.iter().any(|r| r.subject == *subject) {
+                    let subject = subject.clone();
+                    readings.push(crate::subjects::Reading { subject, value: None });
+                }
+            }
+            let badness = |r: &crate::subjects::Reading| {
+                let v = r.value.unwrap_or(f64::NEG_INFINITY);
+                let fired = self.state[i].get(&r.subject).is_some_and(|s| s.fired);
+                (fired, if rule.below { -v } else { v })
+            };
+            readings.sort_by(|a, b| {
+                let ((fa, va), (fb, vb)) = (badness(a), badness(b));
+                fb.cmp(&fa).then(vb.total_cmp(&va))
+            });
+            readings.truncate(crate::subjects::MAX_SUBJECTS);
+            for r in readings {
+                out.push(state(&r.subject, r.value, Some(r.subject.clone())));
+            }
+        }
+        out
     }
 }
 
@@ -950,7 +1454,11 @@ impl AlertEngine {
 ///
 /// Bytes get `human_bytes`, because `+432013312.0B` is a number nobody reads
 /// as 412 MiB, and a trend alert is read in a hurry.
-fn quantity(value: f64, unit: &str) -> String {
+pub(crate) fn quantity(value: f64, unit: &str) -> String {
+    // The time until a disk that is not filling is full.
+    if value.is_infinite() {
+        return "never".into();
+    }
     // A leading `+` asks for an explicit sign. A trend can be negative — that
     // is what `below` is for — and `20.0%` of growth reads as a level.
     let (signed, unit) = match unit.strip_prefix('+') {
@@ -989,6 +1497,32 @@ impl AlertRule {
     pub fn recovery_threshold(&self) -> f64 {
         let width = if self.hysteresis.is_finite() { self.hysteresis.max(0.0) } else { 0.0 };
         if self.below { self.threshold + width } else { self.threshold - width }
+    }
+
+    /// What makes this rule the same rule after a restart or a reload.
+    ///
+    /// Built from what differs from a default rule, so a crabmon that has
+    /// learnt a new setting still recognises a rule that does not use it, and
+    /// without the settings that change who is told rather than what is
+    /// watched. A stable hash: `DefaultHasher` is not one across releases.
+    pub fn fingerprint(&self) -> String {
+        let fields = |r: &AlertRule| match serde_json::to_value(r) {
+            Ok(serde_json::Value::Object(map)) => map,
+            _ => Default::default(),
+        };
+        let plain = fields(&AlertRule::default());
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for (key, value) in fields(self) {
+            if ["command", "command_clear", "repeat_secs"].contains(&key.as_str())
+                || plain.get(&key) == Some(&value)
+            {
+                continue;
+            }
+            for byte in format!("{key}={value};").bytes() {
+                hash = (hash ^ byte as u64).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        format!("{hash:016x}")
     }
 
     /// The window this rule measures over.
@@ -1397,7 +1931,11 @@ impl TrendTracker {
         // always, which is what lets the disks panel show an ETA without
         // anybody having written a rule.
         for d in &snap.disks {
-            self.disks.entry(d.mount.clone()).or_default().push(at, d.used, window);
+            // Figures that are no longer true would draw a level line.
+            let series = self.disks.entry(d.mount.clone()).or_default();
+            if d.stale_secs.is_none() {
+                series.push(at, d.used, window);
+            }
         }
         self.disks.retain(|mount, _| snap.disks.iter().any(|d| &d.mount == mount));
 
@@ -1504,6 +2042,31 @@ impl TrendTracker {
             })
     }
 
+    /// Every matching process's change over the window, for an `each` rule.
+    pub fn proc_growths(
+        &self,
+        filter: &crate::filter::Filter,
+        snap: &Snapshot,
+        window: u64,
+        axis: TrendSeries,
+    ) -> Vec<(String, u32, Option<f64>)> {
+        snap.procs
+            .iter()
+            .filter(|p| filter.matches(p))
+            .filter_map(|p| {
+                let entry = self.procs.get(&(p.pid, p.start_time_unix))?;
+                let growth = entry.series(axis).growth(window).map(|(d, _)| axis.scale(d));
+                Some((p.name.clone(), p.pid, growth))
+            })
+            .collect()
+    }
+
+    /// Whether a filesystem has been watched for long enough to say how fast
+    /// it is filling.
+    pub fn disk_is_measured(&self, mount: &str, window: u64) -> bool {
+        self.disks.get(mount).is_some_and(|s| s.growth(window).is_some())
+    }
+
     /// Series currently tracked, for tests and for the cost of it to be
     /// assertable.
     pub fn tracked_procs(&self) -> usize {
@@ -1533,6 +2096,7 @@ impl TrendTracker {
     pub fn soonest_full(&self, snap: &Snapshot, window: u64) -> Option<(String, u64)> {
         snap.disks
             .iter()
+            .filter(|d| d.stale_secs.is_none())
             .filter_map(|d| {
                 self.fill_eta(&d.mount, d.total, d.used, window).map(|eta| (d.mount.clone(), eta))
             })
@@ -1573,6 +2137,7 @@ fn measure(
             .disks
             .iter()
             .filter(|d| rule.target.is_empty() || d.mount == rule.target)
+            .filter(|d| d.stale_secs.is_none())
             .map(|d| d.ratio() * 100.0)
             .fold(f64::NAN, f64::max),
         AlertKind::Temp => {
@@ -1610,6 +2175,10 @@ fn measure(
         AlertKind::Clock => return snap.clock.as_ref()?.get(rule.target.trim()),
         AlertKind::Numa => {
             return crate::metrics::numa::measure(&snap.numa, rule.target.trim());
+        }
+        kind if crate::subjects::is_listed(kind) => {
+            let (readings, unit) = crate::subjects::listed(rule, snap)?;
+            return crate::subjects::fold(rule, &readings).map(|v| (v, unit));
         }
         AlertKind::Storage => {
             let n = crate::metrics::storage::unhealthy_count(&snap.storage, rule.target.trim());
@@ -1714,7 +2283,7 @@ fn measure(
                 mount => snap
                     .disks
                     .iter()
-                    .find(|d| d.mount == mount)
+                    .find(|d| d.mount == mount && d.stale_secs.is_none())
                     .and_then(|d| trends.fill_eta(&d.mount, d.total, d.used, window)),
             }?;
             return Some((eta as f64, "s"));
@@ -1775,6 +2344,18 @@ fn measure(
                 .count();
             return Some((count as f64, ""));
         }
+        // Dealt with above, by `is_listed`.
+        AlertKind::Mount
+        | AlertKind::Limits
+        | AlertKind::Listen
+        | AlertKind::Loss
+        | AlertKind::PidLimit
+        | AlertKind::Hardware
+        | AlertKind::Timer
+        | AlertKind::Custom
+        | AlertKind::Probe
+        | AlertKind::Latency
+        | AlertKind::Cert => return None,
     };
     if v.is_nan() { None } else { Some((v, "%")) }
 }
@@ -1787,7 +2368,14 @@ pub fn battery_target_is_known(target: &str) -> bool {
 }
 
 fn battery_value(snap: &Snapshot, target: &str) -> Option<(f64, &'static str)> {
-    let b = &snap.power.batteries;
+    battery_figure(&snap.power.batteries, target)
+}
+
+/// The worst of `b` for the figure `target` names.
+pub(crate) fn battery_figure(
+    b: &[crate::metrics::power::Battery],
+    target: &str,
+) -> Option<(f64, &'static str)> {
     let min = |it: &mut dyn Iterator<Item = f64>| {
         it.fold(None, |a: Option<f64>, v| Some(a.map_or(v, |x| x.min(v))))
     };
@@ -1918,6 +2506,7 @@ pub fn default_rules() -> Vec<AlertRule> {
             query: String::new(),
             command: String::new(),
             command_clear: String::new(),
+            ..Default::default()
         },
         AlertRule {
             name: "disk-nearly-full".into(),
@@ -1931,6 +2520,7 @@ pub fn default_rules() -> Vec<AlertRule> {
             query: String::new(),
             command: String::new(),
             command_clear: String::new(),
+            ..Default::default()
         },
     ]
 }
@@ -1953,6 +2543,7 @@ mod trend_tests {
             query: query.into(),
             command: String::new(),
             command_clear: String::new(),
+            ..Default::default()
         }
     }
 
@@ -2452,6 +3043,37 @@ mod trend_tests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_host_that_renames_everything_each_frame_cannot_start_hooks_without_end() {
+        use crate::metrics::probe::{Outcome, Probe};
+        let mut e = AlertEngine::new(vec![AlertRule {
+            name: "down".into(),
+            kind: AlertKind::Probe,
+            threshold: 1.0,
+            below: true,
+            each: true,
+            command: "true".into(),
+            command_clear: "true".into(),
+            ..Default::default()
+        }]);
+        let (mut calls, mut notes) = (0, 0);
+        for second in 0..60 {
+            let probes = (0..64)
+                .map(|n| Probe {
+                    name: format!("p{second}-{n}"),
+                    outcome: Outcome::Refused,
+                    at_unix: Some(1),
+                    ..Default::default()
+                })
+                .collect();
+            e.evaluate(&Snapshot { probes, ..Default::default() }, 1000 + second);
+            calls += e.take_commands().len();
+            notes += e.take_notes().iter().filter(|n| n.contains("more to say")).count();
+        }
+        assert!((200..=220).contains(&calls), "{calls}");
+        assert_eq!(notes, 1, "it is said once");
+    }
+
     /// The command lines a pass wants run, which is what these assertions
     /// have always been about; the context around them has its own tests.
     fn commands_of(e: &mut AlertEngine) -> Vec<String> {
@@ -2473,6 +3095,7 @@ mod tests {
             query: String::new(),
             command: String::new(),
             command_clear: String::new(),
+            ..Default::default()
         }
     }
 
@@ -3391,6 +4014,7 @@ mod anomaly_tests {
             query: String::new(),
             command: String::new(),
             command_clear: String::new(),
+            ..Default::default()
         }
     }
 

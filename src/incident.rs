@@ -273,6 +273,7 @@ mod tests {
             value: 96.0,
             threshold: 90.0,
             silenced: None,
+            ..Default::default()
         }
     }
 
@@ -355,6 +356,7 @@ mod tests {
             value: 1.0,
             threshold: 1.0,
             silenced: None,
+            ..Default::default()
         };
         let out = summary(&rule, &s, &s, "d.jsonl", &[]);
         assert!(out.contains("## systemd services"), "{out}");

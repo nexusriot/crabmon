@@ -44,6 +44,8 @@ pub struct Panels {
     pub power: bool,
     /// OOM kills, crashes and IO errors from `/dev/kmsg`.
     pub kernel: bool,
+    /// The services of `[[probe]]` and the numbers of `[[metric]]`.
+    pub checks: bool,
 }
 
 impl Default for Panels {
@@ -61,6 +63,7 @@ impl Default for Panels {
             psi: true,
             power: true,
             kernel: true,
+            checks: true,
         }
     }
 }
@@ -115,11 +118,14 @@ pub struct EventsConfig {
     /// Size at which the log is moved to `<path>.1` and started again;
     /// 0 never rotates.
     pub max_bytes: u64,
+    /// Remember which alerts have been announced, so that a restart neither
+    /// pages about them again nor forgets to say one is over.
+    pub remember_alerts: bool,
 }
 
 impl Default for EventsConfig {
     fn default() -> Self {
-        Self { persist: true, path: String::new(), max_bytes: 1024 * 1024 }
+        Self { persist: true, path: String::new(), max_bytes: 1024 * 1024, remember_alerts: true }
     }
 }
 
@@ -266,6 +272,12 @@ pub struct ProcsConfig {
     /// the WAIT% column. One small read per thread per sample, so opt-in like
     /// `fds`. Linux only.
     pub wait: bool,
+    /// Measure each process's use of the GPU, which adds the GPU% and GPUMEM
+    /// columns and makes `gpu>` and `gpumem>` filters work. Off by default:
+    /// it looks at every descriptor of every process, every 2 seconds, on a
+    /// thread of its own. AMD and Intel cards come from the kernel; NVIDIA
+    /// ones need `[gpu] nvidia_smi` too. Other users' processes need root.
+    pub gpu: bool,
     /// Hear about every process that exits, from the kernel's per-exit
     /// accounting, for the `X` popup: the short-lived processes a sampled
     /// table never shows. Linux, as root, outside containers; elsewhere the
@@ -301,6 +313,7 @@ impl Default for ProcsConfig {
             net: false,
             pin_marker: true,
             wait: false,
+            gpu: false,
             exits: true,
             cpu_scale: CpuScale::Core,
         }
@@ -343,11 +356,21 @@ pub struct UnitsConfig {
     /// services a desktop session, rootless Podman's Quadlet units and the
     /// like run under. Nothing to read for root, which is not an error.
     pub user: bool,
+    /// Report a timer that is this many seconds past its next run. 0 does not
+    /// watch timers.
+    pub timer_grace_secs: u64,
 }
 
 impl Default for UnitsConfig {
     fn default() -> Self {
-        Self { enabled: true, crash_loop: 3, window_secs: 600, redact_logs: true, user: true }
+        Self {
+            enabled: true,
+            crash_loop: 3,
+            window_secs: 600,
+            redact_logs: true,
+            user: true,
+            timer_grace_secs: 900,
+        }
     }
 }
 
@@ -368,6 +391,13 @@ impl UnitsConfig {
 
     pub fn window(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.window_secs.max(60))
+    }
+
+    pub fn timers(&self) -> Option<crate::metrics::timers::TimerSettings> {
+        (self.enabled && self.timer_grace_secs > 0).then(|| crate::metrics::timers::TimerSettings {
+            grace: std::time::Duration::from_secs(self.timer_grace_secs),
+            user: self.user,
+        })
     }
 }
 
@@ -414,6 +444,27 @@ impl DeletedConfig {
         self.enabled.then(|| crate::metrics::deleted::DeletedSettings {
             interval: std::time::Duration::from_secs(self.interval_secs.max(5)),
         })
+    }
+}
+
+/// How full each listening socket's queue is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListenConfig {
+    pub enabled: bool,
+    /// Seconds between runs of `ss`, at least 5.
+    pub interval_secs: u64,
+}
+
+impl Default for ListenConfig {
+    fn default() -> Self {
+        Self { enabled: true, interval_secs: 5 }
+    }
+}
+
+impl ListenConfig {
+    pub fn settings(&self) -> Option<std::time::Duration> {
+        self.enabled.then(|| std::time::Duration::from_secs(self.interval_secs.max(5)))
     }
 }
 
@@ -499,6 +550,7 @@ pub struct Config {
     pub units: UnitsConfig,
     pub smart: SmartConfig,
     pub deleted: DeletedConfig,
+    pub listen: ListenConfig,
     pub colors: BTreeMap<String, String>,
     /// Queries bound to the number keys, in order.
     #[serde(rename = "filter_preset")]
@@ -514,6 +566,12 @@ pub struct Config {
     /// Maintenance windows in which rules page nobody.
     #[serde(rename = "silence")]
     pub silences: Vec<crate::silence::SilenceWindow>,
+    /// Commands of your own that print numbers.
+    #[serde(rename = "metric")]
+    pub metrics: Vec<crate::metrics::custom::MetricConfig>,
+    /// Services to check: a TCP port or an HTTP address.
+    #[serde(rename = "probe")]
+    pub probes: Vec<crate::metrics::probe::ProbeConfig>,
     /// Keys rebound in the main view: the key pressed, and the built-in key
     /// it acts as (`"x" = "t"`), or `""` to make it do nothing. See
     /// `crate::keys`.
@@ -552,12 +610,15 @@ impl Default for Config {
             units: UnitsConfig::default(),
             smart: SmartConfig::default(),
             deleted: DeletedConfig::default(),
+            listen: ListenConfig::default(),
             colors: BTreeMap::new(),
             saved_filters: default_saved_filters(),
             alerts: crate::alerts::default_rules(),
             fleet_groups: Vec::new(),
             notify: Vec::new(),
             silences: Vec::new(),
+            metrics: Vec::new(),
+            probes: Vec::new(),
             keys: BTreeMap::new(),
         }
     }
@@ -586,7 +647,7 @@ impl Config {
     /// say so. A monitor whose alerts have quietly stopped existing is the
     /// worst possible failure mode for one.
     pub fn parse_checked(s: &str) -> Result<Config, String> {
-        let cfg: Config = toml::from_str(s).map_err(|e| e.message().replace('\n', " "))?;
+        let cfg: Config = toml::from_str(s).map_err(|e| without_addresses(e.message()))?;
         for rule in &cfg.alerts {
             if !rule.hysteresis.is_finite() || rule.hysteresis < 0.0 {
                 return Err(format!(
@@ -596,6 +657,41 @@ impl Config {
             }
         }
         Ok(cfg)
+    }
+
+    /// Refuse what could never work, by name, at a start and at a reload: a
+    /// notification that cannot be delivered, a maintenance window that never
+    /// opens, a rule told to split what it has one of.
+    pub fn validate(&self) -> Result<(), String> {
+        crate::notify::validate(&self.notify)?;
+        crate::silence::validate(&self.silences)?;
+        crate::metrics::custom::validate(&self.metrics)?;
+        crate::metrics::probe::validate(&self.probes)?;
+        crate::subjects::validate(&self.alerts)
+    }
+
+    /// Keys in `s` that no setting has, each with the nearest one that exists.
+    ///
+    /// They used to be ignored in silence, and the setting they were meant to
+    /// be with them: an alert rule with `targett = "/var"` watched every disk
+    /// instead of one, and nothing anywhere said so.
+    pub fn unknown_keys(s: &str) -> Vec<String> {
+        let Ok(found) = s.parse::<toml::Table>() else { return Vec::new() };
+        // One of everything, serialised, is the list of what exists. Nothing
+        // here to fall out of step with the structs.
+        let every = Config {
+            alerts: vec![crate::alerts::AlertRule::default()],
+            fleet_groups: vec![Default::default()],
+            notify: vec![Default::default()],
+            silences: vec![Default::default()],
+            metrics: vec![Default::default()],
+            probes: vec![Default::default()],
+            ..Default::default()
+        };
+        let Ok(known) = every.to_toml().parse::<toml::Table>() else { return Vec::new() };
+        let mut out = Vec::new();
+        compare_keys(&found, &known, "", &mut out);
+        out
     }
 
     pub fn to_toml(&self) -> String {
@@ -667,6 +763,66 @@ impl Config {
     }
 }
 
+/// Tables whose keys the user makes up: colour roles and key bindings are
+/// checked where they are read.
+const FREE_TABLES: [&str; 2] = ["colors", "keys"];
+
+fn compare_keys(found: &toml::Table, known: &toml::Table, at: &str, out: &mut Vec<String>) {
+    for (key, value) in found {
+        let path = if at.is_empty() { key.clone() } else { format!("{at}.{key}") };
+        let Some(expected) = known.get(key) else {
+            let near = known
+                .keys()
+                .map(|k| (edit_distance(key, k), k))
+                .filter(|(d, k)| *d <= 1 + k.len() / 4)
+                .min();
+            out.push(match near {
+                Some((_, k)) => format!("{path} (did you mean `{k}`?)"),
+                None => path,
+            });
+            continue;
+        };
+        if at.is_empty() && FREE_TABLES.contains(&key.as_str()) {
+            continue;
+        }
+        match (value, expected) {
+            (toml::Value::Table(f), toml::Value::Table(k)) => compare_keys(f, k, &path, out),
+            (toml::Value::Array(items), toml::Value::Array(k)) => {
+                let Some(toml::Value::Table(k)) = k.first() else { continue };
+                for (i, item) in items.iter().enumerate() {
+                    let Some(f) = item.as_table() else { continue };
+                    let name = match f.get("name").and_then(|n| n.as_str()) {
+                        Some(name) => format!("[[{key}]] {name:?}"),
+                        None => format!("[[{key}]] #{}", i + 1),
+                    };
+                    compare_keys(f, k, &name, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Insertions, deletions and substitutions between two short words.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let next = (diagonal + usize::from(ca != *cb)).min(row[j] + 1).min(row[j + 1] + 1);
+            diagonal = std::mem::replace(&mut row[j + 1], next);
+        }
+    }
+    row[b.len()]
+}
+
+/// `Config::unknown_keys` of a file; empty where it cannot be read.
+pub fn unknown_keys_in(path: &std::path::Path) -> Vec<String> {
+    fs::read_to_string(path).map(|s| Config::unknown_keys(&s)).unwrap_or_default()
+}
+
 pub fn config_path() -> PathBuf {
     let mut base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
     base.push("crabmon");
@@ -694,6 +850,33 @@ pub fn load_checked(path: &PathBuf) -> (Config, Option<String>) {
     }
 }
 
+/// What the parser says, on one line. It repeats a value that does not fit,
+/// and that may be an address with a password in it, in the wrong place.
+fn without_addresses(message: &str) -> String {
+    let one_line = message.replace('\n', " ");
+    let hide = |word: &str| match word.find("://") {
+        Some(at) => format!("{}…", &word[..at + 3]),
+        None => word.to_string(),
+    };
+    one_line.split(' ').map(hide).collect::<Vec<_>>().join(" ")
+}
+
+/// Write a file only its owner can read, or with the permissions of the one
+/// it is to replace: that may hold tokens, and commands to run.
+fn write_like(tmp: &std::path::Path, old: &std::path::Path, body: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let _ = fs::remove_file(tmp);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(tmp)?;
+    if let Ok(meta) = fs::metadata(old) {
+        file.set_permissions(meta.permissions())?;
+    }
+    file.write_all(body.as_bytes())
+}
+
 /// Best-effort save; a read-only config dir must never take the app down.
 ///
 /// Written to a sibling temp file and renamed over the target, because
@@ -712,7 +895,7 @@ pub fn save_to(path: &PathBuf, cfg: &Config) {
         return;
     }
     let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
-    if fs::write(&tmp, &body).is_ok() && fs::rename(&tmp, path).is_ok() {
+    if write_like(&tmp, path, &body).is_ok() && fs::rename(&tmp, path).is_ok() {
         return;
     }
     let _ = fs::remove_file(&tmp);
@@ -721,6 +904,36 @@ pub fn save_to(path: &PathBuf, cfg: &Config) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_does_not_open_a_private_file_to_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crabmon-mode-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let mode = |p: &PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        save_to(&path, &Config::default());
+        assert_eq!(mode(&path), 0o600, "a new one is private");
+        for kept in [0o600, 0o640, 0o644] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(kept)).unwrap();
+            save_to(&path, &Config::default());
+            assert_eq!(mode(&path), kept);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_address_in_the_wrong_place_is_not_repeated() {
+        for bad in ["status = \"https://u:pw@h/?tok=1\"", "name = \"https://u:pw@h/?tok=1\""] {
+            let text = format!("[[probe]]\ntcp = \"h:1\"\n{bad}\n");
+            let why = match Config::parse_checked(&text) {
+                Err(why) => why,
+                Ok(cfg) => crate::metrics::probe::validate(&cfg.probes).unwrap_err(),
+            };
+            assert!(!why.contains("pw") && !why.contains("tok"), "{why}");
+        }
+    }
 
     /// The failure this is here to prevent: a file with one typo in it used
     /// to be discarded whole, silently — every threshold, every column and
@@ -748,6 +961,31 @@ mod tests {
             "[[alert]]\nname = \"hot\"\nkind = \"cpu-ish\"\nthreshold = 90.0\n",
         );
         assert!(out.is_err(), "{out:?}");
+    }
+
+    #[test]
+    fn misspelled_keys_are_named_at_every_level_with_the_nearest_real_one() {
+        let bad = "refresh_msx = 5\nzzzzzz = 1\n[procs]\nfdz = true\n[colors]\nmine = \"red\"\n\
+                   [[alert]]\nname = \"d\"\nkind = \"disk\"\nthreshold = 1\ntargett = \"/\"\n\
+                   [[notify]]\nurll = \"x\"\n[[silence]]\ndaly = \"x\"\n[[fleet]]\nname = \"f\"\nhost = []\n";
+        let got = Config::unknown_keys(bad).join("\n");
+        for want in [
+            "refresh_msx (did you mean `refresh_ms`?)",
+            "procs.fdz (did you mean `fds`?)",
+            "[[alert]] \"d\".targett (did you mean `target`?)",
+            "[[notify]] #1.urll (did you mean `url`?)",
+            "[[silence]] #1.daly (did you mean `daily`?)",
+            "[[fleet]] \"f\".host (did you mean `hosts`?)",
+        ] {
+            assert!(got.contains(want), "{want} not in\n{got}");
+        }
+        assert!(got.lines().any(|l| l == "zzzzzz"), "{got}");
+        assert_eq!(got.lines().count(), 7, "{got}");
+    }
+
+    #[test]
+    fn a_file_crabmon_wrote_has_no_unknown_keys() {
+        assert_eq!(Config::unknown_keys(&Config::default().to_toml()), Vec::<String>::new());
     }
 
     #[test]

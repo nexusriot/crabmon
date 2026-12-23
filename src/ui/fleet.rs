@@ -4,11 +4,11 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Row, Table, TableState};
 
 use crate::app::App;
-use crate::fleet::{FleetHost, FleetSort};
+use crate::fleet::{FleetHost, FleetSort, Outlier};
 use crate::format::{compact_bytes, human_duration, truncate_fit};
 use crate::ui::block;
 
@@ -84,8 +84,11 @@ pub fn draw(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     let end = (start + page.max(1)).min(hosts.len());
     // Looked up once, not per row: each lookup used to copy every host's frame.
     let chosen = app.fleet_target();
-    let rows: Vec<Row> =
-        hosts[start..end].iter().map(|h| row(app, h, chosen.as_deref(), name_w as usize)).collect();
+    let odd = crate::fleet::outliers(&hosts, &app.cfg.fleet_groups);
+    let rows: Vec<Row> = hosts[start..end]
+        .iter()
+        .map(|h| row(app, h, odd.get(&h.index), chosen.as_deref(), name_w as usize))
+        .collect();
 
     let widths = [
         Constraint::Length(name_w + 1),
@@ -105,7 +108,13 @@ pub fn draw(f: &mut Frame<'_>, area: Rect, app: &mut App) {
     f.render_stateful_widget(table, inner, &mut state);
 }
 
-fn row<'a>(app: &App, h: &FleetHost, chosen: Option<&str>, name_w: usize) -> Row<'a> {
+fn row<'a>(
+    app: &App,
+    h: &FleetHost,
+    odd: Option<&Outlier>,
+    chosen: Option<&str>,
+    name_w: usize,
+) -> Row<'a> {
     // The marker is how the selected host is recognisable once the cursor has
     // moved on: in the fleet table the highlight follows the keyboard, while
     // every other panel is still drawing the host that was *chosen*.
@@ -121,14 +130,23 @@ fn row<'a>(app: &App, h: &FleetHost, chosen: Option<&str>, name_w: usize) -> Row
         (None, false) => Span::styled("connecting…", Style::default().fg(app.theme.dim)),
         // A host whose services are failing says so where its uptime would
         // be: "up 41 days" is not the news about it.
-        (None, true) => match crate::ui::header::unit_trouble(&h.snapshot) {
-            Some(units) => Span::styled(units, Style::default().fg(app.theme.crit)),
-            None => Span::styled(
-                format!("up {}", human_duration(h.snapshot.host.uptime_secs)),
-                Style::default().fg(app.theme.dim),
-            ),
+        (None, true) => match (crate::ui::header::unit_trouble(&h.snapshot), odd) {
+            (Some(units), _) => Span::styled(units, Style::default().fg(app.theme.crit)),
+            // Not wrong, only unlike the others that do the same job.
+            (None, Some(odd)) => {
+                Span::styled(format!("≠ {}", odd.describe()), Style::default().fg(app.theme.warn))
+            }
+            (None, None) => {
+                let up = human_duration(h.snapshot.host.uptime_secs);
+                Span::styled(format!("up {up}"), Style::default().fg(app.theme.dim))
+            }
         },
     };
+    let mut status = Line::from(status);
+    if let (None, true, Some(far)) = (&h.error, h.has_data(), &h.far) {
+        let note = format!(" · crabmon {}", version_note(far));
+        status.push_span(Span::styled(note, Style::default().fg(app.theme.dim)));
+    }
 
     if !h.has_data() {
         // Nothing has ever arrived, so there is nothing to put in the
@@ -160,10 +178,17 @@ fn row<'a>(app: &App, h: &FleetHost, chosen: Option<&str>, name_w: usize) -> Row
             None => "    -".to_string(),
         }),
         Cell::from(format!("{:>8}", compact_bytes((rx + tx) as u64))),
-        Cell::from(format!("{:>5}", s.processes().count())),
+        Cell::from(format!("{:>5}", s.process_count())),
         alert_cell(app, h),
         Cell::from(status),
     ])
+}
+
+/// `0.18.0, always sends everything`: which crabmon a host runs, and what it
+/// is too old for.
+fn version_note(far: &crate::link::FarEnd) -> String {
+    let text = far.describe();
+    text.strip_prefix("an older crabmon").map_or(text.clone(), |rest| format!("older{rest}"))
 }
 
 /// Rules firing on a host: blank when none, so the hosts with some stand out
@@ -209,6 +234,7 @@ mod tests {
             .into(),
             error: error.map(String::from),
             waiting,
+            far: None,
         }
     }
 

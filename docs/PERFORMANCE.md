@@ -107,10 +107,29 @@ seconds, matching numeric PID paths. Process counts can change during a run.
 These are open attempts, including failures. A deadline falls on the next
 sample, so actual spacing can exceed the configured minimum.
 
-## Next steps in execution order
+## Cost of a sample
 
-### Tier 3 — Fleet and operator features
+Measured with `scripts/cost-gate.py` on a 20-thread desktop with about 2,000
+tasks, default settings, release builds side by side. Each row compares two
+builds in one run; the machine's own load differs between rows.
 
-7. **Offer a compact fleet overview.** Negotiate a summary stream for unselected hosts and request detailed process data on drill-down. Fall back to full frames for older agents, process rules and full recordings. Measure bytes per host and time to first detailed frame.
-8. **Add a resource budget view.** Show which collectors dominate the interval and preview savings from a proposed cadence. Require explicit configuration changes to alter alert inputs. Verify that the view itself starts no additional collectors.
-9. **Index long recordings incrementally.** Store a versioned sparse index alongside closed segments. Validate file identity and length before reuse, and rebuild after truncation or replacement. Compare cold seek time and memory with the current full scan.
+| Compared | CPU per sample | System calls | Frame |
+| --- | --- | --- | --- |
+| Tier 1 against Tier 0 | 85.5 → 86.1 ms (+0.7%) | 67,656 → 67,611 | 2.04 → 2.04 MB |
+| Tier 4 against Tier 2 | 92.5 → 92.5 ms (0.0%) | 68,445 → 68,389 | 2.05 → 2.05 MB |
+| Tier 5, nothing of it configured, against Tier 4 | 84.3 → 84.9 ms (+0.7%) | 62,926 → 62,951 | 1.86 → 1.86 MB |
+
+Tier 2 against Tier 1 was within budget too: CPU −9%, system calls −1%.
+`[procs] gpu`, off by default, took 65.9 → 68.2 ms a sample on that machine, in one
+30-second run of both.
+
+A host in a fleet that nobody has opened sent 79 KB instead of 1,884 KB. Fifty
+such hosts, replaying captured frames for 40 seconds, sent 330 MB instead of
+1,978 MB, one of them open and the first frame of each in full.
+
+## Next steps
+
+They are part of the [roadmap](ROADMAP.md): of the three once listed here, the
+compact fleet overview (4.2) and the recording index (3.2) are done, and the
+resource budget view is step 5.5. To compare the
+cost of two commits, run `make cost-gate BASE=<ref>`.

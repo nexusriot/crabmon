@@ -115,7 +115,7 @@ struct Mount {
 }
 
 /// `\040` and friends, which is how the kernel writes a space in a path.
-fn unescape(s: &str) -> String {
+pub(crate) fn unescape(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -375,16 +375,10 @@ pub fn scan() -> DeletedSample {
 }
 
 /// Scans every so often on a thread of its own, and hands out the last one.
-pub struct DeletedWatcher {
-    shared: std::sync::Arc<(std::sync::Mutex<Option<DeletedSample>>, std::sync::Condvar)>,
-    /// Dropped with the watcher, which is how the thread learns to stop.
-    _stop: std::sync::mpsc::Sender<()>,
-}
+/// A filesystem that does not answer can hold a scan up, and nothing else.
+pub struct DeletedWatcher(super::periodic::Periodic<DeletedSample>);
 
 impl DeletedWatcher {
-    /// How long the first sample waits for a first scan, so `--once` has one.
-    const FIRST_WAIT: Duration = Duration::from_secs(2);
-
     #[cfg(target_os = "linux")]
     pub fn spawn(settings: DeletedSettings) -> DeletedWatcher {
         Self::spawn_with(settings, scan)
@@ -394,33 +388,11 @@ impl DeletedWatcher {
         settings: DeletedSettings,
         scan: impl Fn() -> DeletedSample + Send + 'static,
     ) -> DeletedWatcher {
-        let shared = std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
-        let (stop, stopped) = std::sync::mpsc::channel::<()>();
-        let worker = shared.clone();
-        let _ = std::thread::Builder::new().name("crabmon-deleted".into()).spawn(move || {
-            loop {
-                let found = scan();
-                if let Ok(mut latest) = worker.0.lock() {
-                    *latest = Some(found);
-                }
-                worker.1.notify_all();
-                match stopped.recv_timeout(settings.interval) {
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    _ => break,
-                }
-            }
-        });
-        DeletedWatcher { shared, _stop: stop }
+        DeletedWatcher(super::periodic::Periodic::spawn("deleted", settings.interval, scan))
     }
 
-    /// The last scan, waiting a little for the first. `None` if there has
-    /// been none: a filesystem that does not answer can hold one up.
     pub fn latest(&self) -> Option<DeletedSample> {
-        let latest = self.shared.0.lock().ok()?;
-        if latest.is_some() {
-            return latest.clone();
-        }
-        self.shared.1.wait_timeout(latest, Self::FIRST_WAIT).ok()?.0.clone()
+        self.0.latest()
     }
 }
 
@@ -489,7 +461,10 @@ mod tests {
     #[test]
     fn a_deleted_file_is_found_while_it_is_held_and_not_after() {
         use std::io::Write;
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        // Beside the test binary: on a disk, which `/tmp` may not be, and
+        // there wherever `CARGO_TARGET_DIR` points.
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap().to_path_buf();
         let name = |s: &str| dir.join(format!("crabmon-deleted-{s}-{}", std::process::id()));
         let find = |s: &str| {
             let want = name(s).display().to_string();

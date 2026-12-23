@@ -181,7 +181,8 @@ pub fn observe_with_label(
     label: &str,
 ) -> Observation {
     let active = engine.evaluate(snap, now_secs);
-    let drained = drain_named(engine, flight, snap, &active, label);
+    let mut drained = drain_named(engine, flight, snap, &active, label);
+    drained.notes.extend(engine.take_notes());
     let mut commands = engine.take_commands();
     attach_context(&mut commands, &drained.dumps, label, snap);
     let mut notices = engine.take_notices();
@@ -206,7 +207,7 @@ pub fn attach_context(
             false => label.to_string(),
             true => snap.host.hostname.clone(),
         };
-        if let Some((_, path)) = dumps.iter().find(|(rule, _)| *rule == call.rule) {
+        if let Some((_, path)) = dumps.iter().find(|(key, _)| *key == call.key()) {
             call.dump = path.display().to_string();
             call.summary = crate::incident::path_for(path).display().to_string();
         }
@@ -270,7 +271,7 @@ pub fn drain_named(
         notes.push(format!("flight recording written to {}", path.display()));
     }
     for name in engine.take_fired() {
-        let alert = active.iter().find(|a| a.name == name);
+        let alert = active.iter().find(|a| a.key() == name);
         let dump_name = match label.is_empty() {
             true => name.clone(),
             false => format!("{label}-{name}"),
@@ -420,7 +421,7 @@ impl Supervisor {
         let mut lines = Vec::new();
         for a in active {
             let silenced = a.silenced.is_some();
-            let before = self.said.iter().find(|(n, _)| *n == a.name).map(|(_, s)| *s);
+            let before = self.said.iter().find(|(n, _)| *n == a.key()).map(|(_, s)| *s);
             if before != Some(silenced) {
                 lines.push(match &a.silenced {
                     Some(why) => format!("{} ({why})", a.message),
@@ -431,12 +432,22 @@ impl Supervisor {
         let prefix =
             if self.label.is_empty() { String::new() } else { format!("{}: ", self.label) };
         for (name, _) in &self.said {
-            if !active.iter().any(|a| a.name == *name) {
+            if !active.iter().any(|a| a.key() == *name) {
                 lines.push(format!("{prefix}{name} recovered"));
             }
         }
-        self.said = active.iter().map(|a| (a.name.clone(), a.silenced.is_some())).collect();
+        self.said = active.iter().map(|a| (a.key(), a.silenced.is_some())).collect();
         lines
+    }
+
+    /// Adopt an edited config: its rules and silences. A rule that did not
+    /// change carries on where it was; see `AlertEngine::reconfigure`.
+    pub fn reconfigure(&mut self, cfg: &Config) {
+        self.alerts.reconfigure(cfg);
+        // A rule that is no longer there did not recover.
+        let names: Vec<String> = self.alerts.rules.iter().map(|r| r.name.clone()).collect();
+        self.said
+            .retain(|(key, _)| names.iter().any(|n| key == n || key.starts_with(&format!("{n}:"))));
     }
 
     pub fn is_dumping(&self) -> bool {
@@ -458,6 +469,8 @@ struct PendingHook {
     /// Report a non-zero exit when reaped. A hook's exit status is its own
     /// business; a notification that did not arrive is worth saying.
     report_exit: bool,
+    /// For a notification: its request, to make again if this one fails.
+    retry: Option<Post>,
     /// Killed already, and waiting to be reaped: a second kill would be
     /// aimed at a process group id that may have been reused.
     killed: bool,
@@ -474,7 +487,22 @@ struct PendingHook {
 #[derive(Default)]
 struct Hooks {
     pending: Vec<PendingHook>,
+    /// Notifications that failed and are to be tried again, and when.
+    delayed: Vec<(Instant, Post)>,
 }
+
+/// One notification, kept until it has arrived or been given up on. The
+/// config holds the target's credentials, and stays in memory.
+struct Post {
+    label: String,
+    config: String,
+    attempt: usize,
+}
+
+/// How long to wait before each further attempt at a failed notification.
+/// Three attempts in under a minute: enough to outlast a restart at the far
+/// end, and an endpoint that is still down then is news in itself.
+const RETRY_AFTER: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(30)];
 
 impl Hooks {
     /// Reap any hook that has finished, and kill any that has outrun its
@@ -482,13 +510,21 @@ impl Hooks {
     /// again next time. Returns a note for each hook it killed.
     fn reap(&mut self) -> Vec<String> {
         let mut notes = Vec::new();
+        let mut failed: Vec<Post> = Vec::new();
         self.pending.retain_mut(|hook| {
             match hook.child.try_wait() {
                 Ok(Some(status)) => {
                     if hook.report_exit && !hook.killed && !status.success() {
+                        if let Some(post) = hook.retry.take()
+                            && post.attempt < RETRY_AFTER.len()
+                        {
+                            failed.push(post);
+                            return false;
+                        }
                         notes.push(format!(
-                            "{} failed ({})",
+                            "{} failed after {} attempts ({})",
                             hook.command,
+                            RETRY_AFTER.len() + 1,
                             match status.code() {
                                 Some(code) => curl_failure(code),
                                 None => "killed".to_string(),
@@ -512,7 +548,35 @@ impl Hooks {
             }
             true
         });
+        let now = Instant::now();
+        for mut post in failed {
+            let due = now + RETRY_AFTER[post.attempt];
+            post.attempt += 1;
+            self.delayed.push((due, post));
+        }
+        let (due, later) = std::mem::take(&mut self.delayed).into_iter().partition(|d| d.0 <= now);
+        self.delayed = later;
+        for (_, post) in due {
+            notes.extend(self.post(post));
+        }
         notes
+    }
+
+    /// Run curl for one notification.
+    fn post(&mut self, post: Post) -> Option<String> {
+        let mut cmd = std::process::Command::new("curl");
+        cmd.args(["--config", "-"]);
+        let label = post.label.clone();
+        let stdin = post.config.clone();
+        match self.start(cmd, Some(stdin), label.clone(), true, HOOK_TIMEOUT) {
+            Ok(()) => {
+                if let Some(hook) = self.pending.last_mut() {
+                    hook.retry = Some(post);
+                }
+                None
+            }
+            Err(e) => Some(format!("{label}: could not run curl: {e}")),
+        }
     }
 
     /// Start each command, after reaping. Returns notes on hooks killed and
@@ -558,6 +622,7 @@ impl Hooks {
             timeout,
             command,
             report_exit,
+            retry: None,
             killed: false,
         });
         Ok(())
@@ -582,7 +647,8 @@ fn kill_hook(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
-static HOOKS: std::sync::Mutex<Hooks> = std::sync::Mutex::new(Hooks { pending: Vec::new() });
+static HOOKS: std::sync::Mutex<Hooks> =
+    std::sync::Mutex::new(Hooks { pending: Vec::new(), delayed: Vec::new() });
 
 /// Reap finished hooks and kill any past `HOOK_TIMEOUT`; see `Hooks::reap`.
 pub fn reap_hooks() -> Vec<String> {
@@ -606,15 +672,31 @@ pub fn curl_failure(code: i32) -> String {
 }
 
 /// Run `curl --config -` with `config` on its stdin, as a hook: reaped
-/// lazily, killed after `HOOK_TIMEOUT`, and reported under `label` if it
-/// exits non-zero. Returns a note if it could not be started at all.
+/// lazily, killed after `HOOK_TIMEOUT`, tried again twice, and reported under
+/// `label` if the last attempt exits non-zero. Returns a note if it could not be started at all.
 pub fn spawn_curl(label: &str, config: String) -> Vec<String> {
-    let mut cmd = std::process::Command::new("curl");
-    cmd.args(["--config", "-"]);
     let Ok(mut hooks) = HOOKS.lock() else { return Vec::new() };
-    match hooks.start(cmd, Some(config), label.to_string(), true, HOOK_TIMEOUT) {
-        Ok(()) => Vec::new(),
-        Err(e) => vec![format!("{label}: could not run curl: {e}")],
+    let post = Post { label: label.to_string(), config, attempt: 0 };
+    hooks.post(post).into_iter().collect()
+}
+
+/// Give notifications already under way up to `limit` to arrive, then say
+/// which did not. For the way out, when there will be no later retry.
+pub fn finish_posts(limit: Duration) -> Vec<String> {
+    let mut notes = Vec::new();
+    let end = Instant::now() + limit;
+    loop {
+        let Ok(mut hooks) = HOOKS.lock() else { return notes };
+        notes.extend(hooks.reap());
+        let busy = hooks.pending.iter().any(|h| h.report_exit);
+        if !busy || Instant::now() >= end {
+            for (_, post) in hooks.delayed.drain(..) {
+                notes.push(format!("{} failed; not tried again before exiting", post.label));
+            }
+            return notes;
+        }
+        drop(hooks);
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -660,6 +742,7 @@ mod tests {
             query: String::new(),
             command: command.into(),
             command_clear: String::new(),
+            ..Default::default()
         }
     }
 
@@ -947,7 +1030,9 @@ mod tests {
         // Generous: a loaded CI runner can take a while to start a shell, and
         // the cost of waiting is nothing next to a test that fails for it.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !out.exists() && std::time::Instant::now() < deadline {
+        // The shell makes the file before it writes to it.
+        let written = || std::fs::metadata(&out).is_ok_and(|m| m.len() > 0);
+        while !written() && std::time::Instant::now() < deadline {
             reap_hooks();
             std::thread::sleep(std::time::Duration::from_millis(20));
         }

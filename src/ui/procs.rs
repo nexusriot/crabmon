@@ -72,12 +72,16 @@ const NET: Col = col("net", SortBy::Net, "NET/s", 7);
 const WAIT: Col = col("wait", SortBy::Wait, "WAIT%", 6);
 /// Time blocked on disk. Joins the table when delay accounting measured it.
 const IOWAIT: Col = col("iowait", SortBy::IoWait, "IOW%", 6);
+/// Share of a GPU and GPU memory. They join the table when `[procs] gpu`
+/// measured them.
+const GPU: Col = col("gpu", SortBy::Gpu, "GPU%", 6);
+const GPUMEM: Col = col("gpumem", SortBy::GpuMem, "GPUMEM", 6);
 const NAME: Col = col("name", SortBy::Name, "COMMAND", 0);
 
 /// Every column `[procs] columns` can name.
-pub const ALL_COLUMNS: [Col; 22] = [
-    MARK, PID, USER, STATE, CPU, SPARK, WAIT, IOWAIT, MEM, PSS, SWAP, GROWTH, MAJFLT, NET, VIRT,
-    THR, NI, FD, DISK, TIME, PORTS, NAME,
+pub const ALL_COLUMNS: [Col; 24] = [
+    MARK, PID, USER, STATE, CPU, SPARK, WAIT, IOWAIT, GPU, GPUMEM, MEM, PSS, SWAP, GROWTH, MAJFLT,
+    NET, VIRT, THR, NI, FD, DISK, TIME, PORTS, NAME,
 ];
 
 /// Add the columns whose data has been measured, when the layout is
@@ -110,6 +114,11 @@ pub fn with_waits(
     // IOW% first, so that WAIT% inserted after the same column lands ahead
     // of it: CPU% WAIT% IOW%.
     add_measured(cols, automatic, &[(iowait, IOWAIT, after), (wait, WAIT, after)], width)
+}
+
+/// As `with_measured`, for GPU% and GPUMEM, before COMMAND.
+pub fn with_gpu(cols: Vec<Col>, automatic: bool, gpu: bool, width: u16) -> Vec<Col> {
+    add_measured(cols, automatic, &[(gpu, GPU, ""), (gpu, GPUMEM, "")], width)
 }
 
 fn add_measured(
@@ -295,7 +304,9 @@ pub fn text_table_with(procs: &[ProcRow], configured: &[String], width: u16) -> 
         with_net,
         width,
     );
-    let cols: Vec<Col> = with_waits(cols, configured.is_empty(), with_wait, with_iowait, width)
+    let cols = with_waits(cols, configured.is_empty(), with_wait, with_iowait, width);
+    let with_gpu_use = procs.iter().any(|p| p.gpu.is_some() || p.gpu_mem.is_some());
+    let cols: Vec<Col> = with_gpu(cols, configured.is_empty(), with_gpu_use, width)
         .into_iter()
         .filter(drawable)
         .collect();
@@ -434,6 +445,12 @@ fn field_text(key: SortBy, p: &ProcRow, name: &str, name_width: usize) -> String
         SortBy::Growth => String::new(),
         SortBy::Wait => percent_text(p.cpu_wait),
         SortBy::IoWait => percent_text(p.io_wait),
+        SortBy::Gpu => percent_text(p.gpu),
+        SortBy::GpuMem => match p.gpu_mem {
+            None => "     -".into(),
+            Some(0) => "     ·".into(),
+            Some(b) => format!("{:>6}", compact_bytes(b)),
+        },
         SortBy::MajFlt => match p.major_faults_ps {
             None => "-".into(),
             Some(v) if v < 0.5 => "·".into(),
@@ -532,6 +549,10 @@ fn title(app: &App) -> Line<'static> {
     if app.cfg.procs.cpu_scale == crate::config::CpuScale::Machine {
         spans.push(Span::styled("CPU% of machine ", Style::default().fg(app.theme.accent)));
     }
+    // An opened host was sending a summary until now.
+    if app.snap.partial.is_some() {
+        spans.push(Span::styled("asking for all of them… ", Style::default().fg(app.theme.warn)));
+    }
     if !app.filter_text.is_empty() {
         spans.push(Span::styled(
             format!("/{} ", app.filter_text),
@@ -589,6 +610,12 @@ pub fn draw(f: &mut Frame<'_>, area: Rect, app: &mut App) {
         app.cfg.procs.columns.is_empty(),
         app.snap.procs.iter().any(|p| p.cpu_wait.is_some()),
         app.snap.procs.iter().any(|p| p.io_wait.is_some()),
+        inner.width,
+    );
+    let cols = with_gpu(
+        cols,
+        app.cfg.procs.columns.is_empty(),
+        app.snap.procs.iter().any(|p| p.gpu.is_some() || p.gpu_mem.is_some()),
         inner.width,
     );
     app.proc_area = area;
@@ -776,7 +803,11 @@ fn draw_groups(f: &mut Frame<'_>, area: Rect, inner: Rect, app: &mut App) {
     // that average CPU against a quota hides — and only where some group has
     // a quota that elapsed periods. OOM is kills inside the group, and only
     // where one has happened: a column of zeros is a column nobody reads.
-    let mut with_throttle = groups.iter().any(|g| g.cgroup_throttled.is_some());
+    let mut with_throttle =
+        groups.iter().any(|g| g.cgroup_throttled.is_some() || g.cgroup_mem_high);
+    // PIDS only from half full: systemd gives every unit a limit in the
+    // thousands, and none of them is ever near it.
+    let with_pids = groups.iter().any(|g| g.cgroup_pids_ratio.is_some_and(|r| r >= 0.5));
     let mut with_oom = groups.iter().any(|g| g.cgroup_oom_kills.is_some_and(|n| n > 0));
     // UNIT is what systemd says about the unit — failed, crash-looping,
     // restarting — and appears once any unit in view has something to say.
@@ -790,6 +821,7 @@ fn draw_groups(f: &mut Frame<'_>, area: Rect, inner: Rect, app: &mut App) {
     {
         // GROUP's floor, the three columns that always stay and their
         // gaps, then each optional column with the gap before it.
+        let pids = with_pids;
         let need = |disk: bool, net: bool, lim: bool, thr: bool, oom: bool, unit: u16| -> u16 {
             10 + 3 * 7
                 + 9
@@ -798,6 +830,7 @@ fn draw_groups(f: &mut Frame<'_>, area: Rect, inner: Rect, app: &mut App) {
                 + if lim { 8 } else { 0 }
                 + if thr { 8 } else { 0 }
                 + if oom { 6 } else { 0 }
+                + if pids { 6 } else { 0 }
                 + if unit > 0 { unit + 1 } else { 0 }
         };
         let width = inner.width;
@@ -835,6 +868,7 @@ fn draw_groups(f: &mut Frame<'_>, area: Rect, inner: Rect, app: &mut App) {
         (with_net, "NET", 9),
         (with_limit, "LIMIT", 7),
         (with_throttle, "THROTL", 7),
+        (with_pids, "PIDS", 5),
         (with_oom, "OOM", 5),
         (with_unit, "UNIT", unit_w),
     ] {
@@ -906,10 +940,35 @@ fn draw_groups(f: &mut Frame<'_>, area: Rect, inner: Rect, app: &mut App) {
         if with_limit {
             // The group's memory against its own limit. `-` is a group with
             // no limit, which is not the same as one with room to spare.
-            cells.push(ratio_cell(g.cgroup_mem_ratio));
+            // Coloured by what could not be freed: full of file cache is what
+            // a limit is for, and is marked `c`.
+            cells.push(match (g.cgroup_mem_ratio, g.cgroup_pinned_ratio) {
+                (Some(r), Some(pinned)) if r >= app.cfg.thresholds.warn && pinned < r / 2.0 => {
+                    let text = format!("{:>5.0}%c", r * 100.0);
+                    Cell::from(Span::styled(text, Style::default().fg(app.theme.ok)))
+                }
+                (r, _) => ratio_cell(r),
+            });
         }
         if with_throttle {
-            cells.push(ratio_cell(g.cgroup_throttled));
+            cells.push(match g.cgroup_mem_high {
+                // Held back for its memory rather than its CPU.
+                true => Cell::from(Span::styled("   mem", Style::default().fg(app.theme.warn))),
+                false => ratio_cell(g.cgroup_throttled),
+            });
+        }
+        if with_pids {
+            cells.push(match g.cgroup_pids_ratio {
+                None => Cell::from("   -"),
+                Some(r) => Cell::from(Span::styled(
+                    format!("{:>3.0}%", r * 100.0),
+                    Style::default().fg(app.theme.usage(
+                        r,
+                        app.cfg.thresholds.warn,
+                        app.cfg.thresholds.crit,
+                    )),
+                )),
+            });
         }
         if with_oom {
             cells.push(match g.cgroup_oom_kills {

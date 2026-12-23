@@ -91,6 +91,12 @@ pub enum Mode {
     Note,
     /// `X`: the processes that exited over the last minute, by command.
     Exits,
+    /// Connections by process and peer.
+    Connections,
+    /// What sampling costs, part by part.
+    Cost,
+    /// Processes on every host of a fleet.
+    FleetSearch,
     /// `p` in the detail pane: what a process spends its CPU time on.
     Profile,
 }
@@ -252,6 +258,14 @@ pub struct App {
     /// tests and embedders want — an `App` must never write to the user's real
     /// config file just because it was constructed.
     pub config_path: Option<PathBuf>,
+    /// The config file has settings crabmon does not know, which saving over
+    /// it would delete.
+    unsaved_settings: bool,
+    /// Runs hooks, posts notifications and remembers what was announced.
+    pub pager: crate::pager::Pager,
+    /// What this session's own machine is called in the remembered alerts;
+    /// fleet hosts go by their target.
+    alert_host: String,
 
     /// The layout `persist` writes while a fleet is being watched. A fleet
     /// opens on the fleet table and `Enter` on a host switches to that host's
@@ -328,6 +342,8 @@ pub struct App {
     /// same thing in a replay as it did live and lands where its marker is.
     /// Cleared whenever the engine is rebuilt.
     replay_origin: Option<u64>,
+    /// Frames of a recording with a stretch before them that was not recorded.
+    pub replay_gaps: Vec<usize>,
     /// Per-PID time series: the TREND column and the detail pane's charts.
     proc_hist: HashMap<u32, ProcSeries>,
     /// Sockets of the process whose detail pane is open, fetched on demand.
@@ -350,6 +366,12 @@ pub struct App {
     pub detail_kwait: Option<crate::metrics::kstack::KernelWait>,
     /// The profile popup's subject and result.
     pub profile: Option<ProfileRun>,
+    /// Whether the profile popup shows who called what.
+    pub profile_tree: bool,
+    /// Lists connections for as long as their popup is open.
+    pub connections: Option<crate::metrics::peers::Watcher>,
+    /// The sampler's timings, for as long as their popup is open.
+    pub timings: Option<std::sync::Arc<crate::health::Timings>>,
     /// What takes a profile. Swapped in tests.
     pub profiler: fn(u32, Duration) -> Result<crate::profile::Profile, String>,
     /// Where actions are logged. `None` disables the audit log.
@@ -372,6 +394,9 @@ impl App {
         let mut app = App {
             events: crate::events::Timeline::default(),
             persisted_layout: cfg.layout,
+            unsaved_settings: false,
+            pager: crate::pager::Pager::default(),
+            alert_host: String::new(),
             refresh: Duration::from_millis(cfg.refresh_ms),
             filter_text: cfg.filter.clone(),
             filter: filter::parse(&cfg.filter).unwrap_or_default(),
@@ -452,6 +477,7 @@ impl App {
             last_frame_id: None,
             stale: false,
             replay_origin: None,
+            replay_gaps: Vec::new(),
             proc_hist: HashMap::new(),
             detail_sockets: Vec::new(),
             detail_files: None,
@@ -461,7 +487,10 @@ impl App {
             detail_env: None,
             detail_kwait: None,
             profile: None,
-            profiler: crate::profile::run,
+            profiler: crate::profile::run_with_stacks,
+            profile_tree: false,
+            connections: None,
+            timings: None,
             audit_path: None,
             audit_entries: Vec::new(),
             rows: Vec::new(),
@@ -470,6 +499,9 @@ impl App {
         };
         app.last_frame_id = app.source.frame_id();
         app.load_keymap();
+        let mut gaps = crate::segments::Gaps::default();
+        let times = app.source.frame_times().unwrap_or_default();
+        app.replay_gaps = (0..times.len()).filter(|i| gaps.next(times[*i]).is_some()).collect();
         // The first frame is taken here, not in `tick`, so the timeline never
         // compares it with anything. Unit and kernel trouble shows anyway in
         // the next frame, which repeats it; a note is in one frame only, and
@@ -504,6 +536,23 @@ impl App {
         }
     }
 
+    /// Take up the alerts an earlier session had announced, and remember this
+    /// one's. Never for a replay, whose alerts are not news.
+    pub fn open_alert_state(&mut self, pager: crate::pager::Pager, host: &str) {
+        if self.source.timeline().is_some() {
+            return;
+        }
+        self.pager = pager;
+        self.alert_host = host.to_string();
+        let host = self.alert_state_host();
+        self.pager.restore(&host, &mut self.alerts);
+    }
+
+    /// The name the selected host's alerts are remembered under.
+    fn alert_state_host(&self) -> String {
+        self.fleet_target().unwrap_or_else(|| self.alert_host.clone())
+    }
+
     // -------------------------------------------------------------- refresh
 
     pub fn due(&self) -> bool {
@@ -531,7 +580,17 @@ impl App {
     }
 
     pub fn tick(&mut self) {
+        // It looks only while somebody is looking at it.
+        if self.mode != Mode::Connections {
+            self.connections = None;
+        }
+        if self.mode != Mode::Cost
+            && let Some(timings) = self.timings.take()
+        {
+            timings.watch(false);
+        }
         self.poll_timeline_scan();
+        self.ask_fleet();
         let dt = self.last_refresh.elapsed();
         let next = self.source.shared_snapshot(dt);
         // Compare against the preceding sample, not mere PID membership:
@@ -551,7 +610,7 @@ impl App {
         self.tagged.retain(|pid| same.contains(pid));
         self.pinned.retain(|pid| same.contains(pid));
         self.collapsed.retain(|pid| same.contains(pid));
-        self.snap = next;
+        let before = std::mem::replace(&mut self.snap, next).taken_at_unix;
         self.last_refresh = Instant::now();
         self.generation = self.generation.wrapping_add(1);
         self.evaluate_parked_hosts();
@@ -577,6 +636,10 @@ impl App {
         // of it. The timeline already has them, and lists each once.
         if !self.pending_notes.is_empty() {
             self.snap.notes.append(&mut self.pending_notes);
+        }
+        if self.crossed_gap(before) {
+            self.gap_in_history();
+            self.alerts.interrupt();
         }
         self.record_history();
         self.alerts.muted = self.muted.clone();
@@ -608,6 +671,27 @@ impl App {
     /// dashboard says why.
     pub fn is_stale(&self) -> bool {
         self.stale
+    }
+
+    /// Whether playing on from a frame taken at `before` to this one passed
+    /// over a stretch that was not recorded.
+    fn crossed_gap(&self, before: u64) -> bool {
+        let Some(times) = self.source.frame_times() else { return false };
+        let now = self.snap.taken_at_unix;
+        self.replay_gaps.iter().any(|i| times[*i] == now && before < now)
+    }
+
+    fn gap_in_history(&mut self) {
+        let one = [
+            &mut self.cpu_hist,
+            &mut self.mem_hist,
+            &mut self.swap_hist,
+            &mut self.net_rx_hist,
+            &mut self.net_tx_hist,
+            &mut self.disk_r_hist,
+            &mut self.disk_w_hist,
+        ];
+        one.into_iter().chain(&mut self.per_core_hist).for_each(History::gap);
     }
 
     fn record_history(&mut self) {
@@ -814,7 +898,8 @@ impl App {
             active
                 .iter()
                 .filter(|a| {
-                    crate::silence::covering(&self.cfg.silences, &self.muted, &a.name, &hosts, at)
+                    let (windows, muted) = (&self.cfg.silences, &self.muted);
+                    crate::silence::covering(windows, muted, &a.name, &a.subject, &hosts, at)
                         .is_none()
                 })
                 .count()
@@ -850,10 +935,12 @@ impl App {
             if host.index == selected {
                 continue;
             }
-            let (engine, active) = self
-                .host_alerts
-                .entry(host.target.clone())
-                .or_insert_with(|| (AlertEngine::configured(&self.cfg), Vec::new()));
+            let (engine, active) =
+                self.host_alerts.entry(host.target.clone()).or_insert_with(|| {
+                    let mut engine = AlertEngine::configured(&self.cfg);
+                    self.pager.restore(&host.target, &mut engine);
+                    (engine, Vec::new())
+                });
             if !host.is_live() {
                 // An unobserved interval cannot count toward a hold time, and
                 // a host that is not answering is not over any threshold.
@@ -976,6 +1063,8 @@ impl App {
             if let Some((engine, active)) = self.host_alerts.remove(&target) {
                 self.alerts = engine;
                 self.active_alerts = active;
+            } else {
+                self.pager.restore(&target, &mut self.alerts);
             }
         }
         self.source.select_host(host.index);
@@ -1250,6 +1339,12 @@ impl App {
     // ---------------------------------------------------------------- input
 
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
+        let action = self.handle_key(key);
+        self.ask_fleet();
+        action
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) -> Action {
         // Ctrl-C must always quit: in raw mode the terminal will not do it for us.
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Action::Quit;
@@ -1331,6 +1426,9 @@ impl App {
             | Mode::AuditLog
             | Mode::Events
             | Mode::Exits
+            | Mode::Connections
+            | Mode::Cost
+            | Mode::FleetSearch
             | Mode::Profile => {
                 self.on_popup_key(key);
                 Action::None
@@ -1351,7 +1449,7 @@ impl App {
     /// Whether the open popup has a cursor and a search: the two that list
     /// things worth going to.
     fn popup_navigable(&self) -> bool {
-        matches!(self.mode, Mode::Events | Mode::Alerts)
+        matches!(self.mode, Mode::Events | Mode::Alerts | Mode::Connections | Mode::FleetSearch)
     }
 
     /// The events the popup shows, newest first: those of the chosen source,
@@ -1371,10 +1469,11 @@ impl App {
     pub fn visible_alert_rows(&self) -> Vec<AlertRow<'_>> {
         let needle = self.popup_query.to_lowercase();
         let firing = |name: &str| self.active_alerts.iter().any(|a| a.name == name);
-        let mut rows: Vec<AlertRow> = self
-            .alerts
-            .rules
-            .iter()
+        // Worst first, and in the config's order within one severity.
+        let mut rules: Vec<_> = self.alerts.rules.iter().collect();
+        rules.sort_by_key(|r| std::cmp::Reverse(r.severity));
+        let mut rows: Vec<AlertRow> = rules
+            .into_iter()
             .filter(|r| !self.alerts_firing_only || firing(&r.name))
             .filter(|r| {
                 needle.is_empty()
@@ -1472,6 +1571,8 @@ impl App {
             KeyCode::Enter => {
                 match self.mode {
                     Mode::Events => self.go_to_event(),
+                    Mode::Connections => self.go_to_peer(),
+                    Mode::FleetSearch => self.go_to_hit(),
                     _ => self.go_to_alert_row(),
                 }
                 return true;
@@ -1497,6 +1598,67 @@ impl App {
             self.popup_scroll = self.popup_cursor + 1 - page;
         }
         true
+    }
+
+    /// What a search of the fleet has found; the error is a query that does
+    /// not parse. Nothing until the query is entered: each letter of it would
+    /// be a question put to every host.
+    pub fn fleet_found(&self) -> Result<crate::fleet::Found, String> {
+        if self.popup_typing || self.popup_query.trim().is_empty() {
+            return Ok(Default::default());
+        }
+        let filter = crate::filter::parse(&self.popup_query)?;
+        if filter.needs_ports() {
+            return Err("port: can only be asked about this machine".into());
+        }
+        Ok(crate::fleet::search(&self.source.fleet(), &self.popup_query, &filter))
+    }
+
+    fn go_to_hit(&mut self) {
+        let found = self.fleet_found().unwrap_or_default();
+        let Some(hit) = found.hits.get(self.popup_cursor) else { return };
+        let Some(row) = self.fleet().iter().position(|h| h.index == hit.host) else { return };
+        self.mode = Mode::Normal;
+        self.fleet_selected = row;
+        self.fleet_cursor = Some(hit.host);
+        self.open_host();
+        self.go_to_process(hit.process.pid);
+    }
+
+    /// Tell a fleet what is needed of the hosts nobody has opened. Their
+    /// processes are most of what they would send, so those are asked for
+    /// only by a rule that reads them, or for as long as a search is open.
+    fn ask_fleet(&mut self) {
+        let everything = self.alerts.rules.iter().any(|r| r.reads_processes());
+        let searching = self.mode == Mode::FleetSearch
+            && !self.popup_typing
+            && crate::filter::parse(&self.popup_query).is_ok_and(|f| !f.needs_ports());
+        let query = self.popup_query.clone();
+        self.source.ask_fleet(
+            everything,
+            Some(query.as_str()).filter(|q| searching && !q.trim().is_empty()),
+        );
+    }
+
+    /// The connections popup's rows, narrowed by the search.
+    pub fn visible_peers(&self) -> Vec<crate::metrics::peers::Peer> {
+        let Some(Ok(found)) = self.connections.as_ref().and_then(|w| w.latest()) else {
+            return Vec::new();
+        };
+        let needle = self.popup_query.to_lowercase();
+        found.peers.iter().filter(|p| p.mentions(&needle)).cloned().collect()
+    }
+
+    fn go_to_peer(&mut self) {
+        let peer = self.visible_peers().into_iter().nth(self.popup_cursor);
+        match peer.map(|p| p.pid) {
+            Some(Some(pid)) => {
+                self.mode = Mode::Normal;
+                self.go_to_process(pid);
+            }
+            Some(None) => self.set_status("whose connection that is needs root to see"),
+            None => {}
+        }
     }
 
     /// Enter in the events popup: to the host it happened on, and then to
@@ -1536,7 +1698,17 @@ impl App {
                 self.open_popup(Mode::Alerts);
                 self.popup_query = rule.to_lowercase();
             }
-            Some(Subject::Storage { .. } | Subject::Clock) | None => {}
+            Some(
+                Subject::Storage { .. }
+                | Subject::Clock
+                | Subject::Mount(_)
+                | Subject::Timer(_)
+                | Subject::Hardware(_)
+                | Subject::Link(_)
+                | Subject::Probe(_)
+                | Subject::Metric(_),
+            )
+            | None => {}
         }
     }
 
@@ -1597,6 +1769,10 @@ impl App {
             KeyCode::Char('S') if self.mode == Mode::Alerts => self.open_silence(),
             KeyCode::Char('p') if matches!(self.mode, Mode::Detail | Mode::Profile) => {
                 self.start_profile()
+            }
+            KeyCode::Char('t') if self.mode == Mode::Profile => {
+                self.profile_tree = !self.profile_tree;
+                self.popup_scroll = 0;
             }
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => {
                 self.popup_scroll = 0;
@@ -1667,9 +1843,18 @@ impl App {
             Mode::Alerts => self.visible_alert_rows().len(),
             Mode::AuditLog => self.audit_entries.len(),
             Mode::Profile => match self.profile.as_ref().map(|r| &r.state) {
-                Some(ProfileState::Done(p)) => p.functions.len(),
+                Some(ProfileState::Done(p)) => match (&p.stacks, self.profile_tree) {
+                    (Some(stacks), true) => stacks.lines(p.samples).len(),
+                    _ => p.functions.len(),
+                },
                 _ => 0,
             },
+            Mode::Connections => self.visible_peers().len(),
+            Mode::FleetSearch => self.fleet_found().map_or(0, |f| f.hits.len()),
+            Mode::Cost => self
+                .timings
+                .as_ref()
+                .map_or(0, |t| crate::ui::cost::rows(&t.spent(), &self.cfg, self.refresh).len()),
             Mode::Exits => self.snap.exits.as_ref().map_or(0, |e| e.groups.len()),
             Mode::Events => self.visible_events().len(),
             Mode::Unit => crate::ui::popups::UNIT_FIELDS + self.unit_log.len(),
@@ -1749,6 +1934,10 @@ impl App {
                 self.rebuild_view();
             }
 
+            KeyCode::Char('/') if self.in_fleet() && !self.fleet().is_empty() => {
+                self.open_popup(Mode::FleetSearch);
+                self.popup_typing = true;
+            }
             KeyCode::Char('/') => {
                 self.mode = Mode::Filter;
             }
@@ -1883,6 +2072,21 @@ impl App {
             KeyCode::Char('y') => self.yank(),
             KeyCode::Char('L') => self.open_audit_log(),
             KeyCode::Char('X') => self.open_popup(Mode::Exits),
+            KeyCode::Char('D') => match self.source.timings() {
+                Some(timings) => {
+                    timings.watch(true);
+                    self.timings = Some(timings);
+                    self.open_popup(Mode::Cost);
+                }
+                None => self.set_status("this crabmon is not the one sampling: nothing to time"),
+            },
+            KeyCode::Char('w') => match self.samples_this_host() {
+                true => {
+                    self.connections = Some(crate::metrics::peers::Watcher::start());
+                    self.open_popup(Mode::Connections);
+                }
+                false => self.set_status("only this host's connections can be listed"),
+            },
 
             // Saved filters on the number keys.
             KeyCode::Char(c @ '1'..='9') => {
@@ -1985,13 +2189,14 @@ impl App {
     /// times `:` seeks by and the markers `(` and `)` jump between. A long
     /// recording takes a while to read through, and the replay is usable
     /// from its first frame meanwhile.
-    pub fn scan_replay(&mut self, path: PathBuf) {
+    pub fn scan_replay(&mut self, recording: impl Into<crate::segments::Recording>) {
+        let recording = recording.into();
         let rules = self.cfg.alerts.clone();
         let limit = self.cfg.max_frame_bytes;
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned =
             std::thread::Builder::new().name("crabmon-timeline".into()).spawn(move || {
-                let _ = tx.send(crate::record::scan_timeline_with_limit(&path, rules, limit));
+                let _ = tx.send(crate::record::scan_timeline_with_limit(recording, rules, limit));
             });
         if spawned.is_ok() {
             self.timeline_scan = Some(rx);
@@ -2070,12 +2275,13 @@ impl App {
                     self.close_prompt();
                     return;
                 };
-                match crate::record::parse_seek(
-                    &self.input,
-                    pos,
-                    len,
-                    self.replay_timeline.as_ref(),
-                ) {
+                // Times are known at once from an index; markers take a scan.
+                let times = crate::record::Timeline {
+                    at_unix: self.source.frame_times().unwrap_or_default().to_vec(),
+                    ..Default::default()
+                };
+                let timeline = self.replay_timeline.as_ref().unwrap_or(&times);
+                match crate::record::parse_seek(&self.input, pos, len, Some(timeline)) {
                     Ok(target) => {
                         self.input.clear();
                         self.close_prompt();
@@ -2262,7 +2468,10 @@ impl App {
             }
             KeyCode::Char(c) => self.input.push(c),
             KeyCode::Enter => {
-                let names: Vec<String> = self.alerts.rules.iter().map(|r| r.name.clone()).collect();
+                let mut names: Vec<String> =
+                    self.alerts.rules.iter().map(|r| r.name.clone()).collect();
+                // One subject of an `each` rule can be silenced on its own.
+                names.extend(self.active_alerts.iter().map(|a| a.key()));
                 match crate::silence::parse_request(&self.input, &names) {
                     Ok(request) => {
                         self.apply_silence(request);
@@ -2968,6 +3177,7 @@ impl App {
             self.alerts.take_commands();
             self.alerts.take_notices();
             self.alerts.take_fired();
+            self.alerts.take_notes();
             return Vec::new();
         }
         // The rules were evaluated in `tick`; passing what is firing along
@@ -2977,6 +3187,9 @@ impl App {
         let drained =
             crate::supervisor::drain_with_alerts(&mut self.alerts, flight, &self.snap, &active);
         let mut notes = drained.notes;
+        notes.extend(self.alerts.take_notes());
+        let host = self.alert_state_host();
+        self.pager.note(&host, &self.alerts);
         // The host a hook is told about is the one whose rows are on screen.
         // Under a fleet that is the selected target, not this machine.
         let label = self.fleet_target().unwrap_or_default();
@@ -2991,6 +3204,8 @@ impl App {
         let hosts = self.source.fleet();
         for (target, (engine, _)) in self.host_alerts.iter_mut() {
             engine.take_fired();
+            notes.extend(engine.take_notes().into_iter().map(|n| format!("{target}: {n}")));
+            self.pager.note(target, engine);
             let mut theirs = engine.take_commands();
             let mut their_notices = engine.take_notices();
             if theirs.is_empty() && their_notices.is_empty() {
@@ -3010,8 +3225,7 @@ impl App {
             commands.extend(theirs);
             notices.extend(their_notices);
         }
-        notes.extend(crate::supervisor::spawn_hooks(&commands));
-        notes.extend(crate::notify::send(&self.cfg.notify, &notices));
+        notes.extend(self.pager.send(&self.cfg.notify, &commands, &notices, Instant::now()));
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         for note in &notes {
             if self.alert_notes.len() >= ALERT_NOTES {
@@ -3043,9 +3257,7 @@ impl App {
         }
         // What a start refuses, a reload refuses too: an edit that breaks a
         // maintenance window or a notification target keeps the old ones.
-        if let Err(e) = crate::silence::validate(&loaded.silences)
-            .and_then(|()| crate::notify::validate(&loaded.notify))
-        {
+        if let Err(e) = loaded.validate() {
             self.set_status(format!("config unchanged: {e}"));
             return;
         }
@@ -3074,11 +3286,13 @@ impl App {
         self.refresh = Duration::from_millis(self.cfg.refresh_ms);
         self.load_keymap();
         // Rules are rebuilt from the file, which is the main reason to do
-        // this at all — and the engine's hold times and series start again
-        // with them, since a rule that has been edited is a new rule.
-        self.alerts = AlertEngine::configured(&self.cfg);
+        // this at all. One that has been edited is a new rule and starts
+        // again; the others carry on, or every reload would page afresh.
+        self.alerts.reconfigure(&self.cfg);
         self.replay_origin = None;
-        self.host_alerts.clear();
+        for (engine, _) in self.host_alerts.values_mut() {
+            engine.reconfigure(&self.cfg);
+        }
         self.host_alert_seen.clear();
         self.active_alerts.clear();
         if history_changed {
@@ -3086,6 +3300,7 @@ impl App {
         }
         self.rebuild_view();
         self.set_status(format!("reloaded {}", path.display()));
+        self.note_unknown_settings(&crate::config::unknown_keys_in(&path));
     }
 
     /// Build the key map from `[keys]`, saying what could not be used.
@@ -3126,8 +3341,24 @@ impl App {
         });
     }
 
+    /// Say which settings in the config file do not exist, and stop saving
+    /// over the file while it has any.
+    pub fn note_unknown_settings(&mut self, unknown: &[String]) {
+        self.unsaved_settings = !unknown.is_empty();
+        if let Some(first) = unknown.first() {
+            let more = match unknown.len() {
+                1 => String::new(),
+                n => format!(" and {} more", n - 1),
+            };
+            self.set_status(format!("unknown setting {first}{more}; not saving the config"));
+        }
+    }
+
     pub fn persist(&self) {
         let Some(path) = &self.config_path else { return };
+        if self.unsaved_settings {
+            return;
+        }
         let mut cfg = self.cfg.clone();
         // Under a fleet the layout is session state; see `persisted_layout`.
         if !self.fleet().is_empty() {
@@ -3328,6 +3559,13 @@ pub struct GroupRow {
     /// the group rather than to a task.
     pub cgroup_mem: Option<u64>,
     pub cgroup_mem_ratio: Option<f64>,
+    /// The same without what the kernel could take back: a group at its
+    /// limit that is mostly file cache is in no danger.
+    pub cgroup_pinned_ratio: Option<f64>,
+    /// Processes and threads against the group's limit on them.
+    pub cgroup_pids_ratio: Option<f64>,
+    /// It is being slowed down for going over `memory.high`.
+    pub cgroup_mem_high: bool,
     pub cgroup_cpu_ratio: Option<f64>,
     /// Share of the last interval's quota periods the group was throttled in.
     pub cgroup_throttled: Option<f64>,
@@ -3393,6 +3631,9 @@ pub fn group_rows<'a>(
                 net_bps: None,
                 cgroup_mem: None,
                 cgroup_mem_ratio: None,
+                cgroup_pinned_ratio: None,
+                cgroup_pids_ratio: None,
+                cgroup_mem_high: false,
                 cgroup_cpu_ratio: None,
                 cgroup_throttled: None,
                 cgroup_oom_kills: None,
@@ -3421,6 +3662,14 @@ pub fn group_rows<'a>(
             let Some(stat) = snap.cgroup_named(name) else { continue };
             entry.cgroup_mem = stat.mem_current;
             entry.cgroup_mem_ratio = stat.mem_ratio();
+            entry.cgroup_pinned_ratio = stat.mem_pinned_ratio();
+            entry.cgroup_pids_ratio = stat.pids_ratio();
+            entry.cgroup_mem_high = stat.mem_high_ps.is_some_and(|n| n > 0.0);
+            // The group's own count needs no root and misses no process that
+            // came and went between two samples.
+            if let (Some(r), Some(w)) = (stat.io_read_bps, stat.io_write_bps) {
+                entry.io_bps = r + w;
+            }
             entry.cgroup_cpu_ratio = stat.cpu_ratio();
             entry.cgroup_throttled = stat.throttled_ratio;
             entry.cgroup_oom_kills = stat.oom_kills;
@@ -3459,6 +3708,9 @@ pub fn group_rows<'a>(
                 net_bps: None,
                 cgroup_mem: None,
                 cgroup_mem_ratio: None,
+                cgroup_pinned_ratio: None,
+                cgroup_pids_ratio: None,
+                cgroup_mem_high: false,
                 cgroup_cpu_ratio: None,
                 cgroup_throttled: None,
                 cgroup_oom_kills: None,

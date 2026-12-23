@@ -211,6 +211,7 @@ pub fn run(cfg: &crate::config::Config, path: &Path) -> Report {
         Check::timed(|| gpu(cfg)),
         Check::timed(|| descriptors(cfg).with_required(cfg.procs.fds)),
         Check::timed(|| proportional_memory(cfg)),
+        Check::timed(|| process_gpu(cfg).with_required(cfg.procs.gpu)),
         Check::timed(|| process_network(cfg).with_required(cfg.procs.net)),
         Check::timed(board),
         Check::timed(backlight),
@@ -223,6 +224,13 @@ pub fn run(cfg: &crate::config::Config, path: &Path) -> Report {
         Check::timed(|| deleted_files(cfg)),
         Check::timed(clock),
         Check::timed(numa),
+        Check::timed(mounts),
+        Check::timed(kernel_limits),
+        Check::timed(|| listeners(cfg)),
+        Check::timed(hardware),
+        Check::timed(|| timers(cfg)),
+        Check::timed(|| custom_metrics(cfg).with_required(!cfg.metrics.is_empty())),
+        Check::timed(|| probes(cfg).with_required(!cfg.probes.is_empty())),
         Check::timed(|| config_file(cfg, path).with_required(true)),
         Check::timed(|| alert_rules(cfg).with_required(true)),
         Check::timed(|| notifications(cfg).with_required(!cfg.notify.is_empty())),
@@ -610,6 +618,38 @@ fn proportional_memory(cfg: &crate::config::Config) -> Check {
     }
 }
 
+/// `[procs] gpu`. Read once, for who can be looked at rather than for how
+/// busy they are.
+fn process_gpu(cfg: &crate::config::Config) -> Check {
+    let id = "process-gpu";
+    if !cfg!(target_os = "linux") {
+        return Check::new(id, Status::Unavailable, "per-process GPU use needs Linux");
+    }
+    if !cfg.procs.gpu {
+        return Check::new(id, Status::Limited, "off; set [procs] gpu = true for GPU% and GPUMEM");
+    }
+    let found =
+        crate::metrics::gpuprocs::FdinfoReader::default().read(std::path::Path::new("/proc"));
+    let drawing = found.values().filter(|u| u.mem != Some(0)).count();
+    let nvidia = cfg.gpu.enabled && cfg.gpu.nvidia_smi;
+    let nvidia = nvidia.then(crate::metrics::gpuprocs::read_nvidia);
+    let mut detail = format!("{drawing} processes on an AMD or Intel GPU");
+    match &nvidia {
+        Some(Some(found)) => detail += &format!(", {} on an NVIDIA one", found.len()),
+        Some(None) => detail += "; nvidia-smi pmon does not answer",
+        None => {}
+    }
+    if nvidia.is_none() && which("nvidia-smi") {
+        return Check::new(id, Status::Limited, detail + "; NVIDIA cards are not asked")
+            .with_remedy("set [gpu] nvidia_smi = true to count those too");
+    }
+    match other_users_process().is_none_or(|pid| found.contains_key(&pid)) {
+        true => Check::new(id, Status::Ok, detail),
+        false => Check::new(id, Status::Limited, detail + ", of our own processes")
+            .with_remedy("run as root to see every process's use of the GPU"),
+    }
+}
+
 fn process_network(cfg: &crate::config::Config) -> Check {
     if !cfg!(target_os = "linux") {
         return Check::new("process-net", Status::Unavailable, "per-process traffic needs Linux");
@@ -853,6 +893,172 @@ fn clock() -> Check {
     }
 }
 
+fn mounts() -> Check {
+    let Some(found) = crate::metrics::mounts::MountReader::default().sample() else {
+        return Check::new("mounts", Status::Unavailable, "watching mounts needs Linux");
+    };
+    let silent: Vec<&str> =
+        found.iter().filter(|m| m.stale_secs.is_some()).map(|m| m.entry.mount.as_str()).collect();
+    let stopped: Vec<&str> =
+        found.iter().filter(|m| m.turned_read_only).map(|m| m.entry.mount.as_str()).collect();
+    if !silent.is_empty() {
+        let detail = format!("not responding: {}", silent.join(", "));
+        return Check::new("mounts", Status::Limited, detail)
+            .with_remedy("check the server behind it; everything else is measured without it");
+    }
+    if !stopped.is_empty() {
+        let detail = format!("read-only and should not be: {}", stopped.join(", "));
+        return Check::new("mounts", Status::Limited, detail)
+            .with_remedy("look in the kernel log for the error that caused it, then run fsck");
+    }
+    Check::new("mounts", Status::Ok, format!("{} filesystems, all responding", found.len()))
+}
+
+fn kernel_limits() -> Check {
+    match crate::metrics::limits::LimitReader::default().sample() {
+        None => Check::new(
+            "kernel-limits",
+            Status::Unavailable,
+            "the kernel does not report its limits",
+        ),
+        Some(l) => {
+            let share = |name: &str| l.percent(name).unwrap_or(0.0);
+            let detail = format!(
+                "files {:.0}%, pids {:.0}%, threads {:.0}% in use",
+                share("files"),
+                share("pids"),
+                share("threads")
+            );
+            Check::new("kernel-limits", Status::Ok, detail)
+        }
+    }
+}
+
+fn listeners(cfg: &crate::config::Config) -> Check {
+    if !cfg.listen.enabled {
+        return Check::new("listeners", Status::Unavailable, "[listen] enabled is off");
+    }
+    match crate::metrics::listen::read() {
+        None => Check::new("listeners", Status::Unavailable, "ss is missing or did not run")
+            .with_remedy("install iproute2 to see how full each listener's queue is"),
+        Some(found) => {
+            let detail = format!("{} listening sockets, from ss", found.len());
+            Check::new("listeners", Status::Ok, detail)
+        }
+    }
+}
+
+fn hardware() -> Check {
+    let Some(h) = crate::metrics::hardware::HardwareReader::default().read() else {
+        let detail = "no memory error counters, throttle counters or fans (usual in a VM)";
+        return Check::new("hardware", Status::Unavailable, detail);
+    };
+    let detail = format!(
+        "memory errors {}, throttling {}, {} fans turning",
+        if h.ecc { "counted" } else { "not counted (no ECC, or no EDAC driver)" },
+        if h.throttled.is_some() { "counted" } else { "not counted" },
+        h.fans.len()
+    );
+    match h.trouble() {
+        Some((trouble, _)) => {
+            Check::new("hardware", Status::Limited, format!("{trouble}; {detail}"))
+        }
+        None => Check::new("hardware", Status::Ok, detail),
+    }
+}
+
+fn late_timers(cfg: &crate::config::Config) -> Option<Vec<crate::metrics::timers::LateTimer>> {
+    crate::metrics::timers::read(&mut Default::default(), cfg.units.timers()?)
+}
+
+fn timers(cfg: &crate::config::Config) -> Check {
+    if cfg.units.timers().is_none() {
+        let detail = "[units] is off, or its timer_grace_secs is 0";
+        return Check::new("timers", Status::Unavailable, detail);
+    }
+    match late_timers(cfg) {
+        None => Check::new("timers", Status::Unavailable, "needs systemd 249 or later"),
+        Some(late) if late.is_empty() => {
+            Check::new("timers", Status::Ok, "no systemd timer is late")
+        }
+        Some(late) => {
+            let all: Vec<String> =
+                late.iter().map(|t| format!("{} {}", t.label(), t.story())).collect();
+            Check::new("timers", Status::Limited, all.join("; "))
+        }
+    }
+}
+
+/// Run every one of `each` at once and collect what they say.
+fn all_at_once<C: Sync, R: Send>(each: &[C], run: fn(&C) -> R) -> Vec<R> {
+    std::thread::scope(|s| {
+        let running: Vec<_> = each.iter().map(|c| s.spawn(move || run(c))).collect();
+        running.into_iter().filter_map(|r| r.join().ok()).collect()
+    })
+}
+
+/// Whether the side column has a place for the checks panel: a config written
+/// before there was one lists the others and leaves it out.
+fn undrawn(cfg: &crate::config::Config) -> &'static str {
+    match cfg.panels.checks && !cfg.panel_order.iter().any(|p| p == "checks") {
+        true => "; panel_order does not list \"checks\", so no panel shows them",
+        false => "",
+    }
+}
+
+/// Runs each command once, as sampling would.
+fn custom_metrics(cfg: &crate::config::Config) -> Check {
+    let id = "custom-metrics";
+    if cfg.metrics.is_empty() {
+        return Check::new(id, Status::Unavailable, "no [[metric]] is configured");
+    }
+    if let Err(why) = crate::metrics::custom::validate(&cfg.metrics) {
+        return Check::new(id, Status::Unavailable, why);
+    }
+    let ran = all_at_once(&cfg.metrics, crate::metrics::custom::measure);
+    let said: Vec<String> = ran
+        .iter()
+        .map(|m| match (&m.error, m.values.len()) {
+            (Some(why), _) => format!("{}: {why}", m.name),
+            (None, 1) => format!("{} ok", m.name),
+            (None, n) => format!("{} ok, {n} values", m.name),
+        })
+        .collect();
+    let detail = said.join("; ") + undrawn(cfg);
+    match ran.iter().filter(|m| m.error.is_some()).count() {
+        0 => Check::new(id, Status::Ok, detail),
+        n if n < ran.len() => Check::new(id, Status::Limited, detail),
+        _ => Check::new(id, Status::Unavailable, detail),
+    }
+}
+
+/// Checks each service once. One that is down is a finding of the probe and
+/// not a fault in it, so only a probe that could not be made is a problem.
+fn probes(cfg: &crate::config::Config) -> Check {
+    if cfg.probes.is_empty() {
+        return Check::new("probes", Status::Unavailable, "no [[probe]] is configured");
+    }
+    if let Err(why) = crate::metrics::probe::validate(&cfg.probes) {
+        return Check::new("probes", Status::Unavailable, why);
+    }
+    let snap = crate::metrics::Snapshot {
+        probes: all_at_once(&cfg.probes, crate::metrics::probe::check),
+        taken_at_unix: crate::metrics::sysinfo_source::now_unix(),
+        ..Default::default()
+    };
+    let said: Vec<String> = crate::ui::checks::rows(&snap)
+        .into_iter()
+        .map(|c| format!("{} {}", c.name, c.text))
+        .collect();
+    let detail = said.join("; ") + undrawn(cfg);
+    match snap.probes.iter().filter(|p| p.outcome.is_up().is_none()).count() {
+        0 => Check::new("probes", Status::Ok, detail),
+        n if n < snap.probes.len() => Check::new("probes", Status::Limited, detail),
+        _ => Check::new("probes", Status::Unavailable, detail)
+            .with_remedy("url probes are made by curl; is it installed?"),
+    }
+}
+
 fn numa() -> Check {
     match crate::metrics::numa::NumaReader::default().sample(&[], 0.0).len() {
         0 => Check::new("numa", Status::Ok, "one node; there is nothing to break down"),
@@ -892,7 +1098,14 @@ fn config_file(cfg: &crate::config::Config, path: &Path) -> Check {
         );
     }
     let (_, error) = crate::config::load_checked(&path.to_path_buf());
+    let unknown = crate::config::unknown_keys_in(path);
     match error {
+        None if !unknown.is_empty() => Check::new(
+            "config",
+            Status::Unavailable,
+            format!("{} has settings that do not exist: {}", path.display(), unknown.join(", ")),
+        )
+        .with_remedy("each is ignored, so whatever it was meant to change has not changed"),
         None => Check::new(
             "config",
             Status::Ok,
@@ -918,6 +1131,9 @@ fn config_file(cfg: &crate::config::Config, path: &Path) -> Check {
 /// The mount points crabmon's disk panel lists — sysinfo's, which leave out
 /// tmpfs and the other memory filesystems.
 fn measured_mounts() -> Vec<String> {
+    if let Some(mounts) = crate::metrics::mounts::MountReader::default().sample() {
+        return mounts.into_iter().map(|m| m.entry.mount).collect();
+    }
     sysinfo::Disks::new_with_refreshed_list()
         .map(|d| d.iter().map(|d| d.mount_point().to_string_lossy().to_string()).collect())
         .unwrap_or_default()
@@ -929,6 +1145,9 @@ fn alert_rules(cfg: &crate::config::Config) -> Check {
     let mounts = measured_mounts();
     for rule in &cfg.alerts {
         let needs = match rule.kind {
+            _ if rule.each && crate::subjects::refused(rule).is_some() => {
+                Some("each = true has nothing to split here")
+            }
             AlertKind::Deleted if !cfg.deleted.enabled => Some("[deleted] enabled is off"),
             AlertKind::Deleted if !cfg!(target_os = "linux") => {
                 Some("finding deleted files needs Linux")
@@ -946,10 +1165,56 @@ fn alert_rules(cfg: &crate::config::Config) -> Check {
             {
                 Some("one NUMA node, or no such figure")
             }
-            AlertKind::Disk | AlertKind::FillIn | AlertKind::Deleted
+            AlertKind::Disk | AlertKind::FillIn | AlertKind::Deleted | AlertKind::Mount
                 if !rule.target.is_empty() && !mounts.contains(&rule.target) =>
             {
                 Some("no measured filesystem is mounted there")
+            }
+            AlertKind::Limits
+                if crate::metrics::limits::LimitReader::default().sample().is_none() =>
+            {
+                Some("the kernel does not report its limits")
+            }
+            AlertKind::Listen if !cfg.listen.enabled => Some("[listen] enabled is off"),
+            AlertKind::Listen if crate::metrics::listen::read().is_none() => {
+                Some("ss is not installed")
+            }
+            AlertKind::Loss if !readable("/proc/net/softnet_stat") => {
+                Some("/proc/net/softnet_stat is unreadable")
+            }
+            AlertKind::PidLimit if !readable("/sys/fs/cgroup/cgroup.controllers") => {
+                Some("no cgroup v2")
+            }
+            AlertKind::Hardware
+                if crate::metrics::hardware::HardwareReader::default()
+                    .read()
+                    .is_none_or(|h| h.readings(rule.target.trim()).is_none()) =>
+            {
+                Some("nothing here reports that (see hardware)")
+            }
+            AlertKind::Timer if late_timers(cfg).is_none() => {
+                Some("timers are not watched here (see timers)")
+            }
+            AlertKind::Custom
+                if !cfg.metrics.iter().any(|m| {
+                    let whole = rule.target.split('/').next().unwrap_or_default();
+                    rule.target.is_empty() || m.name == whole
+                }) =>
+            {
+                Some("no [[metric]] is called that")
+            }
+            AlertKind::Probe | AlertKind::Latency | AlertKind::Cert
+                if !cfg.probes.iter().any(|p| rule.target.is_empty() || p.name == rule.target) =>
+            {
+                Some("no [[probe]] is called that")
+            }
+            AlertKind::Cert
+                if !cfg.probes.iter().any(|p| {
+                    p.url.to_ascii_lowercase().starts_with("https:")
+                        && (rule.target.is_empty() || p.name == rule.target)
+                }) =>
+            {
+                Some("no https:// probe there to have a certificate")
             }
             AlertKind::Fd if !cfg.procs.fds => Some("[procs] fds is off"),
             AlertKind::Psi if !readable("/proc/pressure/cpu") => Some("no pressure stall"),
@@ -1134,6 +1399,7 @@ mod tests {
             query: String::new(),
             command: String::new(),
             command_clear: String::new(),
+            ..Default::default()
         });
         let check = alert_rules(&cfg);
         assert_eq!(check.status, Status::Unavailable);

@@ -29,6 +29,14 @@ pub enum EventKind {
     IoError,
     /// The kernel itself hit something it did not expect.
     Oops,
+    /// A task has been waiting in the kernel for minutes, usually for a disk.
+    HungTask,
+    /// A CPU ran in the kernel for so long that nothing else could.
+    Lockup,
+    /// The processor or memory reported an error of its own.
+    MachineCheck,
+    /// A network cable, port or switch went away.
+    LinkDown,
 }
 
 impl EventKind {
@@ -38,6 +46,10 @@ impl EventKind {
             EventKind::Segfault => "segfault",
             EventKind::IoError => "io-error",
             EventKind::Oops => "oops",
+            EventKind::HungTask => "hung-task",
+            EventKind::Lockup => "lockup",
+            EventKind::MachineCheck => "machine-check",
+            EventKind::LinkDown => "link-down",
         }
     }
 
@@ -48,15 +60,85 @@ impl EventKind {
             EventKind::Segfault => "SEGV",
             EventKind::IoError => "I/O",
             EventKind::Oops => "OOPS",
+            EventKind::HungTask => "HUNG",
+            EventKind::Lockup => "LOCK",
+            EventKind::MachineCheck => "MCE",
+            EventKind::LinkDown => "LINK",
         }
     }
 }
 
 /// Every kind, so the docs can be checked against the code.
-pub const ALL_EVENT_KINDS: [EventKind; 4] =
-    [EventKind::OomKill, EventKind::Segfault, EventKind::IoError, EventKind::Oops];
+pub const ALL_EVENT_KINDS: [EventKind; 8] = [
+    EventKind::OomKill,
+    EventKind::Segfault,
+    EventKind::IoError,
+    EventKind::Oops,
+    EventKind::HungTask,
+    EventKind::Lockup,
+    EventKind::MachineCheck,
+    EventKind::LinkDown,
+];
+
+/// An event as it is written. A crabmon from before a kind existed cannot
+/// read a frame with that kind in it, so `kind` is always one of the first
+/// four, the nearest, and `exact` says what it really was.
+#[derive(Serialize, Deserialize)]
+struct Written {
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exact: Option<String>,
+    seq: u64,
+    monotonic_us: u64,
+    text: String,
+    pid: Option<u32>,
+    process: Option<String>,
+}
+
+impl From<KernelEvent> for Written {
+    fn from(e: KernelEvent) -> Written {
+        let (kind, exact) = match e.kind {
+            EventKind::OomKill => ("oomkill", None),
+            EventKind::Segfault => ("segfault", None),
+            EventKind::IoError => ("ioerror", None),
+            EventKind::Oops => ("oops", None),
+            EventKind::LinkDown => ("ioerror", Some(e.kind.key_name())),
+            _ => ("oops", Some(e.kind.key_name())),
+        };
+        Written {
+            kind: kind.into(),
+            exact: exact.map(Into::into),
+            seq: e.seq,
+            monotonic_us: e.monotonic_us,
+            text: e.text,
+            pid: e.pid,
+            process: e.process,
+        }
+    }
+}
+
+impl From<Written> for KernelEvent {
+    fn from(w: Written) -> KernelEvent {
+        let exact = w.exact.as_deref();
+        let kind = ALL_EVENT_KINDS.into_iter().find(|k| Some(k.key_name()) == exact);
+        KernelEvent {
+            kind: kind.unwrap_or(match w.kind.as_str() {
+                "oomkill" => EventKind::OomKill,
+                "segfault" => EventKind::Segfault,
+                "ioerror" => EventKind::IoError,
+                _ => EventKind::Oops,
+            }),
+            seq: w.seq,
+            monotonic_us: w.monotonic_us,
+            text: w.text,
+            pid: w.pid,
+            process: w.process,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(into = "Written", from = "Written")]
 pub struct KernelEvent {
     pub kind: EventKind,
     /// The kernel's sequence number, which is what makes "have I seen this
@@ -113,6 +195,31 @@ pub fn classify(message: &str) -> Option<EventKind> {
     if m.contains("segfault at") || m.contains("general protection fault") {
         return Some(EventKind::Segfault);
     }
+    // Ahead of the oopses: "BUG: soft lockup" is one of these.
+    if m.contains("soft lockup - cpu")
+        || m.contains("hard lockup on cpu")
+        || m.contains("self-detected stall")
+        || m.contains("detected stalls on cpus")
+    {
+        return Some(EventKind::Lockup);
+    }
+    if m.starts_with("info: task ") && m.contains(" blocked for more than ") {
+        return Some(EventKind::HungTask);
+    }
+    // The tag every hardware error report carries. Its lines after the first
+    // begin with a space or say what the first one was about.
+    if m.contains("[hardware error]: machine check")
+        || m.contains("[hardware error]: hardware error from")
+        || m.contains("machine check exception")
+    {
+        return Some(EventKind::MachineCheck);
+    }
+    // A SATA port with nothing in it is "link down" at every boot.
+    if (m.contains("link is down") || m.contains("nic link is down") || m.ends_with(": link down"))
+        && !m.starts_with("ata")
+    {
+        return Some(EventKind::LinkDown);
+    }
     if m.contains("kernel panic")
         || m.contains("oops:")
         || m.contains("bug: kernel")
@@ -138,6 +245,24 @@ pub fn classify(message: &str) -> Option<EventKind> {
 /// `Killed process 4242 (firefox)`, `task=firefox,pid=4242`, and
 /// `firefox[4242]: segfault at …`.
 pub fn subject(message: &str) -> (Option<u32>, Option<String>) {
+    // `INFO: task jbd2/sda1-8:312 blocked for more than 120 seconds.`
+    if let Some(rest) = message.strip_prefix("INFO: task ")
+        && let Some((who, _)) = rest.split_once(" blocked for more than ")
+        && let Some((name, pid)) = who.rsplit_once(':')
+    {
+        return (pid.parse().ok(), Some(name.to_string()));
+    }
+    // `watchdog: BUG: soft lockup - CPU#3 stuck for 22s! [kworker/3:1:812]`
+    if message.contains("soft lockup - CPU")
+        && let Some((_, rest)) = message.rsplit_once('[')
+        && let Some((name, pid)) = rest.trim_end_matches(']').rsplit_once(':')
+    {
+        return (pid.parse().ok(), Some(name.to_string()));
+    }
+    // Neither is about a process, whatever is in their brackets.
+    if matches!(classify(message), Some(EventKind::MachineCheck | EventKind::LinkDown)) {
+        return (None, None);
+    }
     // `task=name,pid=1234`
     if let Some(rest) = message.split("task=").nth(1) {
         let name = rest.split(',').next().unwrap_or("").trim().to_string();
@@ -227,12 +352,18 @@ pub struct KmsgReader {
     /// `Call Trace:` of the allocation that triggered it, which is not a
     /// kernel oops, and was counted as one on every OOM kill.
     oom_report_left: usize,
+    /// The same for the trace that follows a hung task or a lockup.
+    stall_report_left: usize,
 }
 
 /// How many records an OOM-killer report can run to: the trace, the memory
 /// statistics and the task table. A report whose kill line never comes stops
 /// suppressing call traces after this many.
 const OOM_REPORT_RECORDS: usize = 400;
+
+/// And how many come between a hung task or a lockup and its call trace: the
+/// kernel version, the hint about the timeout, and the registers.
+const STALL_REPORT_RECORDS: usize = 60;
 
 /// Records read in one drain. Opening the device replays the whole ring, and
 /// a sample is not the place to spend an unbounded number of syscalls.
@@ -261,6 +392,7 @@ impl KmsgReader {
             last_seq: None,
             new_since: Vec::new(),
             oom_report_left: 0,
+            stall_report_left: 0,
         }
     }
 
@@ -316,14 +448,18 @@ impl KmsgReader {
         } else {
             self.oom_report_left = self.oom_report_left.saturating_sub(1);
         }
+        self.stall_report_left = self.stall_report_left.saturating_sub(1);
         let Some(event) = parse_record(record) else { return };
         if self.last_seq.is_some_and(|seen| event.seq <= seen) {
             return;
         }
         self.last_seq = Some(event.seq);
-        // The allocation trace inside an OOM report, not an oops of its own.
+        if matches!(event.kind, EventKind::HungTask | EventKind::Lockup) {
+            self.stall_report_left = STALL_REPORT_RECORDS;
+        }
+        // The trace inside another report, not an oops of its own.
         if event.kind == EventKind::Oops
-            && self.oom_report_left > 0
+            && (self.oom_report_left > 0 || self.stall_report_left > 0)
             && event.text.to_ascii_lowercase().contains("call trace:")
         {
             return;
@@ -410,6 +546,79 @@ mod tests {
         "3,5004,100,-;oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=cm3-oom.service,mems_allowed=0,oom_memcg=/system.slice/cm3-oom.service,task_memcg=/system.slice/cm3-oom.service,task=python3,pid=396716,uid=0",
         "3,5005,100,-;Memory cgroup out of memory: Killed process 396716 (python3) total-vm:223496kB, anon-rss:30548kB",
     ];
+
+    /// Real messages, and beside each the one most like it that is not one.
+    #[test]
+    fn a_kind_older_crabmons_lack_is_written_as_the_nearest_they_have() {
+        for kind in ALL_EVENT_KINDS {
+            let event = KernelEvent {
+                kind,
+                seq: 1,
+                monotonic_us: 2,
+                text: "t".into(),
+                pid: None,
+                process: None,
+            };
+            let json = serde_json::to_value(&event).unwrap();
+            let written = json["kind"].as_str().unwrap();
+            assert!(["oomkill", "segfault", "ioerror", "oops"].contains(&written), "{json}");
+            assert_eq!(serde_json::from_value::<KernelEvent>(json).unwrap(), event);
+        }
+        // One from a crabmon newer than this.
+        let newer = r#"{"kind":"oops","exact":"meltdown","seq":1,"monotonic_us":2,"text":"t"}"#;
+        assert_eq!(serde_json::from_str::<KernelEvent>(newer).unwrap().kind, EventKind::Oops);
+    }
+
+    #[test]
+    fn each_kind_of_trouble_is_told_from_its_nearest_neighbour() {
+        use EventKind::*;
+        for (message, kind) in [
+            ("INFO: task jbd2/sda1-8:312 blocked for more than 120 seconds.", Some(HungTask)),
+            ("INFO: lockdep is turned off.", None),
+            ("Future hung task reports are suppressed, see sysctl kernel.hung_task_warnings", None),
+            ("watchdog: BUG: soft lockup - CPU#3 stuck for 22s! [kworker/3:1:812]", Some(Lockup)),
+            ("NMI watchdog: Watchdog detected hard LOCKUP on cpu 2", Some(Lockup)),
+            ("rcu: INFO: rcu_preempt self-detected stall on CPU", Some(Lockup)),
+            ("NMI watchdog: Enabled. Permanently consumes one hw-PMU counter.", None),
+            ("rcu: \tOffload RCU callbacks from CPUs: (none).", None),
+            ("mce: [Hardware Error]: Machine check events logged", Some(MachineCheck)),
+            (
+                "{1}[Hardware Error]: Hardware error from APEI Generic Hardware Error Source: 0",
+                Some(MachineCheck),
+            ),
+            ("{1}[Hardware Error]:  section_type: memory error", None),
+            ("mce: CPU0: Thermal monitoring enabled (TM1)", None),
+            ("e1000e 0000:00:1f.6 eno1: NIC Link is Down", Some(LinkDown)),
+            ("r8169 0000:30:00.0 enp48s0: Link is Down", Some(LinkDown)),
+            ("mlx5_core 0000:3b:00.0 ens1f0: Link down", Some(LinkDown)),
+            ("r8169 0000:30:00.0 enp48s0: Link is Up - 1Gbps/Full", None),
+            ("ata3: SATA link down (SStatus 0 SControl 300)", None),
+            ("IPv6: ADDRCONF(NETDEV_UP): eth0: link is not ready", None),
+            ("BUG: kernel NULL pointer dereference, address: 0000000000000008", Some(Oops)),
+        ] {
+            assert_eq!(classify(message), kind, "{message}");
+        }
+    }
+
+    #[test]
+    fn a_stalled_task_is_named_and_its_trace_is_not_an_oops() {
+        let mut r = KmsgReader::closed();
+        r.accept("3,1,5,-;INFO: task jbd2/sda1-8:312 blocked for more than 120 seconds.");
+        r.accept("3,2,5,-;      Not tainted 6.8.0 #1");
+        r.accept("3,3,5,-;Call Trace:");
+        r.accept("0,4,6,-;watchdog: BUG: soft lockup - CPU#3 stuck for 22s! [kworker/3:1:812]");
+        r.accept("0,5,6,-;Call Trace:");
+        let seen: Vec<_> = r.events().iter().map(|e| (e.process.as_deref(), e.pid)).collect();
+        assert_eq!(seen, [(Some("jbd2/sda1-8"), Some(312)), (Some("kworker/3:1"), Some(812))]);
+        // One long afterwards is.
+        for seq in 6..80 {
+            r.accept(&format!("6,{seq},7,-;usb 1-1: new device"));
+        }
+        r.accept("3,80,8,-;Call Trace:");
+        assert_eq!(r.events().len(), 3);
+        r.accept("3,81,9,-;e1000e 0000:00:1f.6 eno1: NIC Link is Down");
+        assert_eq!((r.events()[3].pid, r.events()[3].kind), (None, EventKind::LinkDown));
+    }
 
     #[test]
     fn an_oom_report_is_one_kill_and_no_oops() {

@@ -56,6 +56,13 @@ impl Table {
     }
 
     fn find(&self, addr: u64) -> Option<String> {
+        let (_, _, name) = self.entry(addr)?;
+        let bytes = self.names.get(name as usize..)?;
+        let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len()).min(MAX_NAME);
+        Some(demangle(&String::from_utf8_lossy(&bytes[..end])))
+    }
+
+    fn entry(&self, addr: u64) -> Option<(u64, u64, u32)> {
         let after = self.entries.partition_point(|(start, _, _)| *start <= addr);
         let (start, size, name) = *self.entries.get(after.checked_sub(1)?)?;
         // Past the end of a function is not in it. One with no size — hand
@@ -63,9 +70,7 @@ impl Table {
         if size > 0 && addr - start >= size {
             return None;
         }
-        let bytes = self.names.get(name as usize..)?;
-        let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len()).min(MAX_NAME);
-        Some(demangle(&String::from_utf8_lossy(&bytes[..end])))
+        Some((start, size, name))
     }
 }
 
@@ -92,6 +97,31 @@ struct Elf {
     /// Offset, address and length of each loaded segment.
     segments: Vec<(u64, u64, u64)>,
     table: Table,
+    /// The file itself, to look at the code in it.
+    code: Option<File>,
+}
+
+/// Longest function whose code is read to find where it links its frame.
+const MAX_FUNCTION: u64 = 64 << 10;
+
+/// Whether this code links a stack frame, by the instructions compilers do it
+/// with. `None` on processors not known here.
+fn links_a_frame(code: &[u8], arch: &str) -> Option<bool> {
+    match arch {
+        // `mov %rsp,%rbp` in either encoding, or what Go did for years:
+        // `mov %rbp,N(%rsp); lea N(%rsp),%rbp`.
+        "x86_64" => Some(
+            code.windows(3).any(|w| w == [0x48, 0x89, 0xe5] || w == [0x48, 0x8b, 0xec])
+                || code.windows(10).any(|w| {
+                    w[..4] == [0x48, 0x89, 0x6c, 0x24] && w[5..9] == [0x48, 0x8d, 0x6c, 0x24]
+                }),
+        ),
+        // `stp x29, x30, [sp, ...]`.
+        "aarch64" => Some(
+            code.as_chunks::<4>().0.iter().any(|i| i[0] == 0xfd && i[1] == 0x7b && i[3] == 0xa9),
+        ),
+        _ => None,
+    }
 }
 
 struct Section {
@@ -197,6 +227,7 @@ impl Elf {
             elf.load_symbols(file, len, &sections, DYNSYM, wide);
         }
         elf.table.sort();
+        elf.code = file.try_clone().ok();
         Some(elf)
     }
 
@@ -232,9 +263,33 @@ impl Elf {
     }
 
     fn find(&self, offset: u64) -> Option<String> {
+        self.table.find(self.address(offset)?)
+    }
+
+    fn address(&self, offset: u64) -> Option<u64> {
         let (at, addr, _) =
             self.segments.iter().find(|(at, _, len)| offset >= *at && offset - at < *len)?;
-        self.table.find((offset - at).checked_add(*addr)?)
+        (offset - at).checked_add(*addr)
+    }
+
+    fn links_a_frame(&self, offset: u64, innermost: bool) -> Option<bool> {
+        let here = self.address(offset)?;
+        let (start, size, _) = self.table.entry(here)?;
+        let (at, addr, len) =
+            self.segments.iter().find(|(_, a, len)| start >= *a && start - a < *len)?;
+        let into = start - addr;
+        // The innermost has linked its frame only if it has come that far:
+        // compilers put it off until a path that needs one. Anything further
+        // out has made a call, and is on such a path.
+        let most = match innermost {
+            true => here - start,
+            false if size > 0 => size,
+            false => here - start + 1,
+        };
+        let most = most.min(MAX_FUNCTION);
+        let mut code = vec![0; most.min(len - into) as usize];
+        self.code.as_ref()?.read_exact_at(&mut code, at.checked_add(into)?).ok()?;
+        links_a_frame(&code, std::env::consts::ARCH)
     }
 }
 
@@ -413,6 +468,17 @@ impl Resolver {
         Place { symbol, module: name.replace(|c: char| c.is_control(), "?") }
     }
 
+    /// Whether the function at `addr` had linked its stack frame, `innermost`
+    /// being the one that was running rather than one waiting for a call to
+    /// return. One that had not hides its caller from whoever follows the
+    /// frames. `None` where that
+    /// cannot be told: no name says where the function starts, or its code is
+    /// in no file. Asked after `user`, which reads the file.
+    pub fn links_a_frame(&self, addr: u64, innermost: bool) -> Option<bool> {
+        let m = self.maps.iter().find(|m| (m.start..m.end).contains(&addr))?;
+        self.files.get(&m.path)?.as_ref()?.links_a_frame(addr - m.start + m.offset, innermost)
+    }
+
     pub fn kernel(&mut self, addr: u64) -> Place {
         let table = self.kernel.get_or_insert_with(|| {
             parse_kallsyms(&std::fs::read_to_string("/proc/kallsyms").unwrap_or_default())
@@ -443,6 +509,24 @@ fn read_perf_map(pid: u32) -> Option<Table> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_function_that_links_no_frame_is_known_by_its_code() {
+        let framed = [0xf3, 0x0f, 0x1e, 0xfa, 0x55, 0x48, 0x89, 0xe5, 0xc3];
+        let bare = [0xf3, 0x0f, 0x1e, 0xfa, 0x48, 0x85, 0xff, 0xc3];
+        // rbp saved to be used for something else is not a frame, and neither
+        // is pointing it at a local.
+        let saved = [0x55, 0x48, 0x89, 0xfd, 0x48, 0x8d, 0x6c, 0x24, 0x10, 0x5d, 0xc3];
+        let go = [0x48, 0x89, 0x6c, 0x24, 0x10, 0x48, 0x8d, 0x6c, 0x24, 0x10];
+        assert_eq!(links_a_frame(&go, "x86_64"), Some(true));
+        assert_eq!(links_a_frame(&framed, "x86_64"), Some(true));
+        assert_eq!(links_a_frame(&bare, "x86_64"), Some(false));
+        assert_eq!(links_a_frame(&saved, "x86_64"), Some(false));
+        let arm = [0x3f, 0x23, 0x03, 0xd5, 0xfd, 0x7b, 0xbe, 0xa9];
+        assert_eq!(links_a_frame(&arm, "aarch64"), Some(true));
+        assert_eq!(links_a_frame(&arm[..4], "aarch64"), Some(false));
+        assert_eq!(links_a_frame(&framed, "riscv64"), None);
+    }
 
     #[test]
     fn a_symbol_covers_its_own_bytes_and_no_more() {

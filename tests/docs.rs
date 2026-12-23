@@ -271,8 +271,8 @@ fn every_sort_key_is_documented_where_the_option_is_described() {
         .lines()
         .find(|l| l.trim_start().starts_with("sort_by ="))
         .expect("the README config block should describe sort_by");
-    let man_flag = section_after(&man, "\\-\\-sort", 260);
-    let man_cfg = section_after(&man, "\n.B sort_by", 220);
+    let man_flag = section_after(&man, "\\-\\-sort", 300);
+    let man_cfg = section_after(&man, "\n.B sort_by", 240);
 
     for key in crabmon::sort::ALL_SORTS {
         let k = key.key_name();

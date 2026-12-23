@@ -233,7 +233,11 @@ pub fn render_host(
 
     if !alerts.is_empty() {
         let label = |r: &crate::alerts::RuleState| {
-            format!("rule=\"{}\",kind=\"{}\"", escape_label(&r.name), r.kind.key_name())
+            let target = match &r.target {
+                Some(t) => format!(",target=\"{}\"", escape_label(t)),
+                None => String::new(),
+            };
+            format!("rule=\"{}\",kind=\"{}\"{target}", escape_label(&r.name), r.kind.key_name())
         };
         metric(
             &mut out,
@@ -419,6 +423,11 @@ pub fn render_host(
             .cgroups
             .iter()
             .filter_map(|c| c.mem_max.map(|m| (cg_label(c), m as f64)))
+            // The one the exporter runs in, by path: a family may only be
+            // written once, or Prometheus refuses the whole scrape.
+            .chain(snap.cgroup.iter().filter_map(|c| {
+                Some((format!("path=\"{}\"", escape_label(&c.path)), c.mem_max? as f64))
+            }))
             .collect::<Vec<_>>(),
     );
     metric(
@@ -454,6 +463,30 @@ pub fn render_host(
             .filter_map(|c| c.oom_kills.map(|n| (cg_label(c), n as f64)))
             .collect::<Vec<_>>(),
     );
+    let mut cgroup_gauge =
+        |name, help, pick: fn(&crate::metrics::cgroup::CgroupStat) -> Option<f64>| {
+            let series: Vec<_> =
+                snap.cgroups.iter().filter_map(|c| Some((cg_label(c), pick(c)?))).collect();
+            metric(&mut out, name, help, "gauge", &series);
+        };
+    cgroup_gauge("cgroup_pids", "Processes and threads in a cgroup that limits them.", |c| {
+        c.pids.map(|n| n as f64)
+    });
+    cgroup_gauge("cgroup_pids_limit", "That limit.", |c| c.pids_max.map(|n| n as f64));
+    cgroup_gauge(
+        "cgroup_memory_reclaimable_bytes",
+        "How much of a cgroup's memory the kernel can take back, where it has a limit.",
+        |c| c.mem_reclaimable.map(|n| n as f64),
+    );
+    cgroup_gauge(
+        "cgroup_memory_high_events_per_second",
+        "Times a second a cgroup was held back for going over memory.high.",
+        |c| c.mem_high_ps,
+    );
+    cgroup_gauge("cgroup_read_bytes_per_second", "Read from disks by a cgroup.", |c| c.io_read_bps);
+    cgroup_gauge("cgroup_write_bytes_per_second", "Written to disks by a cgroup.", |c| {
+        c.io_write_bps
+    });
     // One family, the resource as a label, for the same reason as the host's
     // pressure series: a repeated HELP line makes Prometheus drop the scrape.
     let cg_psi: Vec<(String, f64)> = snap
@@ -664,20 +697,162 @@ pub fn render_host(
     );
 
     let disk_label = |d: &crate::metrics::DiskRow| format!("mount=\"{}\"", escape_label(&d.mount));
+    // Figures from before a mount stopped answering are not exported as
+    // though they were current.
+    let known: Vec<_> = snap.disks.iter().filter(|d| d.stale_secs.is_none()).collect();
     metric(
         &mut out,
         "disk_total_bytes",
         "Filesystem size.",
         "gauge",
-        &snap.disks.iter().map(|d| (disk_label(d), d.total as f64)).collect::<Vec<_>>(),
+        &known.iter().map(|d| (disk_label(d), d.total as f64)).collect::<Vec<_>>(),
     );
     metric(
         &mut out,
         "disk_used_bytes",
         "Filesystem usage.",
         "gauge",
-        &snap.disks.iter().map(|d| (disk_label(d), d.used as f64)).collect::<Vec<_>>(),
+        &known.iter().map(|d| (disk_label(d), d.used as f64)).collect::<Vec<_>>(),
     );
+    metric(
+        &mut out,
+        "mount_responding",
+        "1 while the filesystem answers, 0 once it has stopped.",
+        "gauge",
+        &snap
+            .disks
+            .iter()
+            .map(|d| (disk_label(d), f64::from(u8::from(d.stale_secs.is_none()))))
+            .collect::<Vec<_>>(),
+    );
+    metric(
+        &mut out,
+        "mount_turned_read_only",
+        "1 for a filesystem that has stopped accepting writes, usually after an error.",
+        "gauge",
+        &snap
+            .disks
+            .iter()
+            .map(|d| (disk_label(d), f64::from(u8::from(d.turned_read_only))))
+            .collect::<Vec<_>>(),
+    );
+    if let Some(l) = &snap.limits {
+        let of = |pick: fn(&(&str, u64, u64)) -> u64| -> Vec<(String, f64)> {
+            l.each().iter().map(|e| (format!("limit=\"{}\"", e.0), pick(e) as f64)).collect()
+        };
+        let help = "Open files, processes and threads in use, machine-wide.";
+        metric(&mut out, "kernel_limit_used", help, "gauge", &of(|e| e.1));
+        let help = "The kernel's ceiling on each.";
+        metric(&mut out, "kernel_limit_max", help, "gauge", &of(|e| e.2));
+    }
+    if let Some(listeners) = &snap.listeners {
+        let label = |l: &crate::metrics::listen::Listener| {
+            format!("address=\"{}\"", escape_label(&l.address))
+        };
+        metric(
+            &mut out,
+            "listen_queue_length",
+            "Connections waiting to be accepted by a listener.",
+            "gauge",
+            &listeners.iter().map(|l| (label(l), l.waiting as f64)).collect::<Vec<_>>(),
+        );
+        metric(
+            &mut out,
+            "listen_queue_limit",
+            "How many can wait before the kernel drops new ones.",
+            "gauge",
+            &listeners.iter().map(|l| (label(l), l.limit as f64)).collect::<Vec<_>>(),
+        );
+    }
+    if !snap.custom.is_empty() {
+        // The names go in labels, not in the metric's own name: they are the
+        // user's words, and a label takes any of them.
+        let named = |m: &crate::metrics::custom::CustomMetric, v: &str| {
+            format!("name=\"{}\",value=\"{}\"", escape_label(&m.name), escape_label(v))
+        };
+        let values: Vec<_> = snap
+            .custom
+            .iter()
+            .flat_map(|m| m.values.iter().map(move |v| (named(m, &v.name), v.value)))
+            .collect();
+        metric(&mut out, "custom", "A number from a [[metric]] command.", "gauge", &values);
+        let help = "Whether a [[metric]] command gave its numbers when last run.";
+        let ran = snap.custom.iter().filter(|m| m.at_unix.is_some());
+        let ran = ran.map(|m| {
+            (format!("name=\"{}\"", escape_label(&m.name)), f64::from(u8::from(m.error.is_none())))
+        });
+        metric(&mut out, "custom_available", help, "gauge", &ran.collect::<Vec<_>>());
+    }
+    if !snap.probes.is_empty() {
+        type Figure = fn(&crate::metrics::probe::Probe) -> Option<f64>;
+        let figures: [(&str, &str, Figure); 4] = [
+            ("probe_up", "Whether the service answered as it should.", |p| {
+                p.outcome.is_up().map(|up| f64::from(u8::from(up)))
+            }),
+            ("probe_latency_seconds", "How long it took to answer.", |p| {
+                p.latency_ms.map(|ms| ms / 1000.0)
+            }),
+            ("probe_http_status", "The HTTP status it answered with.", |p| p.status.map(f64::from)),
+            ("probe_certificate_expiry_timestamp_seconds", "When its certificate runs out.", |p| {
+                p.cert_expires_unix.map(|at| at as f64)
+            }),
+        ];
+        for (name, help, value) in figures {
+            let label = |n: &str| format!("probe=\"{}\"", escape_label(n));
+            let rows = snap.probes.iter().filter_map(|p| Some((label(&p.name), value(p)?)));
+            metric(&mut out, name, help, "gauge", &rows.collect::<Vec<_>>());
+        }
+    }
+    if let Some(loss) = &snap.loss {
+        let help = "UDP datagrams that arrived and could not be delivered.";
+        metric(&mut out, "udp_errors_per_second", help, "gauge", &plain(loss.udp_ps));
+        let help = "Packets dropped because a CPU's incoming queue was full.";
+        metric(&mut out, "softnet_drops_per_second", help, "gauge", &plain(loss.softnet_ps));
+    }
+    if let Some(h) = &snap.hardware {
+        if h.ecc {
+            // One series that is always there, so that a rule on the total can
+            // tell no errors from nobody counting.
+            let mut errors = vec![
+                ("dimm=\"\",kind=\"corrected\"".to_string(), 0.0),
+                ("dimm=\"\",kind=\"uncorrected\"".to_string(), 0.0),
+            ];
+            for m in &h.memory {
+                let dimm = escape_label(&m.dimm);
+                let ce = (format!("dimm=\"{dimm}\",kind=\"corrected\""), m.corrected as f64);
+                let ue = (format!("dimm=\"{dimm}\",kind=\"uncorrected\""), m.uncorrected as f64);
+                errors.extend([ce, ue]);
+            }
+            let help = "Memory errors since boot, by module.";
+            metric(&mut out, "memory_errors_total", help, "counter", &errors);
+        }
+        if let Some(n) = h.throttled {
+            let help = "Times a CPU slowed down for its temperature in the last minute.";
+            metric(&mut out, "cpu_throttle_events", help, "gauge", &plain(n as f64));
+        }
+        let fan = |f: &crate::metrics::hardware::Fan| format!("fan=\"{}\"", escape_label(&f.label));
+        metric(
+            &mut out,
+            "fan_rpm",
+            "Fan speed. A fan that was never seen turning is left out.",
+            "gauge",
+            &h.fans.iter().map(|f| (fan(f), f.rpm as f64)).collect::<Vec<_>>(),
+        );
+    }
+    if let Some(late) = &snap.late_timers {
+        let help = "systemd timers past their next run by more than the grace period.";
+        metric(&mut out, "timers_late", help, "gauge", &plain(late.len() as f64));
+        metric(
+            &mut out,
+            "timer_late_seconds",
+            "How long ago a late timer should have run.",
+            "gauge",
+            &late
+                .iter()
+                .map(|t| (format!("timer=\"{}\"", escape_label(&t.label())), t.late_secs as f64))
+                .collect::<Vec<_>>(),
+        );
+    }
     if let Some(d) = &snap.deleted {
         // Zero where there is none, so that a rule on it can clear.
         let mut mounts: Vec<(&str, u64, usize)> =
@@ -863,6 +1038,17 @@ pub fn render_host(
         "Transmitted packets dropped since boot.",
         "counter",
         &snap.nets.iter().map(|n| (iface(n), n.drops_tx as f64)).collect::<Vec<_>>(),
+    );
+    metric(
+        &mut out,
+        "network_link_speed_bits_per_second",
+        "What the link runs at. Absent where the driver does not know.",
+        "gauge",
+        &snap
+            .nets
+            .iter()
+            .filter_map(|n| Some((iface(n), f64::from(n.speed_mbps?) * 1e6)))
+            .collect::<Vec<_>>(),
     );
     // TCP health. Each is absent where it was not measured rather than 0: no
     // segments sent is no retransmit percentage, not a perfect one.
@@ -1210,15 +1396,6 @@ pub fn render_host(
                 "Memory charged to this process's cgroup.",
                 "gauge",
                 &[(label.clone(), used as f64)],
-            );
-        }
-        if let Some(max) = cg.mem_max {
-            metric(
-                &mut out,
-                "cgroup_memory_limit_bytes",
-                "This cgroup's memory limit.",
-                "gauge",
-                &[(label.clone(), max as f64)],
             );
         }
         if let Some(quota) = cg.cpu_quota_cores {
@@ -1621,21 +1798,87 @@ pub fn serve_rendered(
     token: Option<String>,
     render_body: impl FnMut(Duration) -> String + Send + 'static,
 ) -> std::io::Result<()> {
-    if let Some(path) = unix_socket_path(addr) {
-        return serve_unix(path, token, render_body);
+    let server = Server::bind(addr, token)?;
+    server.remove_socket_on_exit();
+    server.run(render_body)
+}
+
+/// An address that has been bound and not yet served on.
+///
+/// Apart from `serve_rendered` for `--serve --alerts`, which serves on a
+/// thread of its own while the main one evaluates the rules: an address that
+/// is taken has to be an error at start, not one on that thread later.
+pub struct Server {
+    listener: Listener,
+    token: Option<String>,
+}
+
+enum Listener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixListener, String),
+}
+
+impl Server {
+    pub fn bind(addr: &str, token: Option<String>) -> std::io::Result<Server> {
+        if let Some(path) = unix_socket_path(addr) {
+            return Ok(Server { listener: bind_unix(path, token.is_some())?, token });
+        }
+        let bind = normalise_addr(addr);
+        let listener = TcpListener::bind(&bind)?;
+        eprintln!("crabmon: serving metrics on http://{bind}/metrics");
+        match (&token, is_public(&bind)) {
+            (Some(_), _) => eprintln!("crabmon: scrapes need an Authorization: Bearer header"),
+            (None, true) => eprintln!(
+                "crabmon: {bind} is reachable from the network with no token set; \
+                 per-process metrics include process names and PIDs"
+            ),
+            (None, false) => {}
+        }
+        Ok(Server { listener: Listener::Tcp(listener), token })
     }
-    let bind = normalise_addr(addr);
-    let listener = TcpListener::bind(&bind)?;
-    eprintln!("crabmon: serving metrics on http://{bind}/metrics");
-    match (&token, is_public(&bind)) {
-        (Some(_), _) => eprintln!("crabmon: scrapes need an Authorization: Bearer header"),
-        (None, true) => eprintln!(
-            "crabmon: {bind} is reachable from the network with no token set; \
-             per-process metrics include process names and PIDs"
-        ),
-        (None, false) => {}
+
+    /// The socket file to remove on the way out, where there is one.
+    pub fn socket(&self) -> Option<String> {
+        match &self.listener {
+            Listener::Tcp(_) => None,
+            #[cfg(unix)]
+            Listener::Unix(_, path) => Some(path.clone()),
+        }
     }
-    serve_listener(listener, token, render_body)
+
+    /// Remove the socket and exit when told to stop. For a caller with no
+    /// signal handling of its own.
+    fn remove_socket_on_exit(&self) {
+        // Gone on the way out, not only at the next start: systemd stops a
+        // service with SIGTERM, and the file outlived every stop.
+        #[cfg(unix)]
+        if let Some(owned) = self.socket()
+            && let Ok(mut signals) = signal_hook::iterator::Signals::new([
+                signal_hook::consts::SIGTERM,
+                signal_hook::consts::SIGINT,
+                signal_hook::consts::SIGHUP,
+            ])
+        {
+            std::thread::spawn(move || {
+                if signals.forever().next().is_some() {
+                    let _ = std::fs::remove_file(&owned);
+                    std::process::exit(0);
+                }
+            });
+        }
+    }
+
+    pub fn run(
+        self,
+        render_body: impl FnMut(Duration) -> String + Send + 'static,
+    ) -> std::io::Result<()> {
+        match self.listener {
+            Listener::Tcp(l) => accept_loop(l.incoming(), self.token, render_body),
+            #[cfg(unix)]
+            Listener::Unix(l, _) => accept_loop(l.incoming(), self.token, render_body),
+        }
+    }
 }
 
 /// Serve on a listener somebody else bound.
@@ -1688,11 +1931,7 @@ fn unix_bind_error(path: &str, e: std::io::Error) -> std::io::Error {
 /// Serve over a Unix socket: no port, no network, and the filesystem does
 /// the access control.
 #[cfg(unix)]
-fn serve_unix(
-    path: &str,
-    token: Option<String>,
-    render_body: impl FnMut(Duration) -> String + Send + 'static,
-) -> std::io::Result<()> {
+fn bind_unix(path: &str, has_token: bool) -> std::io::Result<Listener> {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
 
@@ -1707,34 +1946,15 @@ fn serve_unix(
     // Not the umask's business: a scrape carries process names and PIDs from the
     // machine, and a permissive umask would hand that to everyone.
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660));
-    // Gone on the way out, not only at the next start: systemd stops a
-    // service with SIGTERM, and the file outlived every stop.
-    let owned = path.to_string();
-    if let Ok(mut signals) = signal_hook::iterator::Signals::new([
-        signal_hook::consts::SIGTERM,
-        signal_hook::consts::SIGINT,
-        signal_hook::consts::SIGHUP,
-    ]) {
-        std::thread::spawn(move || {
-            if signals.forever().next().is_some() {
-                let _ = std::fs::remove_file(&owned);
-                std::process::exit(0);
-            }
-        });
-    }
     eprintln!("crabmon: serving metrics on unix:{path}");
-    if token.is_some() {
+    if has_token {
         eprintln!("crabmon: scrapes need an Authorization: Bearer header");
     }
-    accept_loop(listener.incoming(), token, render_body)
+    Ok(Listener::Unix(listener, path.to_string()))
 }
 
 #[cfg(not(unix))]
-fn serve_unix(
-    _path: &str,
-    _token: Option<String>,
-    _render_body: impl FnMut(Duration) -> String + Send + 'static,
-) -> std::io::Result<()> {
+fn bind_unix(_path: &str, _has_token: bool) -> std::io::Result<Listener> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "unix sockets are not available on this platform",
@@ -1811,6 +2031,98 @@ impl Drop for ConnectionSlot {
 mod tests {
     use super::*;
     use crate::metrics::{CpuSample, DiskRow, MemSample, NetIface, ProcRow};
+
+    /// Prometheus refuses a scrape that opens the same family twice, so a
+    /// repeat loses every metric, not just the repeated one.
+    #[test]
+    fn numbers_and_services_of_ones_own_are_exported_and_the_unknown_are_not() {
+        use crate::metrics::{custom::*, probe::*};
+        let value = |name: &str, value| Value { name: name.into(), value };
+        let snap = Snapshot {
+            custom: vec![
+                CustomMetric {
+                    name: "queue".into(),
+                    values: vec![value("a\"} 1\nevil", 3.0)],
+                    at_unix: Some(1),
+                    ..Default::default()
+                },
+                CustomMetric {
+                    name: "lag".into(),
+                    error: Some("exit 1".into()),
+                    at_unix: Some(1),
+                    ..Default::default()
+                },
+            ],
+            probes: vec![
+                Probe {
+                    name: "api".into(),
+                    outcome: Outcome::BadStatus,
+                    status: Some(503),
+                    ..Default::default()
+                },
+                Probe { name: "new".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let out = render(&snap, 0);
+        assert!(
+            out.contains("crabmon_custom{name=\"queue\",value=\"a\\\"} 1\\nevil\"} 3\n"),
+            "{out}"
+        );
+        assert!(out.contains("crabmon_custom_available{name=\"lag\"} 0\n"));
+        assert!(out.contains("crabmon_probe_up{probe=\"api\"} 0\n"));
+        assert!(out.contains("crabmon_probe_http_status{probe=\"api\"} 503\n"));
+        assert!(!out.contains("probe=\"new\""), "not checked is not down: {out}");
+        assert!(!out.contains("probe_latency_seconds{"), "{out}");
+    }
+
+    #[test]
+    fn no_family_is_written_twice_with_everything_measured() {
+        use crate::metrics::cgroup::{CgroupInfo, CgroupStat};
+        let mut s = crate::subjects::broken_host();
+        s.cgroup = Some(CgroupInfo {
+            path: "/system.slice/crabmon.service".into(),
+            mem_current: Some(10),
+            mem_max: Some(20),
+            cpu_quota_cores: Some(1.0),
+            ..Default::default()
+        });
+        s.cgroups.push(CgroupStat {
+            name: "db.service".into(),
+            mem_current: Some(5),
+            mem_max: Some(9),
+            mem_reclaimable: Some(3),
+            mem_high_ps: Some(1.0),
+            io_read_bps: Some(1.0),
+            io_write_bps: Some(1.0),
+            ..Default::default()
+        });
+        let text = render(&s, 5);
+        let mut families: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("# HELP"))
+            .filter_map(|l| l.split(' ').nth(2))
+            .collect();
+        let all = families.len();
+        families.sort_unstable();
+        families.dedup();
+        assert_eq!(families.len(), all, "{text}");
+        for line in [
+            "crabmon_cgroup_memory_limit_bytes{path=\"/system.slice/crabmon.service\"} 20",
+            "crabmon_mount_responding{mount=\"/srv\"",
+            "crabmon_listen_queue_length{address=\"0.0.0.0:5432\"} 128",
+            "crabmon_kernel_limit_used{limit=\"pids\"} 85",
+            "crabmon_memory_errors_total{dimm=\"DIMM_A1\",kind=\"corrected\"} 4",
+            "crabmon_timer_late_seconds{timer=\"backup.timer\"} 7200",
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
+        let dead = text.lines().filter(|l| l.starts_with("crabmon_disk_used_bytes"));
+        assert!(
+            dead.clone().count() == 2 && !dead.into_iter().any(|l| l.contains("/srv")),
+            "{text}"
+        );
+    }
 
     fn snap() -> Snapshot {
         Snapshot {
@@ -2074,6 +2386,7 @@ mod tests {
                 value: Some(97.5),
                 active: true,
                 silenced: false,
+                target: None,
             },
             RuleState {
                 name: "nginx gone".into(),
@@ -2082,6 +2395,7 @@ mod tests {
                 value: Some(3.0),
                 active: false,
                 silenced: true,
+                target: None,
             },
         ];
         let text = render_with_alerts(&snap(), 10, &states);
@@ -2128,6 +2442,7 @@ mod tests {
             value: None,
             active: false,
             silenced: false,
+            target: None,
         }];
         let text = render_with_alerts(&snap(), 0, &states);
         assert!(text.contains("crabmon_alert_active{rule=\"gpu-hot\""), "{text}");

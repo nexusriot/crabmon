@@ -2,6 +2,9 @@
 
 use std::collections::VecDeque;
 
+/// How many samples wide a gap is drawn: enough to be seen as one.
+const GAP_WIDTH: usize = 2;
+
 #[derive(Debug, Clone)]
 pub struct History {
     buf: VecDeque<f64>,
@@ -19,6 +22,17 @@ impl History {
             self.buf.pop_front();
         }
         self.buf.push_back(v);
+    }
+
+    /// Nothing was measured here for a while. Without it the last value before
+    /// and the first after would be joined by a line nobody measured.
+    pub fn gap(&mut self) {
+        for _ in 0..GAP_WIDTH {
+            while self.buf.len() >= self.cap {
+                self.buf.pop_front();
+            }
+            self.buf.push_back(f64::NAN);
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -46,6 +60,12 @@ impl History {
         self.buf.iter().enumerate().map(|(i, y)| (i as f64, *y)).collect()
     }
 
+    /// `points`, in stretches with no gap in them: a line chart joins every
+    /// pair of points it is given.
+    pub fn stretches(points: &[(f64, f64)]) -> impl Iterator<Item = &[(f64, f64)]> {
+        points.split(|(_, y)| y.is_nan()).filter(|s| !s.is_empty())
+    }
+
     /// Last `n` values as `u64`, for `ratatui::Sparkline`.
     pub fn sparkline(&self, n: usize) -> Vec<u64> {
         let skip = self.buf.len().saturating_sub(n);
@@ -65,6 +85,18 @@ mod tests {
         assert!(h.is_empty());
         assert!(h.points().is_empty());
         assert_eq!(h.last(), 0.0);
+    }
+
+    #[test]
+    fn a_gap_splits_the_line_and_is_not_a_zero() {
+        let mut h = History::new(10);
+        h.push(5.0);
+        h.gap();
+        h.push(7.0);
+        let points = h.points();
+        let lines: Vec<_> = History::stretches(&points).collect();
+        assert_eq!(lines, [&[(0.0, 5.0)][..], &[(3.0, 7.0)][..]]);
+        assert_eq!((h.max(), h.last()), (7.0, 7.0));
     }
 
     #[test]

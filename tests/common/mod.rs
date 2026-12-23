@@ -60,6 +60,8 @@ pub fn proc_row(pid: u32, ppid: Option<u32>, name: &str, cpu: f32, mem: u64) -> 
         major_faults_ps: None,
         cpu_wait: None,
         io_wait: None,
+        gpu: None,
+        gpu_mem: None,
         netns: None,
         cmd: format!("/usr/bin/{name} --flag"),
         pss: None,
@@ -75,6 +77,9 @@ pub fn proc_row(pid: u32, ppid: Option<u32>, name: &str, cpu: f32, mem: u64) -> 
 /// A representative host: 4 cores, 16 GiB, a few processes, one of each panel.
 pub fn snapshot() -> Snapshot {
     Snapshot {
+        custom: Vec::new(),
+        probes: Vec::new(),
+        partial: None,
         fds_age_ms: None,
         pss_age_ms: None,
         host: HostInfo {
@@ -139,6 +144,7 @@ pub fn snapshot() -> Snapshot {
                 drops_rx: 0,
                 drops_tx: 0,
                 virtual_iface: false,
+                speed_mbps: None,
             },
             NetIface {
                 name: "lo".into(),
@@ -152,6 +158,7 @@ pub fn snapshot() -> Snapshot {
                 drops_rx: 0,
                 drops_tx: 0,
                 virtual_iface: true,
+                speed_mbps: None,
             },
         ],
         disks: vec![
@@ -171,6 +178,9 @@ pub fn snapshot() -> Snapshot {
                 in_flight: 0,
                 inodes_total: 31_121_408,
                 inodes_used: 3_286_829,
+                read_only: false,
+                turned_read_only: false,
+                stale_secs: None,
             },
             DiskRow {
                 mount: "/boot".into(),
@@ -188,6 +198,9 @@ pub fn snapshot() -> Snapshot {
                 in_flight: 0,
                 inodes_total: 65_536,
                 inodes_used: 64_512,
+                read_only: false,
+                turned_read_only: false,
+                stale_secs: None,
             },
             // Plenty of space, almost no inodes left: the failure mode a
             // bytes-only gauge hides completely.
@@ -207,6 +220,9 @@ pub fn snapshot() -> Snapshot {
                 in_flight: 0,
                 inodes_total: 65_536,
                 inodes_used: 64_900,
+                read_only: false,
+                turned_read_only: false,
+                stale_secs: None,
             },
         ],
         sensors: vec![
@@ -313,6 +329,11 @@ pub fn snapshot() -> Snapshot {
         clock: None,
         numa: Vec::new(),
         exits_unavailable: None,
+        limits: None,
+        listeners: None,
+        loss: None,
+        hardware: None,
+        late_timers: None,
         notes: Vec::new(),
         taken_at_unix: 1_788_297_407,
     }
@@ -334,4 +355,21 @@ pub fn config() -> crabmon::Config {
 
 pub fn app() -> crabmon::App {
     crabmon::App::new(config(), Box::new(FakeSource::single(snapshot())))
+}
+
+/// A host as its feed delivers it: cut to what was last asked of it.
+pub struct Fed(pub crabmon::Snapshot, pub crabmon::link::Demand);
+
+impl crabmon::metrics::MetricSource for Fed {
+    fn snapshot(&mut self, _dt: std::time::Duration) -> crabmon::Snapshot {
+        self.0.taken_at_unix += 1;
+        let line = crabmon::link::cut(&mut self.0, &self.1.want()).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+    fn demand(&self) -> Option<crabmon::link::Demand> {
+        Some(self.1.clone())
+    }
+    fn is_local(&self) -> bool {
+        false
+    }
 }

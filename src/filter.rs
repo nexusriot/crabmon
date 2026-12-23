@@ -23,6 +23,7 @@
 //! pss>500M uss>100M   proportional and unique memory (needs [procs] pss)
 //! swap>100M          swapped-out memory (needs [procs] pss)
 //! net>1M rx>1M tx>1M TCP bytes per second (needs [procs] net)
+//! gpu>20 gpumem>1G   share of a GPU and its memory (needs [procs] gpu)
 //! majflt>10          major page faults per second
 //! virt>2G  thr>50    virtual size, thread count
 //! nice<0   fd>1000   scheduling priority, open descriptors
@@ -129,6 +130,9 @@ pub enum Term {
     Wait(Cmp, f64),
     /// Time blocked on block IO, percent; needs delay accounting.
     IoWait(Cmp, f64),
+    /// Share of a GPU, percent, and GPU memory; both need `[procs] gpu`.
+    Gpu(Cmp, f64),
+    GpuMem(Cmp, f64),
 }
 
 /// A parsed query: terms combined with AND, OR and NOT.
@@ -304,6 +308,8 @@ impl Term {
             Term::MajFlt(c, v) => p.major_faults_ps.is_some_and(|n| c.test(n, *v)),
             Term::Wait(c, v) => p.cpu_wait.is_some_and(|n| c.test(n as f64, *v)),
             Term::IoWait(c, v) => p.io_wait.is_some_and(|n| c.test(n as f64, *v)),
+            Term::Gpu(c, v) => p.gpu.is_some_and(|n| c.test(n as f64, *v)),
+            Term::GpuMem(c, v) => p.gpu_mem.is_some_and(|n| c.test(n as f64, *v)),
         }
     }
 }
@@ -589,6 +595,8 @@ fn parse_term(body: &str) -> Result<Term, String> {
             "majflt" => number(Term::MajFlt),
             "wait" => number(Term::Wait),
             "iowait" => number(Term::IoWait),
+            "gpu" => number(Term::Gpu),
+            "gpumem" => size(Term::GpuMem),
             "fd%" | "fdpct" => number(Term::FdPercent),
             // Not a known field — fall through and treat the whole token as a
             // name substring, so searching for "a=b" still works.

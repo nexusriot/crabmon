@@ -5,8 +5,11 @@
 //! split is what lets the test-suite drive the whole program headlessly.
 
 pub mod alerts;
+pub mod alertstate;
 pub mod app;
+pub mod ask;
 pub mod audit;
+pub mod backtest;
 pub mod cli;
 pub mod clipboard;
 pub mod config;
@@ -24,17 +27,21 @@ pub mod health;
 pub mod history;
 pub mod incident;
 pub mod keys;
+pub mod link;
 pub mod metrics;
 pub mod notes;
 pub mod notify;
+pub mod pager;
 pub mod profile;
 pub mod record;
 pub mod remote;
 pub mod report;
 pub mod sampler;
+pub mod segments;
 pub mod serve;
 pub mod silence;
 pub mod sort;
+pub mod subjects;
 pub mod supervisor;
 #[cfg(target_os = "linux")]
 pub mod symbols;

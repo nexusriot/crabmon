@@ -10,6 +10,7 @@ use ratatui::widgets::{Axis, Chart, Dataset, GraphType, Paragraph};
 
 use crate::app::App;
 use crate::format::human_hz_mhz;
+use crate::history::History;
 use crate::ui::block;
 
 /// Eighth-block ramp used for the compact per-core strip.
@@ -90,13 +91,15 @@ fn draw_avg_chart(f: &mut Frame<'_>, area: Rect, app: &App) {
     }
     // No `.name()`: a single series would otherwise draw a legend box over the
     // top-right of the chart.
-    let datasets = vec![
-        Dataset::default()
-            .marker(symbols::Marker::Braille)
-            .graph_type(GraphType::Line)
-            .style(Style::default().fg(app.theme.accent))
-            .data(&data),
-    ];
+    let datasets = History::stretches(&data)
+        .map(|line| {
+            Dataset::default()
+                .marker(symbols::Marker::Braille)
+                .graph_type(GraphType::Line)
+                .style(Style::default().fg(app.theme.accent))
+                .data(line)
+        })
+        .collect();
     let x_max = (data.len().saturating_sub(1)) as f64;
     let chart = Chart::new(datasets).x_axis(Axis::default().bounds([0.0, x_max.max(1.0)])).y_axis(
         Axis::default().bounds([0.0, 100.0]).labels(vec![

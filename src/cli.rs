@@ -9,7 +9,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Every long flag the parser accepts. The docs tests check this against the
 /// README, the man page and the shell completions.
-pub const LONG_FLAGS: [&str; 39] = [
+pub const LONG_FLAGS: [&str; 44] = [
     "--refresh",
     "--sort",
     "--ascending",
@@ -34,14 +34,19 @@ pub const LONG_FLAGS: [&str; 39] = [
     "--ssh-option",
     "--serve",
     "--stream",
+    "--feed",
     "--alerts",
     "--diff",
     "--report",
+    "--test-rules",
+    "--from",
+    "--to",
     "--doctor",
     "--annotate",
     "--events",
     "--since",
     "--profile",
+    "--stacks",
     "--watch",
     "--watch-rule",
     "--watch-for",
@@ -50,6 +55,13 @@ pub const LONG_FLAGS: [&str; 39] = [
     "--version",
     "--no-colour",
 ];
+
+/// How `--stacks` prints call stacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stacks {
+    Tree,
+    Folded,
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Args {
@@ -81,6 +93,8 @@ pub struct Args {
     /// Write one JSON snapshot per line forever. What `--remote` runs on the
     /// far end, and usable on its own as a poor man's collector.
     pub stream: bool,
+    /// `--stream` for another crabmon, which says what it wants on stdin.
+    pub feed: bool,
     /// Evaluate alert rules in `--serve` and `--stream`: run the hooks, write
     /// flight recordings, and export the rule state.
     pub alerts: bool,
@@ -88,6 +102,11 @@ pub struct Args {
     pub diff: Option<(String, Option<String>)>,
     /// Write a recording as a self-contained HTML report to stdout.
     pub report: Option<String>,
+    /// Run the config's rules over a recording and say which would have fired.
+    pub test_rules: Option<String>,
+    /// The part of a recording to read.
+    pub from: Option<crate::segments::When>,
+    pub to: Option<crate::segments::When>,
     /// Report what this machine will and will not let crabmon see.
     pub doctor: bool,
     /// Leave a note for every crabmon sampling this machine, and exit.
@@ -98,6 +117,8 @@ pub struct Args {
     pub since: Option<u64>,
     /// Sample what this process is spending its CPU time on, and exit.
     pub profile: Option<u32>,
+    /// `--profile` with who called what: as a tree, or folded.
+    pub stacks: Option<Stacks>,
     /// Headless: watch for processes matching this query.
     pub watch: Option<String>,
     /// Headless: watch for a metric condition, e.g. `cpu>=90` or `proc:nginx<1`.
@@ -131,7 +152,7 @@ USAGE:
 
 OPTIONS:
     -r, --refresh <MS>       Refresh interval, {min}-{max} ms
-    -s, --sort <KEY>         pid|name|cpu|mem|virt|disk|time|user|state|threads|nice|fds|pss|growth|majflt|swap|net|wait|iowait
+    -s, --sort <KEY>         pid|name|cpu|mem|virt|disk|time|user|state|threads|nice|fds|pss|growth|majflt|swap|net|wait|iowait|gpu|gpumem
     -a, --ascending          Sort ascending
     -d, --descending         Sort descending (the default)
     -f, --filter <QUERY>     Initial process filter, e.g. 'user:root cpu>5'
@@ -159,16 +180,25 @@ OPTIONS:
         --serve <ADDR>       Serve Prometheus metrics on ADDR: :9100, or a
                              socket path like unix:/run/crabmon.sock
         --stream             Print a JSON snapshot per line forever
+        --feed               ...for another crabmon's --remote: says what it is
+                             first, and takes requests on stdin
         --alerts             With --serve/--stream: run alert rules headlessly
         --diff <A> [B]       Compare two snapshots, or one recording end to end
         --report <PATH>      Write a recording as one self-contained HTML page
                              to stdout: charts, alerts, kernel events, notes
+        --test-rules <PATH>  Say when each alert rule would have fired during a
+                             recording; exits 1 if any did
+        --from <TIME>        Read a recording from TIME: '2026-12-22 03:00', 03:00
+                             (UTC), or 2h for the last two hours of it
+        --to <TIME>          ...and up to TIME
         --doctor             Report what this host lets crabmon measure, and exit
         --annotate <TEXT>    Note TEXT on the timeline and in the recordings of
                              every crabmon sampling this host, and exit
         --events             Print the events timeline, kept across restarts
         --since <AGE>        ...only the last AGE of it, e.g. 2h
         --profile <PID>      Sample what PID spends its CPU time on, for 5 s (Linux)
+        --stacks <FORM>      ...with who called what: tree, or folded for flame
+                             graph tools
         --watch <QUERY>      Wait for processes matching QUERY, then exit 1
         --watch-rule <EXPR>  ...or for a metric: 'cpu>=90', 'proc:nginx<1'
         --watch-for <SECS>   ...only if the match holds this long
@@ -329,6 +359,7 @@ where
             }
             "--serve" => out.serve = Some(take_value(&mut i, &args, inline, &flag)?),
             "--stream" => out.stream = true,
+            "--feed" => out.feed = true,
             "--doctor" => out.doctor = true,
             "--annotate" => {
                 let v = take_value(&mut i, &args, inline, &flag)?;
@@ -350,8 +381,24 @@ where
                 let pid = v.parse().ok().filter(|p| *p > 0 && *p <= i32::MAX as u32);
                 out.profile = Some(pid.ok_or_else(|| format!("bad pid: {v}"))?);
             }
+            "--stacks" => {
+                out.stacks = Some(match take_value(&mut i, &args, inline, &flag)?.as_str() {
+                    "tree" => Stacks::Tree,
+                    "folded" => Stacks::Folded,
+                    v => return Err(format!("bad --stacks: {v} (expected tree or folded)")),
+                });
+            }
             "--alerts" => out.alerts = true,
             "--report" => out.report = Some(take_value(&mut i, &args, inline, &flag)?),
+            "--test-rules" => out.test_rules = Some(take_value(&mut i, &args, inline, &flag)?),
+            "--from" | "--to" => {
+                let when =
+                    crate::segments::When::parse(&take_value(&mut i, &args, inline, &flag)?)?;
+                match flag == "--from" {
+                    true => out.from = Some(when),
+                    false => out.to = Some(when),
+                }
+            }
             "--diff" => {
                 let a = take_value(&mut i, &args, inline, &flag)?;
                 // A second path may follow; one on its own means "this
@@ -411,29 +458,30 @@ where
     if out.serve.is_some() && out.replay.is_some() {
         return Err("--serve samples live hosts; it cannot be combined with --replay".into());
     }
-    // The headless modes all sample this host. Accepting `--remote` alongside
-    // them used to print the *local* machine's snapshot with exit 0, which is a
-    // worse failure than refusing: a script gets plausible data about the wrong
-    // host and never finds out.
+    // Modes that sample this host. Accepting `--remote` alongside one used to
+    // print the *local* machine's snapshot with exit 0, which is a worse
+    // failure than refusing: a script gets plausible data about the wrong host
+    // and never finds out.
     for (name, on) in [
         ("--once", out.once),
-        // `--serve` is no longer on this list: it can export a fleet, with
-        // every series labelled by host. The others still sample this host
-        // and nothing else.
+        // `--serve` is not on this list: it can export a fleet, with every
+        // series labelled by host.
         ("--stream", out.stream),
-        // --watch calls live_source() exactly as the other three do; leaving it
-        // out meant `--remote box --watch 'state:D'` paged on the *local*
-        // machine's processes while naming the remote host.
+        ("--feed", out.feed),
         ("--watch", out.watch.is_some()),
         ("--watch-rule", out.watch_rule.is_some()),
         ("--profile", out.profile.is_some()),
         ("--events", out.events),
+        // Not `--doctor --replay`, which checks a recording on this machine.
+        ("--doctor", out.doctor && out.remote.is_some()),
     ] {
         if !on {
             continue;
         }
-        // The events log is this machine's, but holds the hosts watched from it.
-        if out.remote.is_some() && !out.events {
+        // These are asked of the other machine, and say whose answer it is.
+        let asked =
+            out.once || out.watch.is_some() || out.watch_rule.is_some() || out.doctor || out.events;
+        if out.remote.is_some() && !asked {
             return Err(format!("{name} samples this host; it cannot be combined with --remote"));
         }
         if out.replay.is_some() {
@@ -442,21 +490,41 @@ where
     }
     // A report reads the recording it names. A second source would be
     // ignored, and a flag that silently does nothing is worse than an error.
-    if out.report.is_some() {
-        if out.remote.is_some() || out.replay.is_some() {
-            return Err("--report reads the recording it names; it cannot be combined with \
-                        --remote or --replay"
-                .into());
+    for (name, on) in
+        [("--report", out.report.is_some()), ("--test-rules", out.test_rules.is_some())]
+    {
+        if on && (out.remote.is_some() || out.replay.is_some()) {
+            return Err(format!(
+                "{name} reads the recording it names; it cannot be combined with --remote or \
+                 --replay"
+            ));
         }
-        if out.record.is_some() || out.record_rotate.is_some() {
-            return Err("--report reads a recording; it does not sample anything to record".into());
+        if on && (out.record.is_some() || out.record_rotate.is_some()) {
+            return Err(format!("{name} reads a recording; it does not sample anything to record"));
         }
+    }
+    if out.from.is_some() || out.to.is_some() {
+        if matches!(out.diff, Some((_, Some(_)))) {
+            return Err("--from and --to pick part of one recording; --diff was given two".into());
+        }
+        let reads = [&out.replay, &out.report, &out.test_rules];
+        if out.diff.is_none() && reads.iter().all(|r| r.is_none()) {
+            return Err(
+                "--from and --to need a recording: --replay, --report, --diff or --test-rules"
+                    .into(),
+            );
+        }
+    }
+    if out.test_rules.is_some() && out.format == Some(ExportFormat::Csv) {
+        return Err("--test-rules prints text or json".into());
     }
     let headless = [
         out.report.is_some(),
+        out.test_rules.is_some(),
         out.once,
         out.serve.is_some(),
         out.stream,
+        out.feed,
         out.watch.is_some() || out.watch_rule.is_some(),
         out.diff.is_some(),
         out.doctor,
@@ -465,8 +533,8 @@ where
         out.profile.is_some(),
     ];
     if headless.iter().filter(|s| **s).count() > 1 {
-        return Err("--once, --serve, --stream, --watch, --diff, --report, --doctor, \
-                    --annotate, --events and --profile are mutually exclusive"
+        return Err("--once, --serve, --stream, --feed, --watch, --diff, --report, --test-rules, \
+                    --doctor, --annotate, --events and --profile are mutually exclusive"
             .into());
     }
     if out.since.is_some() && !out.events {
@@ -474,6 +542,12 @@ where
     }
     if (out.events || out.profile.is_some()) && out.format == Some(ExportFormat::Csv) {
         return Err("--events and --profile print text or json".into());
+    }
+    if out.stacks.is_some() && out.profile.is_none() {
+        return Err("--stacks only applies to --profile".into());
+    }
+    if out.stacks == Some(Stacks::Folded) && out.format.is_some() {
+        return Err("--stacks folded is a format of its own; drop --format".into());
     }
     if out.watch.is_some() && out.watch_rule.is_some() {
         return Err("--watch and --watch-rule cannot be combined".into());
@@ -495,6 +569,7 @@ where
     {
         for (mode, on) in [
             ("--once", out.once),
+            ("--feed", out.feed),
             ("--diff", out.diff.is_some()),
             ("--events", out.events),
             ("--profile", out.profile.is_some()),
@@ -563,18 +638,6 @@ mod tests {
     fn the_two_watch_forms_are_not_combined() {
         let err = parse(["--watch", "nginx", "--watch-rule", "cpu>=90"]).unwrap_err();
         assert!(err.contains("cannot be combined"), "{err}");
-    }
-
-    #[test]
-    fn a_rule_watch_refuses_to_silently_sample_the_wrong_host() {
-        // `--watch` has always refused this; `--watch-rule` samples the same
-        // way and has to refuse it too.
-        for mode in [["--watch", "nginx"], ["--watch-rule", "cpu>=90"]] {
-            let mut argv = mode.to_vec();
-            argv.extend(["--remote", "somewhere.invalid"]);
-            let err = parse(&argv).unwrap_err();
-            assert!(err.contains("samples this host"), "{argv:?}: {err}");
-        }
     }
 
     #[test]
@@ -753,6 +816,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_time_range_needs_one_recording_to_pick_from() {
+        for flag in ["--replay", "--report", "--test-rules", "--diff"] {
+            let args = run(&[flag, "rec", "--from", "2h", "--to", "03:00"]);
+            assert!(args.from.is_some() && args.to.is_some(), "{flag}");
+        }
+        assert!(parse(["--from", "2h"]).is_err());
+        assert!(parse(["--diff", "a", "b", "--from", "2h"]).is_err());
+        assert!(parse(["--replay", "a", "--from", "soon"]).is_err());
+        assert!(parse(["--test-rules", "a", "--remote", "box"]).is_err());
+        assert!(parse(["--test-rules", "a", "--format", "csv"]).is_err());
+    }
+
     /// `--version` is what a bug report quotes; it has to name the build that
     /// is actually running, not a string frozen at the last manual edit.
     #[test]
@@ -763,16 +839,24 @@ mod tests {
         assert!(text.starts_with("crabmon "), "{text}");
     }
 
-    /// `--watch` samples this host exactly as `--once` does, so combining it
-    /// with `--remote` used to page on the wrong machine and never say so.
+    /// `--once --remote` once printed this machine's figures, and `--watch`
+    /// paged on them, with nothing said about whose they were.
     #[test]
     fn every_mode_that_samples_this_host_refuses_remote_and_replay() {
-        for mode in [vec!["--once"], vec!["--stream"], vec!["--watch", "state:D"]] {
+        for mode in [vec!["--stream"], vec!["--feed"], vec!["--profile", "1"]] {
             for elsewhere in [vec!["--remote", "box"], vec!["--replay", "r.jsonl"]] {
                 let argv: Vec<&str> = mode.iter().chain(elsewhere.iter()).copied().collect();
                 assert!(parse(&argv).is_err(), "{argv:?} was accepted");
             }
         }
+        // These ask the other machine. A recording cannot be asked.
+        for mode in [vec!["--once"], vec!["--watch", "state:D"], vec!["--watch-rule", "cpu>1"]] {
+            let with = |more: [&'static str; 2]| parse([mode.clone(), more.to_vec()].concat());
+            assert!(with(["--remote", "box"]).is_ok(), "{mode:?}");
+            assert!(with(["--replay", "r.jsonl"]).is_err(), "{mode:?}");
+        }
+        assert!(parse(["--doctor", "--remote", "a,b"]).is_ok());
+        assert!(parse(["--events", "--remote", "a", "--since", "2h"]).is_ok());
     }
 
     /// `--serve` is the exception: it can export a fleet, labelling every

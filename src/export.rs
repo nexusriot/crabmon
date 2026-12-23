@@ -168,7 +168,7 @@ pub(crate) fn csv_field(s: &str) -> String {
 ///
 /// Columns added after the first release go on the end, so a reader that
 /// takes them by position keeps finding the old ones where they were.
-pub const CSV_COLUMNS: [&str; 30] = [
+pub const CSV_COLUMNS: [&str; 32] = [
     "pid",
     "ppid",
     "name",
@@ -199,15 +199,24 @@ pub const CSV_COLUMNS: [&str; 30] = [
     "major_faults_ps",
     "cpu_wait_percent",
     "io_wait_percent",
+    "gpu_percent",
+    "gpu_mem_bytes",
 ];
 
 pub fn procs_to_csv(procs: &[ProcRow]) -> String {
+    csv_rows(procs, None)
+}
+
+fn csv_rows(procs: &[ProcRow], target: Option<&str>) -> String {
     let mut out = CSV_COLUMNS.join(",");
+    if target.is_some() {
+        out.push_str(",remote");
+    }
     out.push('\n');
     for p in procs {
         let opt = |v: &Option<String>| csv_field(v.as_deref().unwrap_or(""));
         out.push_str(&format!(
-            "{},{},{},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.0},{:.0},{},{},{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.0},{:.0},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             p.pid,
             p.ppid.map(|v| v.to_string()).unwrap_or_default(),
             csv_field(&p.name),
@@ -238,7 +247,13 @@ pub fn procs_to_csv(procs: &[ProcRow]) -> String {
             p.major_faults_ps.map(|v| format!("{v:.1}")).unwrap_or_default(),
             p.cpu_wait.map(|v| format!("{v:.1}")).unwrap_or_default(),
             p.io_wait.map(|v| format!("{v:.1}")).unwrap_or_default(),
+            p.gpu.map(|v| format!("{v:.1}")).unwrap_or_default(),
+            p.gpu_mem.map(|v| v.to_string()).unwrap_or_default(),
         ));
+        if let Some(target) = target {
+            out.truncate(out.len() - 1);
+            out.push_str(&format!(",{}\n", csv_field(target)));
+        }
     }
     out
 }
@@ -249,6 +264,22 @@ pub fn render(snap: &Snapshot, format: ExportFormat) -> String {
         ExportFormat::Csv => procs_to_csv(&snap.procs),
         ExportFormat::Text => to_text(snap),
     }
+}
+
+/// The same, saying which `--remote` host it is about in a way each format's
+/// readers can use: a field, a last column, a heading.
+pub fn render_from(snap: &Snapshot, format: ExportFormat, target: &str) -> String {
+    match format {
+        ExportFormat::Json => name_in_json(&to_json(snap), target),
+        ExportFormat::Csv => csv_rows(&snap.procs, Some(target)),
+        ExportFormat::Text => crate::ask::heading(target) + &to_text(snap),
+    }
+}
+
+/// A JSON object, printed over several lines, with `remote` as its first field.
+pub fn name_in_json(object: &str, target: &str) -> String {
+    let name = serde_json::Value::from(target);
+    object.replacen("{\n", &format!("{{\n  \"remote\": {name},\n"), 1)
 }
 
 /// Width the text table assumes when nothing says otherwise. Wide enough for
@@ -354,6 +385,9 @@ pub fn to_text_with(snap: &Snapshot, columns: &[String], width: u16) -> String {
             }
         }
     }
+    for line in crate::ui::checks::lines(snap) {
+        out.push_str(&format!("\n{line}"));
+    }
     if !snap.numa.is_empty() {
         let nodes: Vec<String> = snap
             .numa
@@ -425,6 +459,18 @@ mod tests {
             assert_eq!(ExportFormat::parse(name), Some(format), "{name}");
             assert!(!format.extension().is_empty(), "{name} has no extension");
         }
+    }
+
+    #[test]
+    fn every_format_names_the_remote_host_it_is_about() {
+        let json = render_from(&snap(), ExportFormat::Json, "db-1");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["remote"], "db-1");
+        assert!(value["procs"].is_array() && value["crabmon_version"].is_string());
+        let csv = render_from(&snap(), ExportFormat::Csv, "a,b");
+        assert!(csv.lines().next().unwrap().ends_with(",remote"), "{csv}");
+        assert!(csv.trim_end().ends_with(",\"a,b\""), "{csv}");
+        assert!(render_from(&snap(), ExportFormat::Text, "db-1").starts_with("== db-1 ==\n"));
     }
 
     #[test]

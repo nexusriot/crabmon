@@ -254,6 +254,7 @@ fn a_firing_alert_takes_over_the_status_line() {
         target: "/boot".into(),
         command: String::new(),
         command_clear: String::new(),
+        ..Default::default()
     }];
     let mut a = crabmon::App::new(cfg, Box::new(FakeSource::single(snapshot())));
     a.tick();
@@ -739,6 +740,71 @@ fn an_unreachable_host_explains_itself_instead_of_reading_as_idle() {
     assert!(s.contains("No route"), "the reason belongs on the row: {s}");
 }
 
+/// Five database hosts, the last of them busy, behind crabmons of two ages.
+fn a_group_with_an_odd_one() -> crabmon::App {
+    use crabmon::link::{Demand, FarEnd};
+    use crabmon::metrics::MetricSource;
+
+    let sources = (0..5).map(|i| {
+        let mut snap = snapshot();
+        snap.cpu.per_core = vec![if i == 4 { 92.0 } else { 11.0 }];
+        let demand = Demand::default();
+        demand.meet(match i {
+            0 => FarEnd::parse(b"crabmon 0.18.0").unwrap(),
+            _ => FarEnd::this(),
+        });
+        let source: Box<dyn MetricSource> = Box::new(common::Fed(snap, demand));
+        (format!("db-{i}"), source)
+    });
+    let mut cfg = common::config();
+    cfg.fleet_groups = vec![crabmon::fleet::FleetGroup {
+        name: "db".into(),
+        hosts: (0..5).map(|i| format!("db-{i}")).collect(),
+    }];
+    let fleet = crabmon::fleet::FleetSource::new(sources.collect());
+    let mut a = crabmon::App::new(cfg, Box::new(fleet));
+    a.cfg.layout = Layout::Fleet;
+    a.tick();
+    a.tick();
+    a
+}
+
+#[test]
+fn the_fleet_table_marks_the_odd_host_and_the_old_crabmon() {
+    let mut a = a_group_with_an_odd_one();
+    let s = screen(&mut a, 180, 24);
+    let row = |host: &str| s.lines().find(|l| l.contains(host)).expect(&s).to_string();
+    assert!(row("db-4").contains("≠ cpu 92% against 11% in @db"), "{s}");
+    assert_eq!(s.matches('≠').count(), 1, "only that one: {s}");
+    assert!(row("db-0").contains("crabmon 0.18.0, always sends everything"), "{s}");
+    assert!(row("db-1").contains(&format!("crabmon {}", env!("CARGO_PKG_VERSION"))), "{s}");
+    assert!(!row("db-1").contains("always"), "{s}");
+    // What is wrong with a host does not push out what it runs.
+    assert!(row("db-4").contains("@db · crabmon "), "{s}");
+}
+
+#[test]
+fn a_fleet_search_lists_matches_by_host_and_who_has_not_answered() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut a = a_group_with_an_odd_one();
+    let press = |a: &mut crabmon::App, c| a.on_key(KeyEvent::new(c, KeyModifiers::NONE));
+    press(&mut a, KeyCode::Char('/'));
+    assert!(screen(&mut a, 160, 30).contains("Processes on every host"));
+    for c in "name:sshd".chars() {
+        press(&mut a, KeyCode::Char(c));
+    }
+    press(&mut a, KeyCode::Enter);
+    let s = screen(&mut a, 160, 30);
+    assert!(s.contains("not answered: "), "they have only just been asked: {s}");
+    a.tick();
+    let s = screen(&mut a, 160, 30);
+    assert!(!s.contains("not answered"), "{s}");
+    for host in 0..5 {
+        let named = |l: &&str| l.contains(&format!("db-{host}")) && l.contains("sshd");
+        assert!(s.lines().any(|l| named(&l)), "db-{host}: {s}");
+    }
+}
+
 /// The layout is reachable by name on a single-host run, so it has to say what
 /// it is for rather than drawing an empty table.
 #[test]
@@ -1167,7 +1233,7 @@ fn a_process_with_no_history_yet_says_so_rather_than_drawing_a_flat_line() {
         crossterm::event::KeyCode::Enter,
         crossterm::event::KeyModifiers::NONE,
     ));
-    let s = screen(&mut a, 120, 44);
+    let s = screen(&mut a, 120, 46);
     assert!(s.contains("no history yet"), "{s}");
 }
 
@@ -1214,6 +1280,7 @@ fn a_replay_draws_its_markers_on_a_bar_in_the_status_line() {
         crabmon::App::new(common::config(), Box::new(ReplaySource::from_frames(frames, "rec")));
     a.tick();
     a.set_replay_timeline(Timeline {
+        gaps: Vec::new(),
         at_unix: (0..40).collect(),
         markers: vec![
             Marker { position: 30, kind: MarkerKind::Alert, label: "hot".into() },
@@ -1796,6 +1863,51 @@ fn the_help_lists_the_configs_key_remaps() {
 }
 
 #[test]
+fn gpu_columns_join_the_table_when_measured() {
+    let mut snap = snapshot();
+    let p = snap.procs.iter_mut().find(|p| p.pid == 300).unwrap();
+    (p.gpu, p.gpu_mem) = (Some(42.5), Some(320 << 20));
+    let mut a = crabmon::App::new(common::config(), Box::new(FakeSource::single(snap)));
+    a.cfg.layout = Layout::Processes;
+    let s = screen(&mut a, 180, 30);
+    assert!(s.contains("GPU%") && s.contains("GPUMEM"), "{s}");
+    assert!(s.contains("42.5") && s.contains("320M"), "{s}");
+    let mut plain = app();
+    plain.cfg.layout = Layout::Processes;
+    assert!(!screen(&mut plain, 180, 30).contains("GPUMEM"), "only where it was measured");
+}
+
+#[test]
+fn the_checks_panel_is_there_only_with_something_to_check() {
+    use crabmon::metrics::{custom::*, probe::*};
+    assert!(!screen(&mut app(), 140, 50).contains(" Checks "));
+    let mut snap = snapshot();
+    snap.probes = (0..12)
+        .map(|i| Probe {
+            name: format!("svc{i}"),
+            outcome: if i == 11 { Outcome::NoAnswer } else { Outcome::Up },
+            latency_ms: Some(12.0),
+            at_unix: Some(1),
+            ..Default::default()
+        })
+        .collect();
+    snap.custom = vec![CustomMetric {
+        name: "queue_depth".into(),
+        unit: "jobs".into(),
+        values: vec![Value { name: String::new(), value: 1204.0 }],
+        ..Default::default()
+    }];
+    let mut a = crabmon::App::new(common::config(), Box::new(FakeSource::single(snap)));
+    let s = screen(&mut a, 140, 60);
+    assert!(s.contains(" Checks "), "{s}");
+    assert!(s.contains("svc11") && s.contains("no answer"), "the one down is on top: {s}");
+    assert!(s.contains("+6 more"), "{s}");
+    a.maximized = Some("checks");
+    let s = screen(&mut a, 140, 60);
+    assert!(s.contains("queue_depth") && s.contains("1204 jobs"), "{s}");
+}
+
+#[test]
 fn waiting_columns_join_the_table_when_measured() {
     let mut snap = snapshot();
     for p in &mut snap.procs {
@@ -1962,6 +2074,38 @@ fn a_profile_is_listed_with_what_it_could_not_see() {
     for (w, h) in [(20, 5), (30, 8), (10, 3)] {
         let _ = screen(&mut a, w, h);
     }
+}
+
+#[test]
+fn a_profile_turns_into_a_call_tree_that_says_what_it_missed() {
+    use crabmon::app::{ProfileRun, ProfileState};
+    use crabmon::profile::{Call, Profile, Stacks};
+    let call = |name: &str, percent: f64, calls: Vec<Call>| Call {
+        name: name.into(),
+        module: "api".into(),
+        percent,
+        samples: percent as u64,
+        calls,
+        ..Default::default()
+    };
+    let tree = call("main", 95.0, vec![call("parse", 60.0, vec![]), call("send", 35.0, vec![])]);
+    let stacks = Stacks { cut_percent: 5.0, roots: vec![tree], ..Default::default() };
+    let profile = Profile { samples: 100, stacks: Some(stacks), ..Default::default() };
+    let mut a = app();
+    a.tick();
+    a.profile = Some(ProfileRun { pid: 7, name: "api".into(), state: ProfileState::Done(profile) });
+    a.mode = Mode::Profile;
+    assert!(!screen(&mut a, 120, 40).contains("parse"));
+    a.on_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('t')));
+    let out = screen(&mut a, 120, 40);
+    let column = |name: &str| {
+        let name = format!("{name}  [api]");
+        let line = out.lines().find(|l| l.contains(&name)).expect(&out);
+        line.split(&name).next().unwrap().chars().count()
+    };
+    assert!(column("parse") > column("main"), "callees are set in from their caller:\n{out}");
+    assert_eq!(column("parse"), column("send"), "{out}");
+    assert!(out.contains("5%"), "the share that could not be followed is said:\n{out}");
 }
 
 fn numa_nodes() -> Vec<crabmon::metrics::numa::NumaNode> {

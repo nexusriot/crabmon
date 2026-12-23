@@ -52,7 +52,197 @@ fn spawn(command: &mut Command) -> Workload {
             Ok(())
         });
     }
+    // Not this machine's own state directory: an alert remembered from an
+    // earlier run would change what this one sends.
+    let state = std::env::temp_dir().join(format!("crabmon-e2e-state-{}", std::process::id()));
+    command.env("XDG_STATE_HOME", state);
     Workload(command.stdin(Stdio::null()).stderr(Stdio::null()).spawn().unwrap())
+}
+
+/// A webhook that collects the JSON bodies posted to it.
+fn webhook() -> (String, mpsc::Receiver<serde_json::Value>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().map_while(Result::ok) {
+            let mut reader = BufReader::new(stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let mut stream = reader.into_inner();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            if tx.send(serde_json::from_slice(&body).unwrap()).is_err() {
+                return;
+            }
+        }
+    });
+    (url, rx)
+}
+
+fn script(path: &std::path::Path, text: &str) {
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn signal(child: &Workload, signal: i32) {
+    // SAFETY: a signal to a process this test started and has not reaped.
+    assert_eq!(unsafe { libc::kill(child.0.id() as i32, signal) }, 0);
+}
+
+fn free_addr() -> String {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string()
+}
+
+/// The whole of what alerting left alone has to do. No terminal, and nothing
+/// scraping: two disks fill and both page, crabmon is restarted, one is
+/// emptied while it is down and the other after. Four messages, no more.
+#[test]
+fn two_disks_page_and_recover_once_each_across_a_restart_with_no_scraper() {
+    let dir = Scratch::new("left-alone");
+    let (url, posts) = webhook();
+    let frame = dir.file("frame.json");
+    let fill = |a: u32, b: u32| {
+        let disks = format!(
+            r#"[{{"mount":"/a","total":100,"used":{a}}},{{"mount":"/b","total":100,"used":{b}}}]"#
+        );
+        // Renamed into place: the transport must never read half of one.
+        let tmp = dir.file("frame.tmp");
+        fs::write(&tmp, disks).unwrap();
+        fs::rename(&tmp, &frame).unwrap();
+    };
+    let ssh = format!(
+        "#!/bin/sh\nprintf '{{\"taken_at_unix\":%s,\"host\":{{\"hostname\":\"box\"}},\"disks\":%s}}\\n' \"$(date +%s)\" \"$(cat '{}')\"\n",
+        frame.display()
+    );
+    script(&dir.file("ssh"), &ssh);
+    let cfg = dir.file("config.toml");
+    fs::write(
+        &cfg,
+        format!(
+            "refresh_ms = 250\n[events]\npath = \"{}\"\n[[alert]]\nname = \"full\"\nkind = \"disk\"\n\
+             threshold = 90\neach = true\n[[notify]]\nurl = \"{url}\"\n",
+            dir.file("events.jsonl").display()
+        ),
+    )
+    .unwrap();
+    let addr = free_addr();
+    let start = || {
+        let path = format!("{}:{}", dir.0.display(), std::env::var("PATH").unwrap_or_default());
+        spawn(
+            Command::new(BIN)
+                .args(["--serve", &addr, "--remote", "box", "--remote-command", "x"])
+                .arg("--alerts")
+                .arg("--config")
+                .arg(&cfg)
+                .env("PATH", path)
+                .stdout(Stdio::null()),
+        )
+    };
+    let next = || {
+        let v = posts.recv_timeout(Duration::from_secs(20)).expect("a notification");
+        (v["subject"].as_str().unwrap().to_string(), v["state"].as_str().unwrap().to_string())
+    };
+    let told = |subject: &str, state: &str| (subject.to_string(), state.to_string());
+
+    fill(95, 50);
+    let mut first = start();
+    assert_eq!(next(), told("/a", "firing"));
+    fill(95, 97);
+    assert_eq!(next(), told("/b", "firing"));
+    // Give the second one time to be remembered, then stop it properly.
+    std::thread::sleep(Duration::from_millis(600));
+    signal(&first, libc::SIGTERM);
+    wait_until(|| first.0.try_wait().unwrap().is_some());
+
+    fill(20, 97);
+    let _second = start();
+    assert_eq!(next(), told("/a", "cleared"));
+    assert!(posts.recv_timeout(Duration::from_secs(1)).is_err(), "/b was announced already");
+    fill(20, 20);
+    assert_eq!(next(), told("/b", "cleared"));
+    assert!(posts.recv_timeout(Duration::from_secs(1)).is_err());
+}
+
+/// SIGHUP swaps the rules without a restart, and refuses a broken file.
+#[test]
+fn a_reload_applies_new_rules_and_a_broken_file_changes_nothing() {
+    let dir = Scratch::new("reload");
+    let (url, posts) = webhook();
+    let cfg = dir.file("config.toml");
+    let write = |rules: &str| {
+        let head = format!(
+            "refresh_ms = 250\n[events]\npersist = false\npath = \"{}\"\n[[notify]]\nurl = \"{url}\"\n",
+            dir.file("e.jsonl").display()
+        );
+        fs::write(&cfg, format!("{head}{rules}")).unwrap();
+    };
+    let rule =
+        |name: &str| format!("[[alert]]\nname = \"{name}\"\nkind = \"mem\"\nthreshold = 0\n");
+    write(&rule("first"));
+    let addr = free_addr();
+    let log = dir.file("log");
+    let mut command = Command::new(BIN);
+    command.args(["--serve", &addr, "--alerts", "--config"]).arg(&cfg).stdout(Stdio::null());
+    command.env("XDG_STATE_HOME", dir.file("state"));
+    command.stdin(Stdio::null()).stderr(File::create(&log).unwrap());
+    let exporter = Workload(command.spawn().unwrap());
+    let next =
+        || posts.recv_timeout(Duration::from_secs(20)).expect("a notification")["rule"].clone();
+    let logged = |text: &str| wait_until(|| fs::read_to_string(&log).unwrap().contains(text));
+    assert_eq!(next(), "first");
+
+    write("[[alert]\n");
+    signal(&exporter, libc::SIGHUP);
+    logged("config not reloaded");
+    write(&(rule("first") + &rule("second")));
+    signal(&exporter, libc::SIGHUP);
+    // The rule that was there already keeps quiet.
+    assert_eq!(next(), "second");
+    logged("2 alert rules");
+    assert!(posts.recv_timeout(Duration::from_millis(800)).is_err());
+    let text = scrape(&addr).unwrap();
+    assert!(text.contains("crabmon_alert_active{rule=\"first\",kind=\"mem\"} 1"), "{text}");
+    assert!(text.contains("crabmon_sample_age_seconds"), "{text}");
+}
+
+/// The hold is judged on crabmon's own clock: nothing scrapes this one.
+#[test]
+fn an_unscraped_exporter_fires_its_rule_on_time_and_writes_the_dump() {
+    let dir = Scratch::new("unscraped");
+    let marker = dir.file("fired");
+    let cfg = dir.file("config.toml");
+    fs::write(
+        &cfg,
+        format!(
+            "refresh_ms = 250\n[record]\nflight = 3\nflight_after = 0\nflight_dir = \"{0}\"\n\
+             [[alert]]\nname = \"mem\"\nkind = \"mem\"\nthreshold = 0\nfor_secs = 2\n\
+             command = \"touch '{1}'\"\n",
+            dir.0.display(),
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let started = Instant::now();
+    let _exporter = spawn(
+        Command::new(BIN)
+            .args(["--serve", &free_addr(), "--alerts", "--config"])
+            .arg(&cfg)
+            .stdout(Stdio::null()),
+    );
+    wait_until(|| marker.exists());
+    assert!(started.elapsed() >= Duration::from_secs(2), "fired before it had held");
+    let dumps = fs::read_dir(&dir.0).unwrap().flatten();
+    assert!(dumps.into_iter().any(|e| e.file_name().to_string_lossy().starts_with("crabmon-mem")));
 }
 
 #[test]
@@ -430,6 +620,197 @@ fn smart_disk_health_reaches_every_headless_output() {
     assert!(String::from_utf8_lossy(&doctor.stdout).contains("needs root"));
 }
 
+/// A directory with an `ssh` that runs its command here: host `new` has this
+/// crabmon, `old` one from before `--feed`, and nothing else answers.
+fn fake_hosts(name: &str) -> (Scratch, String) {
+    let dir = Scratch::new(name);
+    script(
+        &dir.file("ssh"),
+        &format!(
+            "#!/bin/sh\nwhile [ \"$1\" = -o ]; do shift 2; done\nd='{0}'/bin-$1\n\
+             [ -d \"$d\" ] || {{ echo \"ssh: Could not resolve hostname $1\" >&2; exit 255; }}\n\
+             shift; echo \"$*\" >> '{0}'/asked\nXDG_STATE_HOME=$d; PATH=$d:$PATH\n\
+             export XDG_STATE_HOME PATH\nexec sh -c \"$*\"\n",
+            dir.0.display()
+        ),
+    );
+    for host in ["new", "old"] {
+        fs::create_dir_all(dir.file(&format!("bin-{host}"))).unwrap();
+    }
+    std::os::unix::fs::symlink(BIN, dir.file("bin-new").join("crabmon")).unwrap();
+    // What 0.18 answers, warnings from ssh included.
+    script(
+        &dir.file("bin-old").join("crabmon"),
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in\n--version) echo 'crabmon 0.18.0';;\n\
+             --stream) exec '{BIN}' \"$@\";;\n--once) exec '{BIN}' \"$@\";;\n\
+             *) echo 'Warning: Permanently added host' >&2; echo \"crabmon: unknown option: $1\" >&2\n\
+             exit 2;;\nesac\n"
+        ),
+    );
+    fs::write(dir.file("config.toml"), "refresh_ms = 250\n[events]\npersist = false\n").unwrap();
+    let path = format!("{}:{}", dir.0.display(), std::env::var("PATH").unwrap_or_default());
+    (dir, path)
+}
+
+fn ask_hosts(dir: &Scratch, path: &str, args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(BIN)
+        .args(args)
+        .arg("--config")
+        .arg(dir.file("config.toml"))
+        .env("PATH", path)
+        .env("XDG_STATE_HOME", &dir.0)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    (out.status.code().unwrap(), text(&out.stdout), text(&out.stderr))
+}
+
+#[test]
+fn a_snapshot_of_another_host_names_it_in_every_format() {
+    let (dir, path) = fake_hosts("ask-once");
+    let ask = |more: &[&str]| ask_hosts(&dir, &path, &[&["--once", "--top", "2"], more].concat());
+    let (code, out, err) = ask(&["--remote", "new"]);
+    let json: serde_json::Value = serde_json::from_str(&out).expect(&err);
+    assert_eq!((code, &json["remote"]), (0, &"new".into()));
+    assert_eq!(json["procs"].as_array().unwrap().len(), 2);
+
+    // One that is down does not hide the others, and is not passed over.
+    let (code, out, err) = ask(&["--remote", "new,gone,old"]);
+    assert_eq!(code, 3, "{err}");
+    let all: Vec<serde_json::Value> =
+        serde_json::Deserializer::from_str(&out).into_iter().map(Result::unwrap).collect();
+    let names: Vec<_> = all.iter().map(|v| v["remote"].as_str().unwrap()).collect();
+    assert_eq!(names, ["new", "gone", "old"]);
+    assert!(all[1]["error"].as_str().unwrap().contains("Could not resolve"), "{}", all[1]);
+    assert!(err.contains("gone: "), "{err}");
+
+    let (_, csv, _) = ask(&["--remote", "new,old", "--format", "csv"]);
+    let ends: Vec<_> = csv.lines().map(|l| l.rsplit(',').next().unwrap()).collect();
+    assert_eq!(ends, ["remote", "new", "new", "old", "old"]);
+    let (_, text, _) = ask(&["--remote", "new,old", "--format", "text"]);
+    assert!(text.starts_with("== new ==\n") && text.contains("\n== old ==\n"), "{text}");
+}
+
+#[test]
+fn a_watch_on_other_hosts_tells_a_match_from_a_host_it_never_saw() {
+    let (dir, path) = fake_hosts("ask-watch");
+    let ask = |args: &[&str]| ask_hosts(&dir, &path, args);
+    let runs: Vec<(i32, String, String)> = std::thread::scope(|s| {
+        let all: Vec<_> = [
+            vec!["--remote", "gone,new", "--watch-rule", "mem>=0"],
+            vec!["--remote", "gone", "--watch-rule", "mem>=0"],
+            vec!["--remote", "old", "--watch-rule", "mem>=101", "--watch-timeout", "8"],
+            vec!["--remote", "new,gone", "--watch-rule", "mem>=101", "--watch-timeout", "4"],
+            vec!["--remote", "new", "--watch", "name:nosuchthing | name:crabmon"],
+        ]
+        .into_iter()
+        .map(|args| s.spawn(move || ask(&args)))
+        .collect();
+        all.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let codes: Vec<i32> = runs.iter().map(|r| r.0).collect();
+    assert_eq!(codes, [1, 3, 0, 3, 1], "{runs:?}");
+    let matched: serde_json::Value = serde_json::from_str(&runs[0].1).unwrap();
+    assert_eq!((&matched["remote"], &matched["rule"]), (&"new".into(), &"mem>=0".into()));
+    assert!(runs[1].2.contains("gone: ssh: Could not resolve"), "{}", runs[1].2);
+    assert!(runs[3].2.contains("not watched to the end: gone"), "{}", runs[3].2);
+    let rows: serde_json::Value = serde_json::from_str(&runs[4].1).unwrap();
+    assert_eq!(rows["remote"], "new");
+    assert!(!rows["procs"].as_array().unwrap().is_empty());
+}
+
+/// Frames were looked for once a refresh, so a healthy host at a slow one was
+/// given up on before its first frame was read.
+#[test]
+fn a_slow_refresh_does_not_make_a_host_look_lost() {
+    let (dir, path) = fake_hosts("ask-slow");
+    let started = Instant::now();
+    std::thread::scope(|s| {
+        for host in ["new", "old"] {
+            let args = ["--remote", host, "--watch-rule", "mem>=0", "--refresh", "10000"];
+            let (dir, path) = (&dir, &path);
+            s.spawn(move || {
+                let (code, _, err) = ask_hosts(dir, path, &args);
+                assert_eq!(code, 1, "{host}: {err}");
+            });
+        }
+    });
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
+#[test]
+fn the_doctor_and_the_timeline_are_the_other_machines_own() {
+    let (dir, path) = fake_hosts("ask-rest");
+    let (code, out, err) =
+        ask_hosts(&dir, &path, &["--doctor", "--remote", "new,old", "--format", "json"]);
+    assert_eq!(code, 3, "the old one here refuses it: {err}");
+    let first: serde_json::Value = serde_json::from_str(out.lines().next().unwrap()).unwrap();
+    assert_eq!(first["remote"], "new");
+    assert!(first["doctor"].to_string().contains("\"id\""), "{first}");
+    let (code, out, _) = ask_hosts(&dir, &path, &["--doctor", "--remote", "new"]);
+    assert!(code < 2 && out.starts_with("== new ==\n"), "{code} {out}");
+
+    // Its log names it as it names itself, and is read under the name asked.
+    let own = Command::new("uname").arg("-n").output().unwrap().stdout;
+    let own = String::from_utf8(own).unwrap();
+    let line = |host: &str, text: &str| {
+        format!(
+            "{{\"at_unix\":1700000000,\"host\":\"{host}\",\"source\":\"note\",\
+             \"level\":\"info\",\"text\":\"{text}\"}}\n"
+        )
+    };
+    let logs = dir.file("bin-new").join("crabmon");
+    // `crabmon` there is the binary itself, so its log is one level up.
+    assert!(logs.is_symlink());
+    fs::remove_file(&logs).unwrap();
+    let state = dir.file("state");
+    fs::create_dir_all(state.join("crabmon")).unwrap();
+    fs::write(
+        state.join("crabmon/events.jsonl"),
+        line(own.trim(), "from there") + &line("cache-7", "of another"),
+    )
+    .unwrap();
+    script(
+        &logs,
+        &format!("#!/bin/sh\nexport XDG_STATE_HOME='{}'\nexec '{BIN}' \"$@\"\n", state.display()),
+    );
+    let (code, out, err) = ask_hosts(&dir, &path, &["--events", "--remote", "new"]);
+    assert_eq!(code, 0, "{err}");
+    let hosts: Vec<_> = out.lines().map(|l| l.split_whitespace().nth(3).unwrap()).collect();
+    assert_eq!(hosts, ["new", "new:cache-7"], "{out}");
+}
+
+#[test]
+fn an_older_crabmon_is_streamed_from_and_a_new_one_is_fed_from() {
+    let (dir, path) = fake_hosts("ask-feed");
+    let addr = free_addr();
+    let mut app = spawn(
+        Command::new(BIN)
+            .args(["--serve", &addr, "--remote", "new,old", "--config"])
+            .arg(dir.file("config.toml"))
+            .env("PATH", path)
+            .stdout(Stdio::null()),
+    );
+    let up = |host: &str| format!("crabmon_up{{host=\"{host}\"}} 1");
+    wait_until(|| scrape(&addr).is_some_and(|s| s.contains(&up("new")) && s.contains(&up("old"))));
+    let asked = fs::read_to_string(dir.file("asked")).unwrap();
+    let mut asked: Vec<_> = asked.lines().collect();
+    asked.sort();
+    assert_eq!(
+        asked,
+        [
+            "crabmon --feed --refresh 250",
+            "crabmon --feed --refresh 250",
+            "crabmon --version; crabmon --stream --refresh 250",
+        ],
+        "one session each, after the older one refused"
+    );
+    signal(&app, libc::SIGTERM);
+    wait_until(|| app.0.try_wait().unwrap().is_some());
+}
+
 /// An explicit `--remote-command` that streams — the way to reach a crabmon
 /// that is not on the far end's `PATH` — is read as a stream. Run as a
 /// one-shot it waited 15 s for an exit that never comes and the host never
@@ -612,4 +993,17 @@ fn the_interface_exits_when_its_terminal_hangs_up_without_a_sighup() {
         assert!(Instant::now() < deadline, "still running ten seconds after its terminal hung up");
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// A mount whose server stops, recovers, and then turns read-only, all for
+/// real: see the script, which needs FUSE and an unprivileged namespace.
+#[test]
+fn a_mount_that_really_stops_answering_holds_up_nothing_and_is_reported() {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/e2e-mounts.py");
+    let Ok(out) = Command::new("python3").arg(script).arg(BIN).output() else { return };
+    if out.status.code() == Some(77) {
+        return;
+    }
+    let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
 }

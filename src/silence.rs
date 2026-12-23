@@ -44,7 +44,7 @@ pub struct Muted {
 
 /// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
 /// `days_from_civil`), so a date parses without a calendar crate.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -55,7 +55,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 }
 
 /// `HH:MM` or `HH:MM:SS` as seconds into the day.
-fn time_of_day(s: &str) -> Option<u64> {
+pub(crate) fn time_of_day(s: &str) -> Option<u64> {
     let mut parts = s.split(':');
     let h: u64 = parts.next()?.parse().ok()?;
     let m: u64 = parts.next()?.parse().ok()?;
@@ -129,8 +129,8 @@ impl SilenceWindow {
         (start <= at_unix && at_unix < end).then_some(end)
     }
 
-    fn names(&self, rule: &str, hosts: &[&str]) -> bool {
-        (self.rules.is_empty() || self.rules.iter().any(|r| r == rule))
+    fn names(&self, rule: &str, subject: &str, hosts: &[&str]) -> bool {
+        (self.rules.is_empty() || self.rules.iter().any(|r| names_alert(r, rule, subject)))
             && (self.hosts.is_empty()
                 || self.hosts.iter().any(|h| hosts.iter().any(|x| !x.is_empty() && x == h)))
     }
@@ -171,6 +171,12 @@ pub fn validate(windows: &[SilenceWindow]) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a silence of `named` covers `rule`, or this `subject` of it when it
+/// is an `each` rule: `disk-full` or `disk-full:/var`.
+fn names_alert(named: &str, rule: &str, subject: &str) -> bool {
+    named == rule || (!subject.is_empty() && named == crate::alerts::alert_key(rule, subject))
+}
+
 /// Why `rule` is silenced at `at_unix` on a host known by any of `hosts`,
 /// or `None` when it is not. Silences from the interface are checked first,
 /// because they are the ones somebody set just now on purpose.
@@ -178,19 +184,23 @@ pub fn covering(
     windows: &[SilenceWindow],
     muted: &[Muted],
     rule: &str,
+    subject: &str,
     hosts: &[&str],
     at_unix: u64,
 ) -> Option<String> {
     if let Some(m) = muted
         .iter()
-        .filter(|m| m.rule.as_deref().is_none_or(|r| r == rule) && at_unix < m.until_unix)
+        .filter(|m| {
+            m.rule.as_deref().is_none_or(|r| names_alert(r, rule, subject))
+                && at_unix < m.until_unix
+        })
         .max_by_key(|m| m.until_unix)
     {
         return Some(format!("silenced until {}", clock(m.until_unix)));
     }
     windows
         .iter()
-        .filter(|w| w.names(rule, hosts))
+        .filter(|w| w.names(rule, subject, hosts))
         .filter_map(|w| w.open_until(at_unix).map(|until| (w, until)))
         .max_by_key(|(_, until)| *until)
         .map(|(w, until)| format!("{} until {}", w.label(), clock(until)))
@@ -288,7 +298,7 @@ mod tests {
             ..Default::default()
         };
         let cover = |rule: &str, hosts: &[&str], at: u64| {
-            covering(std::slice::from_ref(&w), &[], rule, hosts, at)
+            covering(std::slice::from_ref(&w), &[], rule, "", hosts, at)
         };
         assert_eq!(
             cover("disk-busy", &["db-1"], at).as_deref(),
@@ -302,10 +312,10 @@ mod tests {
         // names none.
         let muted = [Muted { rule: None, until_unix: at + 600 }];
         assert_eq!(
-            covering(&[], &muted, "cpu", &["web-1"], at).as_deref(),
+            covering(&[], &muted, "cpu", "", &["web-1"], at).as_deref(),
             Some("silenced until 02:40 UTC")
         );
-        assert_eq!(covering(&[], &muted, "cpu", &[], at + 600), None, "over at its end");
+        assert_eq!(covering(&[], &muted, "cpu", "", &[], at + 600), None, "over at its end");
     }
 
     #[test]
